@@ -1,0 +1,204 @@
+import { Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Rotate3d, Settings, Sparkles, Sun, X } from 'lucide-react';
+import type { StandardView } from '@shibalens/core';
+import {
+  closeModel,
+  DISPLAY_MODES,
+  fitAll,
+  pickAndOpen,
+  screenshot,
+  setDisplayMode,
+  setLanguage,
+  setProjection,
+  setThemePref,
+  setUpAxis,
+  setView,
+  togglePanel,
+} from '../actions';
+import { listLanguages } from '../i18n';
+import { setState, useStore, useT } from '../store';
+import { THEME_PREFS, type ThemePref } from '../theme';
+import { DisplayModeIcon, ExplodeIcon, Logo } from './icons';
+import { IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented } from './ui';
+
+const VIEWS: StandardView[] = ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'];
+
+export const THEME_ICONS: Record<ThemePref, typeof Sun> = {
+  system: Monitor,
+  light: Sun,
+  dark: Moon,
+  texture: Sparkles,
+};
+
+export function TopBar() {
+  const t = useT();
+  const model = useStore((s) => s.model);
+  const displayMode = useStore((s) => s.displayMode);
+  const projection = useStore((s) => s.projection);
+  const panels = useStore((s) => s.panels);
+  const themePref = useStore((s) => s.themePref);
+  const lang = useStore((s) => s.lang);
+  const customPacks = useStore((s) => s.customPacks);
+  const ThemeIcon = THEME_ICONS[themePref];
+
+  return (
+    <header className="topbar">
+      <div className="panel topbar-group brand">
+        <Logo />
+        <div className="brand-text">
+          <b>ShibaLens</b>
+          <span>{t('app.tagline')}</span>
+        </div>
+      </div>
+
+      <div className="panel topbar-group">
+        <button type="button" className="btn primary" onClick={() => void pickAndOpen()} data-tip={t('toolbar.openTip')}>
+          <FolderOpen size={16} />
+          <span>{t('toolbar.open')}</span>
+        </button>
+        {model && (
+          <div className="model-chip" title={model.name}>
+            <span className="model-name">{model.name}</span>
+            <span className="badge">{model.format}</span>
+            <IconButton label={t('toolbar.close')} onClick={closeModel} className="sm">
+              <X size={14} />
+            </IconButton>
+          </div>
+        )}
+      </div>
+
+      {model && (
+        <div className="panel topbar-group topbar-center">
+          <Segmented
+            value={displayMode}
+            onChange={setDisplayMode}
+            options={DISPLAY_MODES.map((m, i) => ({ value: m, label: `${t(`mode.${m}`)} · ${i + 1}`, icon: <DisplayModeIcon mode={m} /> }))}
+          />
+          <div className="divider-v" />
+          <Menu
+            align="center"
+            trigger={({ open, toggle }) => (
+              <IconButton label={t('toolbar.views')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+                <Rotate3d size={18} />
+              </IconButton>
+            )}
+          >
+            {(close) => (
+              <>
+                <MenuLabel>{t('toolbar.views')}</MenuLabel>
+                <div className="view-grid">
+                  {VIEWS.map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      className="view-btn"
+                      onClick={() => {
+                        setView(v);
+                        close();
+                      }}
+                    >
+                      {t(`view.${v}`)}
+                    </button>
+                  ))}
+                </div>
+                <MenuSeparator />
+                <MenuLabel>{t('view.projection')}</MenuLabel>
+                <MenuItem label={t('view.perspective')} checked={projection === 'perspective'} onClick={() => setProjection('perspective')} hint="P" />
+                <MenuItem label={t('view.orthographic')} checked={projection === 'orthographic'} onClick={() => setProjection('orthographic')} hint="P" />
+                <MenuSeparator />
+                <MenuLabel>{t('view.upAxis')}</MenuLabel>
+                <MenuItem label={t('view.upY')} checked={model.upAxis === 'Y'} onClick={() => setUpAxis('Y')} />
+                <MenuItem label={t('view.upZ')} checked={model.upAxis === 'Z'} onClick={() => setUpAxis('Z')} />
+              </>
+            )}
+          </Menu>
+          <IconButton label={t('view.fit')} onClick={fitAll}>
+            <Maximize size={17} />
+          </IconButton>
+          <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
+            <ExplodeIcon />
+          </IconButton>
+        </div>
+      )}
+
+      <div className="panel topbar-group topbar-right">
+        {model && (
+          <>
+            <IconButton label={t('toolbar.tree')} active={panels.tree} onClick={() => togglePanel('tree')}>
+              <ListTree size={18} />
+            </IconButton>
+            <IconButton label={t('toolbar.info')} active={panels.info} onClick={() => togglePanel('info')}>
+              <Info size={18} />
+            </IconButton>
+            <IconButton label={t('toolbar.screenshot')} onClick={() => void screenshot()}>
+              <Camera size={18} />
+            </IconButton>
+            <div className="divider-v" />
+          </>
+        )}
+        <Menu
+          align="end"
+          trigger={({ open, toggle }) => (
+            <IconButton label={t('toolbar.theme')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+              <ThemeIcon size={18} />
+            </IconButton>
+          )}
+        >
+          {(close) =>
+            THEME_PREFS.map((p) => {
+              const Icon = THEME_ICONS[p];
+              return (
+                <MenuItem
+                  key={p}
+                  icon={<Icon size={16} />}
+                  label={t(`theme.${p}`)}
+                  checked={themePref === p}
+                  onClick={() => {
+                    setThemePref(p);
+                    close();
+                  }}
+                />
+              );
+            })
+          }
+        </Menu>
+        <Menu
+          align="end"
+          trigger={({ open, toggle }) => (
+            <IconButton label={t('toolbar.language')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+              <Languages size={18} />
+            </IconButton>
+          )}
+        >
+          {(close) => (
+            <>
+              {listLanguages(customPacks).map((l) => (
+                <MenuItem
+                  key={l.code}
+                  label={l.name}
+                  hint={l.code}
+                  checked={lang === l.code}
+                  onClick={() => {
+                    setLanguage(l.code);
+                    close();
+                  }}
+                />
+              ))}
+              <MenuSeparator />
+              <MenuItem
+                icon={<Settings size={15} />}
+                label={`${t('lang.import')} / ${t('lang.export')}…`}
+                onClick={() => {
+                  setState({ settingsOpen: true });
+                  close();
+                }}
+              />
+            </>
+          )}
+        </Menu>
+        <IconButton label={t('toolbar.settings')} onClick={() => setState({ settingsOpen: true })}>
+          <Settings size={18} />
+        </IconButton>
+      </div>
+    </header>
+  );
+}

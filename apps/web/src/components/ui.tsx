@@ -1,0 +1,147 @@
+import { Check } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+
+export function cls(...parts: (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(' ');
+}
+
+export function IconButton({
+  label,
+  onClick,
+  active,
+  disabled,
+  tipSide = 'bottom',
+  className,
+  children,
+}: {
+  label: string;
+  onClick?: () => void;
+  active?: boolean;
+  disabled?: boolean;
+  tipSide?: 'bottom' | 'top' | 'none';
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className={cls('icon-btn', active && 'active', className)}
+      aria-label={label}
+      aria-pressed={active}
+      data-tip={tipSide === 'none' ? undefined : label}
+      data-tip-side={tipSide}
+      title={tipSide === 'none' ? label : undefined}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** 下拉菜单：点击外部或按 Esc 关闭 */
+export function Menu({
+  trigger,
+  children,
+  align = 'start',
+}: {
+  trigger: (props: { open: boolean; toggle: () => void }) => ReactNode;
+  children: (close: () => void) => ReactNode;
+  align?: 'start' | 'end' | 'center';
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className={cls('menu-anchor', open && 'open')} ref={ref}>
+      {trigger({ open, toggle: () => setOpen((o) => !o) })}
+      {open && (
+        <div className={cls('panel menu', `align-${align}`)} role="menu">
+          {children(() => setOpen(false))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function MenuItem({
+  icon,
+  label,
+  checked,
+  hint,
+  onClick,
+}: {
+  icon?: ReactNode;
+  label: string;
+  checked?: boolean;
+  hint?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" role="menuitem" className={cls('menu-item', checked && 'checked')} onClick={onClick}>
+      <span className="menu-icon">{icon ?? (checked ? <Check size={15} /> : null)}</span>
+      <span className="menu-text">{label}</span>
+      {hint && <span className="menu-hint">{hint}</span>}
+      {icon && checked && <Check size={15} className="menu-check" />}
+    </button>
+  );
+}
+
+export function MenuLabel({ children }: { children: ReactNode }) {
+  return <div className="menu-label">{children}</div>;
+}
+
+export function MenuSeparator() {
+  return <div className="menu-sep" />;
+}
+
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  size = 'md',
+  tipSide = 'bottom',
+}: {
+  value: T;
+  options: { value: T; label: string; icon?: ReactNode; text?: string }[];
+  onChange: (v: T) => void;
+  size?: 'sm' | 'md';
+  tipSide?: 'bottom' | 'top';
+}) {
+  return (
+    <div className={cls('segmented', `seg-${size}`)} role="radiogroup">
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          role="radio"
+          aria-checked={o.value === value}
+          aria-label={o.label}
+          data-tip={o.icon ? o.label : undefined}
+          data-tip-side={tipSide}
+          className={cls('seg-item', o.value === value && 'active')}
+          onClick={() => onChange(o.value)}
+        >
+          {o.icon}
+          {(o.text ?? (o.icon ? null : o.label)) && <span>{o.text ?? o.label}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}

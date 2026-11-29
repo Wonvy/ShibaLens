@@ -1,0 +1,13 @@
+{
+  "name": "@shibalens/loaders",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "各格式解析器：网格格式走 three.js，STEP/IGES/BREP 走 OpenCASCADE WASM，SKP 走 OpenSKP（均在 Web Worker 中运行）",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "occt-import-js": "^0.0.23",
+    "openskp": "^1.7.0",
+    "three": "^0.187.0"
+  }
+}

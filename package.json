@@ -1,0 +1,26 @@
+{
+  "name": "shibalens",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ShibaLens — 多格式 3D 文件预览工具（STEP / SKP / OBJ / glTF …）",
+  "author": "Wonvy",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wonvy/ShibaLens.git"
+  },
+  "homepage": "https://github.com/Wonvy/ShibaLens",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @shibalens/web",
+    "build": "npm run build -w @shibalens/web",
+    "preview": "npm run preview -w @shibalens/web",
+    "typecheck": "tsc -p apps/web/tsconfig.json --noEmit && tsc -p apps/web/tsconfig.node.json --noEmit",
+    "samples": "node scripts/gen-samples.mjs"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}

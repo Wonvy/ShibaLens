@@ -1,0 +1,43 @@
+# ShibaLens sample materials
+newmtl housing
+Kd 0.45 0.52 0.62
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+
+newmtl block
+Kd 0.28 0.3 0.34
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+
+newmtl steel
+Kd 0.74 0.76 0.8
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+
+newmtl brass
+Kd 0.86 0.62 0.24
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+
+newmtl copper
+Kd 0.82 0.45 0.28
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+
+newmtl cover
+Kd 0.55 0.78 0.95
+Ks 0.2 0.2 0.2
+Ns 40
+d 0.35
+
+newmtl bolt
+Kd 0.2 0.21 0.24
+Ks 0.2 0.2 0.2
+Ns 40
+d 1
+

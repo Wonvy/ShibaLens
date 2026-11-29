@@ -1,0 +1,41 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+/**
+ * 端口和访问控制都可以用环境变量覆盖：
+ *   PORT=9000 npm run dev
+ *   PREVIEW_PORT=9001 npm run preview
+ *   SHIBALENS_ALLOWED_HOSTS=.example.com,view.example.org npm run dev   （用域名 / 内网穿透访问时需要）
+ */
+const devPort = Number(process.env.PORT) || 8080;
+const previewPort = Number(process.env.PREVIEW_PORT) || 8081;
+const allowedHosts = process.env.SHIBALENS_ALLOWED_HOSTS?.split(',')
+  .map((h) => h.trim())
+  .filter(Boolean);
+
+export default defineConfig({
+  plugins: [react()],
+  // Worker 里用到了动态 import 和代码分割，需要 ES 模块格式
+  worker: { format: 'es' },
+  // Worker 里的依赖不会被启动扫描发现，显式预构建，避免开发时第一次打开文件触发整页刷新。
+  // occt-import-js 是 CommonJS/UMD，需要转成 ES 模块。
+  optimizeDeps: { include: ['occt-import-js', 'openskp'] },
+  build: { target: 'es2022', chunkSizeWarningLimit: 3000 },
+  server: {
+    // 监听所有网卡：局域网和外网（端口映射 / 公网 IP）都能访问
+    host: true,
+    port: devPort,
+    strictPort: true,
+    allowedHosts,
+    fs: {
+      // 开发服务器能读到整个项目目录，开放外部访问后要挡住不该给别人看的文件
+      deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', '**/.test-models/**', '**/.claude/**'],
+    },
+  },
+  preview: {
+    host: true,
+    port: previewPort,
+    strictPort: true,
+    allowedHosts,
+  },
+});

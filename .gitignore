@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vite/
+*.log
+.DS_Store
+apps/desktop/src-tauri/target/
+
+# 本地测试用模型（不提交）
+.test-models/
