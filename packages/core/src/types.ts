@@ -29,6 +29,8 @@ export interface ViewerTheme {
   hiddenLineFill: string;
   /** 选中高亮色 */
   selection: string;
+  /** 测量线颜色 */
+  measure: string;
   /** 截图时的背景色 */
   screenshotBackground: string;
   /** 环境光强度 */
@@ -40,6 +42,10 @@ export interface ModelInfo {
   format: string;
   unit: LengthUnit;
   upAxis: UpAxis;
+  /** 封闭实体：属性面板可以显示体积 */
+  solid?: boolean;
+  /** 平面图纸（由 Viewer 检测）：默认俯视 + 正交 */
+  flat?: boolean;
 }
 
 export interface TreeNode {
@@ -57,6 +63,8 @@ export interface ModelStats {
   parts: number;
   meshes: number;
   triangles: number;
+  /** 线段数（图纸） */
+  segments: number;
   /** 模型坐标系下的包围盒尺寸 */
   size: [number, number, number];
 }
@@ -70,9 +78,40 @@ export interface ObjectInfo {
   path: string[];
   parts: number;
   triangles: number;
+  segments: number;
   size: [number, number, number];
+  /** 表面积（模型单位²），仅封闭实体格式 */
+  area?: number;
+  /** 体积（模型单位³），仅封闭实体格式 */
+  volume?: number;
   materials: string[];
   properties: Record<string, string>;
+}
+
+export type MeasureTool = 'distance' | 'angle' | 'radius' | 'point';
+
+/** 吸附类型：端点、中点、边上、面上 */
+export type SnapKind = 'vertex' | 'midpoint' | 'edge' | 'face';
+
+export interface Measurement {
+  id: number;
+  tool: MeasureTool;
+  /** 测量点（模型坐标） */
+  points: [number, number, number][];
+  distance?: number;
+  /** 两点在模型 X/Y/Z 方向上的差值 */
+  delta?: [number, number, number];
+  /** 角度（度），第二个点是顶点 */
+  angle?: number;
+  radius?: number;
+  center?: [number, number, number];
+}
+
+/** 测量标签的文字格式（UI 提供，处理单位和语言） */
+export interface MeasureFormatter {
+  length(value: number): string;
+  angle(degrees: number): string;
+  point(p: [number, number, number]): string;
 }
 
 export interface ViewerEventMap {
@@ -84,4 +123,75 @@ export interface ViewerEventMap {
   model: ModelInfo | null;
   /** 爆炸系数变化（动画过程中会连续触发） */
   explode: number;
+  /** 测量结果列表变化 */
+  measure: Measurement[];
+  /** 当前测量已点了几个点 */
+  measurePending: number;
+  /** 某个对象的材质被修改（UI 刷新材质编辑器） */
+  material: number;
+  /** 光线追踪累计采样数 */
+  renderSamples: number;
+  /** 渲染模式变化 */
+  renderMode: RenderMode;
+}
+
+// ───────────────────────── 材质与渲染 ─────────────────────────
+
+export type MaterialCategory = 'metal' | 'plastic' | 'glass' | 'paint' | 'other' | 'custom';
+export type MaterialPattern = 'none' | 'brushed' | 'wood' | 'carbon';
+
+/** 可序列化的材质定义（材质库、导入导出都用它） */
+export interface MaterialDef {
+  id: string;
+  /** 内置材质的 i18n key */
+  nameKey?: string;
+  /** 自定义材质的名字 */
+  name?: string;
+  category: MaterialCategory;
+  /** sRGB 十六进制颜色 */
+  color: string;
+  metalness: number;
+  roughness: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  /** 透射（玻璃），0..1 */
+  transmission?: number;
+  ior?: number;
+  /** 透射材质的厚度（相对模型尺寸的比例） */
+  thickness?: number;
+  opacity?: number;
+  sheen?: number;
+  sheenColor?: string;
+  iridescence?: number;
+  emissive?: string;
+  emissiveIntensity?: number;
+  pattern?: MaterialPattern;
+}
+
+export type EnvironmentPreset = 'neutral' | 'studio' | 'outdoor' | 'dark' | 'sunset';
+
+export interface RenderSettings {
+  environment: EnvironmentPreset | 'custom';
+  /** 环境光强度倍数 */
+  environmentIntensity: number;
+  /** 环境旋转（度） */
+  environmentRotation: number;
+  /** 背景：跟随界面主题（透明）/ 显示环境 / 纯色 */
+  background: 'theme' | 'environment' | 'color';
+  backgroundColor: string;
+  groundShadow: boolean;
+  /** 跟随相机的补光 */
+  headlight: boolean;
+  toneMapping: 'neutral' | 'aces' | 'agx';
+  exposure: number;
+}
+
+export type RenderMode = 'raster' | 'pathtrace';
+
+export interface RenderImageOptions {
+  /** 相对当前画布的放大倍数 */
+  scale: number;
+  samples: number;
+  signal?: AbortSignal;
+  onProgress?: (ratio: number) => void;
 }

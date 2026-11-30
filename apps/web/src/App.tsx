@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  applyMaterialAt,
   DISPLAY_MODES,
+  escape,
+  MATERIAL_MIME,
   fitAll,
   hideSelected,
+  previewMaterialTarget,
   isolateSelected,
   mountViewer,
   openFiles,
   openUrl,
   pickAndOpen,
-  select,
   setDisplayMode,
   showAll,
   syncSystemTheme,
@@ -17,8 +20,9 @@ import {
 } from './actions';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
-import { InfoPanel } from './components/InfoPanel';
+import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
+import { RightPanel } from './components/RightPanel';
 import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Overlays';
 import { SettingsDialog } from './components/SettingsDialog';
 import { TopBar } from './components/TopBar';
@@ -47,11 +51,12 @@ function useShortcuts() {
       if (n >= 1 && n <= DISPLAY_MODES.length) return setDisplayMode(DISPLAY_MODES[n - 1]);
       if (key === 'f') return fitAll();
       if (key === 'e') return togglePanel('explode');
+      if (key === 'm') return togglePanel('measure');
       if (key === 'p') return toggleProjection();
       if (key === 'h') return hideSelected();
       if (key === 'i') return isolateSelected();
       if (key === 'u') return showAll();
-      if (key === 'escape') return select(null);
+      if (key === 'escape') return escape();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -121,11 +126,32 @@ export function App() {
 
   return (
     <div className="app">
-      <div className="viewport" ref={viewportRef} />
+      <div
+        className="viewport"
+        ref={viewportRef}
+        onDragOver={(e) => {
+          // 从材质库拖材质到模型上：经过的零件会被选中，作为放下的目标
+          if (!e.dataTransfer.types.includes(MATERIAL_MIME)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          previewMaterialTarget(e);
+        }}
+        onDrop={(e) => {
+          const raw = e.dataTransfer.getData(MATERIAL_MIME);
+          if (!raw) return;
+          e.preventDefault();
+          try {
+            applyMaterialAt(e, JSON.parse(raw));
+          } catch {
+            /* 不是有效的材质数据 */
+          }
+        }}
+      />
       <TopBar />
       {model && panels.tree && <ModelTree />}
-      {model && panels.info && <InfoPanel />}
+      {model && panels.info && <RightPanel />}
       {model && panels.explode && <ExplodePanel />}
+      {model && panels.measure && <MeasurePanel />}
       {!model && !loading && <EmptyState />}
       {model && <StatusBar />}
       <LoadingOverlay />

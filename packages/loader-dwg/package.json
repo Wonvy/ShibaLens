@@ -1,0 +1,15 @@
+{
+  "name": "@shibalens/loader-dwg",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "description": "DWG 解析（LibreDWG WASM，GPL-3.0）。独立成包：移除这个包即可得到不含 GPL 代码的版本",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mlightcad/libredwg-web": "^0.9.5",
+    "@shibalens/loaders": "*"
+  }
+}

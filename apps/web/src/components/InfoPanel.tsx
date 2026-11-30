@@ -1,22 +1,11 @@
-import { Crosshair, EyeOff, Focus, Info, X } from 'lucide-react';
-import type { LengthUnit } from '@shibalens/core';
+import { Crosshair, EyeOff, Focus, X } from 'lucide-react';
 import { useMemo, type ReactNode } from 'react';
 import { focusObject, getViewer, hideSelected, isolate, select } from '../actions';
+import { formatArea, formatSize, formatVolume } from '../format';
 import type { TFunction } from '../i18n';
 import { useStore, useT } from '../store';
 import { nodeLabel } from './ModelTree';
 import { IconButton } from './ui';
-
-/** 尺寸统一显示成毫米（英寸和未知单位保持原值） */
-export function formatSize(size: [number, number, number], unit: LengthUnit, lang: string): string {
-  const scale = unit === 'm' ? 1000 : unit === 'cm' ? 10 : 1;
-  const suffix = unit === 'm' || unit === 'cm' || unit === 'mm' ? ' mm' : unit === 'inch' ? ' in' : '';
-  const values = size.map((v) => v * scale);
-  const max = Math.max(...values.map(Math.abs));
-  const digits = max >= 100 ? 1 : max >= 1 ? 2 : 4;
-  const nf = new Intl.NumberFormat(lang, { maximumFractionDigits: digits });
-  return values.map((v) => nf.format(v)).join(' × ') + suffix;
-}
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -33,7 +22,8 @@ function propLabel(key: string, t: TFunction): string {
   return key;
 }
 
-export function InfoPanel() {
+/** 右侧面板「属性」标签页的内容 */
+export function InfoContent() {
   const t = useT();
   const lang = useStore((s) => s.lang);
   const model = useStore((s) => s.model);
@@ -51,11 +41,6 @@ export function InfoPanel() {
   if (!model) return null;
 
   return (
-    <aside className="panel side-panel right">
-      <div className="panel-head">
-        <Info size={16} />
-        <b>{t('info.title')}</b>
-      </div>
       <div className="info-body">
         {info ? (
           <section>
@@ -79,8 +64,11 @@ export function InfoPanel() {
             <dl className="fields">
               <Field label={t('info.type')}>{info.kind === 'part' ? t('info.kindPart') : t('info.kindAssembly')}</Field>
               {info.kind === 'assembly' && <Field label={t('info.parts')}>{nf.format(info.parts)}</Field>}
-              <Field label={t('info.triangles')}>{nf.format(info.triangles)}</Field>
+              {info.triangles > 0 && <Field label={t('info.triangles')}>{nf.format(info.triangles)}</Field>}
+              {info.segments > 0 && <Field label={t('info.segments')}>{nf.format(info.segments)}</Field>}
               <Field label={t('info.size')}>{formatSize(info.size, model.unit, lang)}</Field>
+              {info.area !== undefined && <Field label={t('info.area')}>{formatArea(info.area, model.unit, lang)}</Field>}
+              {info.volume !== undefined && <Field label={t('info.volume')}>{formatVolume(info.volume, model.unit, lang)}</Field>}
               {info.path.length > 1 && <Field label={t('info.path')}>{info.path.slice(1).filter(Boolean).join(' / ') || '—'}</Field>}
               {info.materials.length > 0 && <Field label={t('info.materials')}>{info.materials.join(', ')}</Field>}
             </dl>
@@ -109,7 +97,8 @@ export function InfoPanel() {
             {stats && (
               <>
                 <Field label={t('info.parts')}>{nf.format(stats.parts)}</Field>
-                <Field label={t('info.triangles')}>{nf.format(stats.triangles)}</Field>
+                {stats.triangles > 0 && <Field label={t('info.triangles')}>{nf.format(stats.triangles)}</Field>}
+                {stats.segments > 0 && <Field label={t('info.segments')}>{nf.format(stats.segments)}</Field>}
                 <Field label={t('info.size')}>{formatSize(stats.size, model.unit, lang)}</Field>
               </>
             )}
@@ -118,6 +107,5 @@ export function InfoPanel() {
           </dl>
         </section>
       </div>
-    </aside>
   );
 }

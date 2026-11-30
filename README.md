@@ -8,7 +8,11 @@
 
 ## 功能
 
-- **格式**：STEP / IGES / BREP（OpenCASCADE WASM）、SketchUp SKP（OpenSKP）、glTF / GLB、OBJ + MTL、FBX、Collada、3MF、STL、PLY、3DS、AMF、VRML
+- **格式**：STEP / IGES / BREP（OpenCASCADE WASM）、SketchUp SKP（OpenSKP）、DXF（dxf-renew）、DWG（LibreDWG WASM）、glTF / GLB、OBJ + MTL、FBX、Collada、3MF、STL、PLY、3DS、AMF、VRML
+- **图纸**：DXF / DWG 按图层分组，支持块引用、标注、圆弧/椭圆/样条、多行文字（含中文）、三维面和多面网格；7 号色跟随主题黑白切换；平面图纸自动正交俯视
+- **测量**：距离（含 ΔX/ΔY/ΔZ）、角度、三点定圆（半径/直径）、点坐标；自动吸附端点、中点、边；零件表面积和体积
+- **材质**：30 种预设材质（金属、塑料、玻璃、车漆、木纹、碳纤维……），拖到模型上即可应用；材质编辑器实时调整；「我的材质」可保存、导入、导出
+- **渲染**：5 种程序生成的 HDR 环境光，也可导入 HDR / EXR；地面阴影、色调映射、曝光；光线追踪（three-gpu-pathtracer）实时预览和高分辨率出图
 - **显示模式**：着色、着色 + 边线、线框、消隐线、透视（X 光）
 - **爆炸图**：按层级 / 径向 / 沿 X、Y、Z 轴，滑块实时拖动或一键动画
 - **模型树**：搜索、显示 / 隐藏、只显示选中、双击聚焦；点模型里的零件会自动定位到树节点
@@ -54,6 +58,7 @@ npm run samples    # 重新生成内置示例模型
 packages/
   core/       3D 核心：场景、相机、显示模式、爆炸图、拾取（只依赖 three.js，不依赖 UI 框架）
   loaders/    格式解析：CAD 和 SKP 在 Web Worker 里解析，网格格式用 three.js 加载器
+  loader-dwg/ DWG 支持（GPL-3.0，单独成包，见下方「许可」）
   platform/   平台接口：打开 / 保存文件、本地存储（网页实现；桌面端换成 Tauri 实现）
 apps/
   web/        React 界面
@@ -102,8 +107,9 @@ scripts/
 ## 后续计划
 
 - 桌面端：Tauri 2 外壳，接入原生文件对话框、文件关联、最近文件
-- 剖切面、测量（距离、角度、半径）
+- 剖切面
 - 曲面轮廓线（消隐线模式下圆柱等曲面的外轮廓）
+- DXF：填充（HATCH）、线型、线宽
 - 不常用的加载器按需加载，减小首屏体积
 - 超大模型：实例化渲染、IndexedDB 缓存解析结果
 
@@ -116,4 +122,18 @@ scripts/
 | three-mesh-bvh | MIT | 快速拾取 |
 | occt-import-js / OpenCASCADE | LGPL-2.1 | STEP / IGES / BREP 解析，作为独立 .wasm 文件动态加载 |
 | openskp | MIT | SKP 解析（逆向工程实现，与 Trimble 无关） |
+| @linkiez/dxf-renew | MIT | DXF 解析 |
+| @mlightcad/libredwg-web / LibreDWG | GPL-3.0 | DWG 解析（packages/loader-dwg） |
+| three-gpu-pathtracer | MIT | 光线追踪渲染 |
 | React、Zustand、lucide-react | MIT / ISC | 界面 |
+
+### 关于 GPL
+
+DWG 支持依赖 LibreDWG（GPL-3.0）。只要分发的版本里包含 `packages/loader-dwg`，整个应用就需要按 GPL-3.0 发布源码。
+
+需要不含 GPL 代码的版本时：
+
+1. 删掉 `apps/web/src/main.tsx` 里的 `registerDwg()` 调用和对应 import；
+2. 从 `apps/web/package.json` 去掉 `@shibalens/loader-dwg` 依赖。
+
+其余代码不依赖它。

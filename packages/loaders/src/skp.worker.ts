@@ -3,7 +3,8 @@
  * SketchUp (.skp) 解析 Worker，基于开源的 OpenSKP（纯 JS，支持 2021+ 新格式和旧格式）。
  */
 import { buildInstancedScene, type InstancedNode, type InstancedScene } from 'openskp';
-import { transferables, type DocMaterial, type DocMesh, type DocNode, type ModelDoc } from './doc';
+import type { DocMaterial, DocMesh, DocNode, ModelDoc } from './doc';
+import { transferables } from './transfer';
 import type { WorkerMessage } from './workerClient';
 
 interface Request {

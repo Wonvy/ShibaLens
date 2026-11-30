@@ -4,7 +4,8 @@
  */
 import occtimportjs, { type OcctNode, type OcctResult } from 'occt-import-js';
 import wasmUrl from 'occt-import-js/dist/occt-import-js.wasm?url';
-import { transferables, type DocMaterial, type DocMesh, type DocNode, type ModelDoc } from './doc';
+import type { DocMaterial, DocMesh, DocNode, ModelDoc } from './doc';
+import { transferables } from './transfer';
 import type { MeshQuality } from './types';
 import type { WorkerMessage } from './workerClient';
 

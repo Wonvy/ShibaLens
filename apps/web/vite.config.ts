@@ -17,9 +17,13 @@ export default defineConfig({
   plugins: [react()],
   // Worker 里用到了动态 import 和代码分割，需要 ES 模块格式
   worker: { format: 'es' },
-  // Worker 里的依赖不会被启动扫描发现，显式预构建，避免开发时第一次打开文件触发整页刷新。
-  // occt-import-js 是 CommonJS/UMD，需要转成 ES 模块。
-  optimizeDeps: { include: ['occt-import-js', 'openskp'] },
+  optimizeDeps: {
+    // Worker 里的依赖不会被启动扫描发现，显式预构建，避免开发时第一次打开文件触发整页刷新。
+    // occt-import-js 是 CommonJS/UMD，dxf-renew 依赖 lodash 等 CommonJS 包，都需要转成 ES 模块。
+    include: ['occt-import-js', 'openskp', '@linkiez/dxf-renew'],
+    // LibreDWG 的胶水代码用 new URL('libredwg-web.wasm', import.meta.url) 定位 WASM，预构建会打乱路径
+    exclude: ['@mlightcad/libredwg-web'],
+  },
   build: { target: 'es2022', chunkSizeWarningLimit: 3000 },
   server: {
     // 监听所有网卡：局域网和外网（端口映射 / 公网 IP）都能访问

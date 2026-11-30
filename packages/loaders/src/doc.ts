@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { LengthUnit } from './types';
 
 /**
  * Worker 和主线程之间传递的中间格式（只含普通对象和 TypedArray，可零拷贝转移）。
@@ -13,6 +14,8 @@ export interface DocMaterial {
   doubleSided: boolean;
   /** DocTexture 下标 */
   texture?: number;
+  /** 使用网格的顶点颜色（DXF 的三维面等） */
+  vertexColors?: boolean;
 }
 
 export interface DocTexture {
@@ -24,9 +27,33 @@ export interface DocMesh {
   positions: Float32Array;
   normals?: Float32Array;
   uvs?: Float32Array;
+  /** 顶点颜色，sRGB 0..1 */
+  colors?: Float32Array;
   indices?: Uint32Array;
   /** 按材质分段（index 范围），至少一段 */
   groups: { start: number; count: number; material: number }[];
+}
+
+/** 线段集合（每两个点一段），用于 DXF / DWG 图纸 */
+export interface DocLines {
+  positions: Float32Array;
+  /** 顶点颜色，sRGB 0..1；为空时使用跟随主题的颜色 */
+  colors?: Float32Array;
+  /** 跟随主题变色（CAD 的 7 号色：亮底黑线、暗底白线） */
+  auto?: boolean;
+}
+
+export interface DocText {
+  text: string;
+  position: [number, number, number];
+  /** 字高（模型单位） */
+  height: number;
+  /** 绕 Z 轴旋转（弧度） */
+  rotation: number;
+  /** 锚点：0 = 左 / 下，0.5 = 中，1 = 右 / 上 */
+  anchor: [number, number];
+  color: [number, number, number];
+  auto?: boolean;
 }
 
 export interface DocNode {
@@ -36,6 +63,8 @@ export interface DocNode {
   /** 相对父节点的 4x4 列主序矩阵 */
   matrix?: number[];
   meshes: number[];
+  lines?: number[];
+  texts?: number[];
   children: DocNode[];
   part?: boolean;
   hidden?: boolean;
@@ -47,24 +76,14 @@ export interface ModelDoc {
   meshes: DocMesh[];
   materials: DocMaterial[];
   textures: DocTexture[];
+  lines?: DocLines[];
+  texts?: DocText[];
+  /** 文件里声明的单位（覆盖格式默认值） */
+  unit?: LengthUnit;
   warnings: { key: string; params?: Record<string, string | number> }[];
 }
 
-/** 收集可转移的 ArrayBuffer（去重，否则 postMessage 会报错） */
-export function transferables(doc: ModelDoc): ArrayBuffer[] {
-  const set = new Set<ArrayBuffer>();
-  const add = (a?: ArrayBufferView) => {
-    if (a && a.buffer instanceof ArrayBuffer) set.add(a.buffer);
-  };
-  for (const m of doc.meshes) {
-    add(m.positions);
-    add(m.normals);
-    add(m.uvs);
-    add(m.indices);
-  }
-  for (const t of doc.textures) add(t.data);
-  return [...set];
-}
+export { transferables } from './transfer';
 
 async function buildTexture(t: DocTexture): Promise<THREE.Texture | null> {
   try {
@@ -83,6 +102,64 @@ async function buildTexture(t: DocTexture): Promise<THREE.Texture | null> {
   }
 }
 
+const TEXT_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", Arial, sans-serif';
+const TEXT_PX = 64;
+const MAX_TEXTS = 4000;
+
+/** 文字：画到 Canvas 上，贴在一个平面上（白字 + 材质颜色相乘，方便跟随主题变色） */
+function buildText(t: DocText): THREE.Mesh | null {
+  const lines = t.text.split('\n');
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx || t.height <= 0) return null;
+  ctx.font = `${TEXT_PX}px ${TEXT_FONT}`;
+  const lineHeight = TEXT_PX * 1.25;
+  const width = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
+  canvas.width = Math.min(4096, Math.ceil(width) + 8);
+  canvas.height = Math.min(4096, Math.ceil(lineHeight * lines.length));
+  ctx.font = `${TEXT_PX}px ${TEXT_FONT}`;
+  ctx.fillStyle = '#fff';
+  ctx.textBaseline = 'alphabetic';
+  lines.forEach((l, i) => ctx.fillText(l, 4, TEXT_PX * 0.95 + i * lineHeight));
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  // CAD 字高约等于大写字母高度，Canvas 的字号更大一些
+  const worldPerPx = t.height / (TEXT_PX * 0.72);
+  const w = canvas.width * worldPerPx;
+  const h = canvas.height * worldPerPx;
+  const geometry = new THREE.PlaneGeometry(w, h);
+  // 把锚点移到原点
+  geometry.translate(w / 2 - t.anchor[0] * w, h / 2 - t.anchor[1] * h, 0);
+  const material = new THREE.MeshBasicMaterial({
+    map: texture,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    color: new THREE.Color().setRGB(t.color[0], t.color[1], t.color[2], THREE.SRGBColorSpace),
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(...t.position);
+  mesh.rotation.z = t.rotation;
+  mesh.userData.slAnnotation = true;
+  if (t.auto) mesh.userData.slAutoColor = true;
+  geometry.computeBoundingBox();
+  return mesh;
+}
+
+function buildLines(l: DocLines): THREE.LineSegments {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(l.positions, 3));
+  if (l.colors) g.setAttribute('color', new THREE.BufferAttribute(l.colors, 3));
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  const material = new THREE.LineBasicMaterial({ vertexColors: !!l.colors && !l.auto });
+  const lines = new THREE.LineSegments(g, material);
+  if (l.auto) lines.userData.slAutoColor = true;
+  return lines;
+}
+
 export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
   const textures = await Promise.all(doc.textures.map(buildTexture));
 
@@ -90,7 +167,8 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     const tex = m.texture !== undefined ? textures[m.texture] : null;
     const mat = new THREE.MeshStandardMaterial({
       name: m.name ?? '',
-      color: new THREE.Color().setRGB(m.color[0], m.color[1], m.color[2], THREE.SRGBColorSpace),
+      color: m.vertexColors ? new THREE.Color(1, 1, 1) : new THREE.Color().setRGB(m.color[0], m.color[1], m.color[2], THREE.SRGBColorSpace),
+      vertexColors: !!m.vertexColors,
       map: tex ?? null,
       opacity: m.opacity,
       transparent: m.opacity < 0.999,
@@ -107,6 +185,7 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
     if (m.normals && m.normals.length === m.positions.length) g.setAttribute('normal', new THREE.BufferAttribute(m.normals, 3));
     if (m.uvs && m.uvs.length) g.setAttribute('uv', new THREE.BufferAttribute(m.uvs, 2));
+    if (m.colors && m.colors.length === m.positions.length) g.setAttribute('color', new THREE.BufferAttribute(m.colors, 3));
     if (m.indices) g.setIndex(new THREE.BufferAttribute(m.indices, 1));
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     if (m.groups.length > 1) m.groups.forEach((gr, i) => g.addGroup(gr.start, gr.count, i));
@@ -121,6 +200,14 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
 
   const makeMesh = (index: number) => new THREE.Mesh(geometries[index], meshMaterials[index]);
 
+  let textCount = 0;
+  const makeText = (index: number) => {
+    const t = doc.texts?.[index];
+    if (!t || textCount >= MAX_TEXTS) return null;
+    textCount++;
+    return buildText(t);
+  };
+
   const applyNode = (o: THREE.Object3D, n: DocNode) => {
     o.name = n.name;
     if (n.matrix) o.applyMatrix4(new THREE.Matrix4().fromArray(n.matrix));
@@ -131,8 +218,10 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
   };
 
   const build = (n: DocNode): THREE.Object3D => {
+    const lineIdx = n.lines ?? [];
+    const textIdx = n.texts ?? [];
     // 只有一个网格的叶子节点直接用网格对象，少一层
-    if (n.meshes.length === 1 && n.children.length === 0) {
+    if (n.meshes.length === 1 && n.children.length === 0 && !lineIdx.length && !textIdx.length) {
       const mesh = makeMesh(n.meshes[0]);
       applyNode(mesh, n);
       return mesh;
@@ -140,6 +229,14 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     const group = new THREE.Group();
     applyNode(group, n);
     for (const mi of n.meshes) group.add(makeMesh(mi));
+    for (const li of lineIdx) {
+      const l = doc.lines?.[li];
+      if (l) group.add(buildLines(l));
+    }
+    for (const ti of textIdx) {
+      const t = makeText(ti);
+      if (t) group.add(t);
+    }
     for (const c of n.children) group.add(build(c));
     return group;
   };

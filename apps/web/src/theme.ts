@@ -33,6 +33,7 @@ export function readViewerTheme(): ViewerTheme {
     lineOnBackground: readVar('--vp-line') || '#2a3346',
     hiddenLineFill: readVar('--vp-hidden-fill') || '#f4f6f9',
     selection: readVar('--vp-selection') || '#ff8a1f',
+    measure: readVar('--vp-measure') || '#0d7cff',
     screenshotBackground: readVar('--vp-shot-bg') || '#eef1f5',
     environmentIntensity: parseFloat(readVar('--vp-env')) || 0.85,
   };

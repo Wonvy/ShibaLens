@@ -1,4 +1,4 @@
-import { Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Rotate3d, Settings, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, Rotate3d, Ruler, Settings, Sparkles, Sun, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
 import {
   closeModel,
@@ -13,6 +13,7 @@ import {
   setUpAxis,
   setView,
   togglePanel,
+  toggleRightTab,
 } from '../actions';
 import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
@@ -35,6 +36,7 @@ export function TopBar() {
   const displayMode = useStore((s) => s.displayMode);
   const projection = useStore((s) => s.projection);
   const panels = useStore((s) => s.panels);
+  const rightTab = useStore((s) => s.rightTab);
   const themePref = useStore((s) => s.themePref);
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
@@ -117,6 +119,9 @@ export function TopBar() {
           <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
             <ExplodeIcon />
           </IconButton>
+          <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
+            <Ruler size={18} />
+          </IconButton>
         </div>
       )}
 
@@ -126,8 +131,14 @@ export function TopBar() {
             <IconButton label={t('toolbar.tree')} active={panels.tree} onClick={() => togglePanel('tree')}>
               <ListTree size={18} />
             </IconButton>
-            <IconButton label={t('toolbar.info')} active={panels.info} onClick={() => togglePanel('info')}>
+            <IconButton label={t('toolbar.info')} active={panels.info && rightTab === 'info'} onClick={() => toggleRightTab('info')}>
               <Info size={18} />
+            </IconButton>
+            <IconButton label={t('toolbar.material')} active={panels.info && rightTab === 'material'} onClick={() => toggleRightTab('material')}>
+              <Palette size={18} />
+            </IconButton>
+            <IconButton label={t('toolbar.render')} active={panels.info && rightTab === 'render'} onClick={() => toggleRightTab('render')}>
+              <Aperture size={18} />
             </IconButton>
             <IconButton label={t('toolbar.screenshot')} onClick={() => void screenshot()}>
               <Camera size={18} />

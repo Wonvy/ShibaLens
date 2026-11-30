@@ -396,8 +396,79 @@ function writeCabin() {
   fs.writeFileSync(path.join(OUT, 'cabin.skp'), skp.toBytes());
 }
 
+// ───────────────────────── DXF：安装板图纸（图层、块、曲线、文字、三维面） ─────────────────────────
+
+function writePlateDxf() {
+  const out = [];
+  const g = (...pairs) => {
+    for (let i = 0; i < pairs.length; i += 2) out.push(String(pairs[i]), String(pairs[i + 1]));
+  };
+  const layers = [
+    ['Outline', 7],
+    ['Center', 1],
+    ['Holes', 5],
+    ['Text', 3],
+    ['3D', 30],
+  ];
+  g(0, 'SECTION', 2, 'HEADER', 9, '$ACADVER', 1, 'AC1015', 9, '$INSUNITS', 70, 4, 0, 'ENDSEC');
+  g(0, 'SECTION', 2, 'TABLES', 0, 'TABLE', 2, 'LAYER', 70, layers.length);
+  for (const [name, color] of layers) g(0, 'LAYER', 2, name, 70, 0, 62, color, 6, 'CONTINUOUS');
+  g(0, 'ENDTAB', 0, 'ENDSEC');
+
+  // 块：螺栓孔（圆 + 十字中心线）
+  g(0, 'SECTION', 2, 'BLOCKS', 0, 'BLOCK', 8, '0', 2, 'BOLT_HOLE', 70, 0, 10, 0, 20, 0, 30, 0, 3, 'BOLT_HOLE');
+  g(0, 'CIRCLE', 8, 'Holes', 10, 0, 20, 0, 30, 0, 40, 6);
+  g(0, 'LINE', 8, 'Center', 10, -9, 20, 0, 30, 0, 11, 9, 21, 0, 31, 0);
+  g(0, 'LINE', 8, 'Center', 10, 0, 20, -9, 30, 0, 11, 0, 21, 9, 31, 0);
+  g(0, 'ENDBLK', 8, '0', 0, 'ENDSEC');
+
+  g(0, 'SECTION', 2, 'ENTITIES');
+  // 外轮廓：带一个圆角（bulge）的闭合多段线
+  const tan = Math.tan(Math.PI / 8);
+  g(0, 'LWPOLYLINE', 8, 'Outline', 90, 5, 70, 1);
+  g(10, 0, 20, 0, 10, 200, 20, 0, 10, 200, 20, 100, 42, tan, 10, 180, 20, 120, 10, 0, 20, 120);
+  // 中间的长圆孔和圆孔
+  g(0, 'CIRCLE', 8, 'Holes', 10, 100, 20, 60, 30, 0, 40, 18);
+  g(0, 'ARC', 8, 'Outline', 10, 100, 20, 60, 30, 0, 40, 32, 50, 200, 51, 340);
+  g(0, 'ELLIPSE', 8, 'Holes', 10, 150, 20, 60, 30, 0, 11, 16, 21, 0, 31, 0, 40, 0.5, 41, 0, 42, Math.PI * 2);
+  g(0, 'LINE', 8, 'Center', 10, -10, 20, 60, 30, 0, 11, 210, 21, 60, 31, 0);
+  g(0, 'LINE', 8, 'Center', 10, 100, 20, -10, 30, 0, 11, 100, 21, 130, 31, 0);
+  // 样条曲线
+  g(0, 'SPLINE', 8, 'Outline', 70, 8, 71, 3, 72, 8, 73, 4);
+  for (const k of [0, 0, 0, 0, 1, 1, 1, 1]) g(40, k);
+  for (const [x, y] of [[20, 70], [35, 100], [55, 40], [70, 75]]) g(10, x, 20, y, 30, 0);
+  // 螺栓孔：块引用（其中一个缩放 + 旋转）
+  for (const [x, y, s, r] of [[20, 20, 1, 0], [180, 20, 1, 0], [20, 100, 1, 0], [160, 100, 1.4, 30]]) {
+    g(0, 'INSERT', 8, 'Holes', 2, 'BOLT_HOLE', 10, x, 20, y, 30, 0, 41, s, 42, s, 50, r);
+  }
+  // 文字
+  g(0, 'TEXT', 8, 'Text', 10, 0, 20, 128, 30, 0, 40, 7, 1, 'Mounting plate A-01 安装板');
+  g(0, 'MTEXT', 8, 'Text', 10, 120, 20, -8, 30, 0, 40, 4, 41, 80, 71, 1, 1, 'Material: 6061 Al\\PThickness: 5 mm  %%c36');
+  g(0, 'POINT', 8, 'Center', 10, 100, 20, 60, 30, 0);
+  // 三维：一个立方体（3DFACE）和一条三维折线
+  const [x0, y0, z0, x1, y1, z1] = [230, 40, 0, 270, 80, 30];
+  const faces = [
+    [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]],
+    [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+    [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+    [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
+    [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]],
+    [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
+  ];
+  for (const f of faces) {
+    g(0, '3DFACE', 8, '3D');
+    f.forEach(([x, y, z], i) => g(10 + i, x, 20 + i, y, 30 + i, z));
+  }
+  g(0, 'POLYLINE', 8, '3D', 66, 1, 70, 8, 10, 0, 20, 0, 30, 0);
+  for (const [x, y, z] of [[230, 0, 0], [250, 0, 20], [270, 0, 0], [290, 0, 20]]) g(0, 'VERTEX', 8, '3D', 10, x, 20, y, 30, z, 70, 32);
+  g(0, 'SEQEND', 8, '3D');
+  g(0, 'ENDSEC', 0, 'EOF');
+  fs.writeFileSync(path.join(OUT, 'plate.dxf'), out.join('\n') + '\n');
+}
+
 writeGearbox();
 writeRobotArm();
 writeBracket();
 writeCabin();
+writePlateDxf();
 for (const f of fs.readdirSync(OUT)) console.log(`${f.padEnd(16)} ${fs.statSync(path.join(OUT, f)).size} bytes`);

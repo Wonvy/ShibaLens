@@ -8,6 +8,8 @@ import * as THREE from 'three';
  * - userData.slNameKey          名称为空时 UI 用来显示占位名称的 i18n key。
  * - userData.slProps            零件属性（字符串键值对），显示在属性面板。
  * - userData.slOrig             零件的原始材质（显示模式切换时用来还原）。
+ * - userData.slAnnotation       注释对象（图纸文字），不受显示模式影响、不计入三角面。
+ * - userData.slAutoColor        跟随主题变色的线条 / 文字（CAD 的 7 号色）。
  */
 
 export function isPart(o: THREE.Object3D): boolean {
@@ -18,8 +20,19 @@ export function isInternal(o: THREE.Object3D): boolean {
   return o.userData.slInternal === true;
 }
 
+/** 实体网格（不含图纸文字这类注释） */
 export function isRenderableMesh(o: THREE.Object3D): o is THREE.Mesh {
-  return (o as THREE.Mesh).isMesh === true && !isInternal(o);
+  return (o as THREE.Mesh).isMesh === true && !isInternal(o) && o.userData.slAnnotation !== true;
+}
+
+/** 线段对象（图纸的线条），不含内部的边线 */
+export function isLineObject(o: THREE.Object3D): o is THREE.LineSegments {
+  return (o as THREE.Line).isLine === true && !isInternal(o);
+}
+
+/** 所有会画出来的内容：网格、注释、线条 */
+export function isRenderable(o: THREE.Object3D): o is THREE.Mesh | THREE.LineSegments {
+  return !isInternal(o) && ((o as THREE.Mesh).isMesh === true || (o as THREE.Line).isLine === true);
 }
 
 export function contentChildren(o: THREE.Object3D): THREE.Object3D[] {
@@ -39,6 +52,26 @@ export function forEachMesh(
     for (const c of o.children) visit(c);
   };
   visit(root);
+}
+
+export function forEachRenderable(
+  root: THREE.Object3D,
+  fn: (o: THREE.Mesh | THREE.LineSegments) => void,
+  visibleOnly = false,
+): void {
+  const visit = (o: THREE.Object3D) => {
+    if (isInternal(o)) return;
+    if (visibleOnly && !o.visible) return;
+    if (isRenderable(o)) fn(o);
+    for (const c of o.children) visit(c);
+  };
+  visit(root);
+}
+
+export function forEachLine(root: THREE.Object3D, fn: (line: THREE.LineSegments) => void): void {
+  forEachRenderable(root, (o) => {
+    if (isLineObject(o)) fn(o);
+  });
 }
 
 export function containsPart(o: THREE.Object3D): boolean {
@@ -78,7 +111,7 @@ export function boxOf(
   space: THREE.Matrix4 | null = null,
 ): THREE.Box3 {
   const box = new THREE.Box3();
-  forEachMesh(
+  forEachRenderable(
     obj,
     (mesh) => {
       const g = mesh.geometry;
@@ -92,6 +125,39 @@ export function boxOf(
     visibleOnly,
   );
   return box;
+}
+
+export function segmentCount(geometry: THREE.BufferGeometry): number {
+  const pos = geometry.getAttribute('position');
+  return pos ? Math.floor(pos.count / 2) : 0;
+}
+
+const _a = new THREE.Vector3();
+const _b = new THREE.Vector3();
+const _c = new THREE.Vector3();
+const _d = new THREE.Vector3();
+
+/** 网格的表面积和有符号体积（世界坐标）；体积只有封闭网格才有意义 */
+export function areaAndVolume(mesh: THREE.Mesh): { area: number; volume: number } {
+  const g = mesh.geometry;
+  const pos = g.getAttribute('position');
+  if (!pos) return { area: 0, volume: 0 };
+  const index = g.index;
+  const count = index ? index.count : pos.count;
+  const m = mesh.matrixWorld;
+  let area = 0;
+  let volume = 0;
+  for (let i = 0; i + 2 < count; i += 3) {
+    const ia = index ? index.getX(i) : i;
+    const ib = index ? index.getX(i + 1) : i + 1;
+    const ic = index ? index.getX(i + 2) : i + 2;
+    _a.fromBufferAttribute(pos, ia).applyMatrix4(m);
+    _b.fromBufferAttribute(pos, ib).applyMatrix4(m);
+    _c.fromBufferAttribute(pos, ic).applyMatrix4(m);
+    volume += _a.dot(_d.copy(_b).cross(_c)) / 6;
+    area += _b.sub(_a).cross(_c.sub(_a)).length() / 2;
+  }
+  return { area, volume };
 }
 
 export function triangleCount(geometry: THREE.BufferGeometry): number {
@@ -201,12 +267,16 @@ export function normalizeModel(input: THREE.Object3D, fileName = ''): THREE.Obje
   });
   if (!hasParts) {
     root.traverse((o) => {
-      if (isRenderableMesh(o)) o.userData.slPart = true;
+      if (isRenderableMesh(o) || isLineObject(o)) o.userData.slPart = true;
     });
   }
 
   const cache = new Map<THREE.Material, THREE.Material>();
   root.traverse((o) => {
+    if (isLineObject(o)) {
+      o.userData.slOrig = o.material;
+      return;
+    }
     if (!isRenderableMesh(o)) return;
     const mat = o.material;
     o.material = Array.isArray(mat) ? mat.map((m) => toStandard(m, cache)) : toStandard(mat, cache);
@@ -226,8 +296,11 @@ export function disposeObject(root: THREE.Object3D): void {
     if (mesh.geometry) geometries.add(mesh.geometry);
     // 内部对象（边线）和显示模式材质是 Viewer 共享的，不能在这里释放
     if (isInternal(o)) return;
-    const orig = (o.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[] | undefined;
-    if (orig) (Array.isArray(orig) ? orig : [orig]).forEach((m) => materials.add(m));
+    // 当前材质，以及被材质库替换掉的文件原始材质
+    for (const key of ['slOrig', 'slImported'] as const) {
+      const mat = (o.userData[key] ?? (key === 'slOrig' ? mesh.material : undefined)) as THREE.Material | THREE.Material[] | undefined;
+      if (mat) (Array.isArray(mat) ? mat : [mat]).forEach((m) => materials.add(m));
+    }
   });
   for (const g of geometries) {
     g.disposeBoundsTree?.();

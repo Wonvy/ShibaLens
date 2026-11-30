@@ -1,25 +1,40 @@
 import * as THREE from 'three';
 import CameraControls from 'camera-controls';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import { Emitter } from './emitter';
 import { ExplodeController } from './explode';
+import { createEnvironment, loadEnvironmentFile } from './environments';
+import { createPhysicalMaterial, ensureBoxUVs, updatePhysicalMaterial } from './materials';
+import { MeasureController, type SnapPoint } from './measure';
+import { MaterialPreview } from './preview';
 import {
+  areaAndVolume,
   boxOf,
   collectParts,
   contentChildren,
   disposeObject,
+  forEachLine,
   forEachMesh,
+  forEachRenderable,
   isAncestorOrSelf,
   isInternal,
+  isLineObject,
   isPart,
   isRenderableMesh,
   normalizeModel,
+  segmentCount,
   triangleCount,
 } from './model';
 import type {
   DisplayMode,
   ExplodeMode,
+  MaterialDef,
+  RenderImageOptions,
+  RenderMode,
+  RenderSettings,
+  MeasureFormatter,
+  MeasureTool,
+  Measurement,
   ModelInfo,
   ModelStats,
   ObjectInfo,
@@ -35,11 +50,32 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
+type PathTracer = import('three-gpu-pathtracer').WebGLPathTracer;
+
+export const DEFAULT_RENDER_SETTINGS: RenderSettings = {
+  environment: 'neutral',
+  environmentIntensity: 1,
+  environmentRotation: 0,
+  background: 'theme',
+  backgroundColor: '#20232a',
+  groundShadow: false,
+  headlight: true,
+  toneMapping: 'neutral',
+  exposure: 1,
+};
+
+const TONE_MAPPING: Record<RenderSettings['toneMapping'], THREE.ToneMapping> = {
+  neutral: THREE.NeutralToneMapping,
+  aces: THREE.ACESFilmicToneMapping,
+  agx: THREE.AgXToneMapping,
+};
+
 export const DEFAULT_VIEWER_THEME: ViewerTheme = {
   edgeOnSurface: '#1c2230',
   lineOnBackground: '#2a3346',
   hiddenLineFill: '#f4f6f9',
   selection: '#ff8a1f',
+  measure: '#0d7cff',
   screenshotBackground: '#eef1f5',
   environmentIntensity: 0.85,
 };
@@ -58,6 +94,10 @@ const VIEW_DIRECTIONS: Record<StandardView, [number, number, number]> = {
 /** 边线角度阈值：相邻面夹角超过这个值才画边 */
 const EDGE_THRESHOLD_DEG = 25;
 
+/** 吸附半径（屏幕像素） */
+const SNAP_POINT_PX = 11;
+const SNAP_EDGE_PX = 7;
+
 interface ModeMaterials {
   selected: THREE.MeshStandardMaterial;
   wire: THREE.MeshBasicMaterial;
@@ -68,6 +108,9 @@ interface ModeMaterials {
   edgeLine: THREE.LineBasicMaterial;
   edgeXray: THREE.LineBasicMaterial;
   edgeSelected: THREE.LineBasicMaterial;
+  lineSelected: THREE.LineBasicMaterial;
+  /** 着色模式下的选中效果：半透明叠色，不遮挡零件本身的材质 */
+  selectOverlay: THREE.MeshBasicMaterial;
 }
 
 function createModeMaterials(): ModeMaterials {
@@ -82,6 +125,16 @@ function createModeMaterials(): ModeMaterials {
     edgeLine: new THREE.LineBasicMaterial(),
     edgeXray: new THREE.LineBasicMaterial({ transparent: true, opacity: 0.45, depthWrite: false }),
     edgeSelected: new THREE.LineBasicMaterial(),
+    lineSelected: new THREE.LineBasicMaterial(),
+    selectOverlay: new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    }),
   };
 }
 
@@ -99,11 +152,29 @@ export class Viewer {
   private readonly headlight = new THREE.DirectionalLight(0xffffff, 1.4);
   /** 处理 Z 轴朝上的模型：整体旋转到 three.js 的 Y 轴朝上 */
   private readonly wrapper = new THREE.Group();
-  private readonly envTexture: THREE.Texture;
+  private envTexture: THREE.Texture;
+  private customEnvironment: THREE.Texture | null = null;
+  private renderSettings: RenderSettings = { ...DEFAULT_RENDER_SETTINGS };
+  /** 地面：实时渲染用 ShadowMaterial 接收阴影，光线追踪用 matte 材质当阴影接收面 */
+  private readonly ground: THREE.Mesh;
+  private readonly groundShadowMaterial = new THREE.ShadowMaterial({ opacity: 0.3 });
+  private readonly groundMatteMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
+  private readonly shadowLight = new THREE.DirectionalLight(0xffffff, 0);
+  private preview: MaterialPreview | null = null;
+  private pathTracer: PathTracer | null = null;
+  private renderMode: RenderMode = 'raster';
+  private ptSceneDirty = false;
+  private ptMaterialsDirty = false;
+  private ptSceneChangedAt = 0;
+  private ptMaxSamples = 2000;
+  private lastSampleEmit = 0;
+  private offline: { target: number; resolve: (b: Blob) => void; reject: (e: unknown) => void; onProgress?: (r: number) => void; restore: () => void } | null = null;
+  private displayModeBeforeRender: DisplayMode | null = null;
   private readonly mats = createModeMaterials();
   private readonly xrayCache = new Map<THREE.Material, THREE.Material>();
   private readonly edgesCache = new Map<THREE.BufferGeometry, THREE.EdgesGeometry>();
   private readonly explode = new ExplodeController();
+  private readonly measure: MeasureController;
   private readonly raycaster = new THREE.Raycaster();
   private readonly resizeObserver: ResizeObserver;
 
@@ -123,6 +194,8 @@ export class Viewer {
   private raf = 0;
   private disposed = false;
   private pointerDown: { x: number; y: number } | null = null;
+  private hoverPointer: { clientX: number; clientY: number } | null = null;
+  private hoverQueued = false;
 
   constructor(private readonly container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -140,10 +213,27 @@ export class Viewer {
     this.scene.add(this.perspCam, this.orthoCam, this.wrapper);
     this.attachHeadlight(this.perspCam);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    this.envTexture = createEnvironment(DEFAULT_RENDER_SETTINGS.environment as 'neutral');
     this.scene.environment = this.envTexture;
+
+    this.renderer.shadowMap.type = THREE.VSMShadowMap;
+    this.shadowLight.castShadow = true;
+    this.shadowLight.shadow.mapSize.set(2048, 2048);
+    this.shadowLight.shadow.radius = 10;
+    this.shadowLight.shadow.blurSamples = 16;
+    this.shadowLight.shadow.bias = -0.0005;
+    this.scene.add(this.shadowLight, this.shadowLight.target);
+    (this.groundMatteMaterial as THREE.MeshStandardMaterial & { matte: boolean }).matte = true;
+    this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.groundShadowMaterial);
+    this.ground.rotation.x = -Math.PI / 2;
+    this.ground.receiveShadow = true;
+    this.ground.visible = false;
+    this.ground.userData.slInternal = true;
+    this.ground.raycast = () => {};
+    this.scene.add(this.ground);
+
+    this.measure = new MeasureController(container);
+    this.scene.add(this.measure.group);
 
     this.controls = new CameraControls(this.perspCam, canvas);
     this.controls.dollyToCursor = true;
@@ -161,6 +251,8 @@ export class Viewer {
 
     canvas.addEventListener('pointerdown', this.onPointerDown);
     canvas.addEventListener('pointerup', this.onPointerUp);
+    canvas.addEventListener('pointermove', this.onPointerMove);
+    canvas.addEventListener('pointerleave', this.onPointerLeave);
     canvas.addEventListener('dblclick', this.onDoubleClick);
 
     this.raf = requestAnimationFrame(this.loop);
@@ -173,21 +265,30 @@ export class Viewer {
     const model = normalizeModel(root, info.name);
     if (!model.name) model.name = info.name;
     this.model = model;
-    this.info = info;
     this.wrapper.rotation.set(info.upAxis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.add(model);
     this.wrapper.updateMatrixWorld(true);
+    this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
 
     forEachMesh(model, (mesh) => this.applyMaterials(mesh, false));
+    this.applyAutoColors();
 
     const sphere = boxOf(model).getBoundingSphere(new THREE.Sphere());
     this.radius = Math.max(sphere.radius, 1e-6);
     this.orthoHeight = this.radius * 2.5;
     this.controls.maxDistance = this.radius * 60;
     this.updateOrthoFrustum();
-    this.setView('iso', false);
 
-    this.events.emit('model', info);
+    // 平面图纸（例如二维 DXF）：沿上方向几乎没有厚度，默认俯视
+    const size = this.modelBox(model).getSize(new THREE.Vector3());
+    const thickness = info.upAxis === 'Z' ? size.z : size.y;
+    const flat = thickness <= Math.max(size.x, size.y, size.z) * 1e-6;
+    this.info = { ...info, flat };
+    this.updateGround();
+    this.markSceneDirty();
+    this.setView(flat ? 'top' : 'iso', false);
+
+    this.events.emit('model', this.info);
     this.events.emit('tree', null);
     this.events.emit('explode', 0);
     this.needsRender = true;
@@ -198,6 +299,9 @@ export class Viewer {
     this.explode.reset();
     this.explodeAnim = null;
     this.explodeFactor = 0;
+    this.measure.clear();
+    this.events.emit('measure', []);
+    this.events.emit('measurePending', 0);
     if (this.selectedId !== null) {
       this.selectedId = null;
       this.events.emit('selection', null);
@@ -227,7 +331,10 @@ export class Viewer {
     this.info = { ...this.info, upAxis: axis };
     this.wrapper.rotation.set(axis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.updateMatrixWorld(true);
+    this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
     if (factor > 0) this.applyExplode(factor);
+    this.updateGround();
+    this.markSceneDirty();
     this.events.emit('model', this.info);
     this.fitAll(true);
   }
@@ -257,14 +364,32 @@ export class Viewer {
     this.mats.edgeLine.color.set(theme.lineOnBackground);
     this.mats.edgeXray.color.set(theme.lineOnBackground);
     this.mats.edgeSelected.color.copy(sel);
-    this.scene.environmentIntensity = theme.environmentIntensity;
+    this.mats.lineSelected.color.copy(sel);
+    this.mats.selectOverlay.color.copy(sel);
+    this.applyEnvironmentIntensity();
+    this.measure.setColor(theme.measure);
+    this.applyAutoColors();
     this.needsRender = true;
+  }
+
+  /** CAD 图纸里的 7 号色：亮色背景画黑线，暗色背景画白线 */
+  private applyAutoColors(): void {
+    this.model?.traverse((o) => {
+      if (o.userData.slAutoColor !== true) return;
+      const m = (o.userData.slOrig ?? (o as THREE.Mesh).material) as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
+      m.color?.set(this.theme.lineOnBackground);
+    });
   }
 
   private refreshMaterials(): void {
     if (!this.model) return;
     const selected = this.selectedId !== null ? this.model.getObjectById(this.selectedId) ?? null : null;
-    forEachMesh(this.model, (mesh) => this.applyMaterials(mesh, selected !== null && isAncestorOrSelf(selected, mesh)));
+    const isSel = (o: THREE.Object3D) => selected !== null && isAncestorOrSelf(selected, o);
+    forEachMesh(this.model, (mesh) => this.applyMaterials(mesh, isSel(mesh)));
+    forEachLine(this.model, (line) => {
+      line.material = isSel(line) ? this.mats.lineSelected : (line.userData.slOrig as THREE.Material);
+    });
+    this.ptMaterialsDirty = true;
     this.needsRender = true;
   }
 
@@ -274,21 +399,37 @@ export class Viewer {
     mesh.material = Array.isArray(orig) ? orig.map(pick) : pick(orig);
 
     const mode = this.displayMode;
-    const needEdges = mode === 'shadedEdges' || mode === 'hiddenLine' || mode === 'xray';
+    const shadedMode = mode === 'shaded' || mode === 'shadedEdges';
+    const needEdges = mode !== 'wireframe' && (mode !== 'shaded' || selected) && this.renderMode === 'raster';
     let edges = mesh.userData.slEdges as THREE.LineSegments | undefined;
     if (needEdges) {
       edges ??= this.createEdges(mesh);
       edges.visible = true;
-      edges.material =
-        mode === 'shadedEdges'
+      edges.material = selected
+        ? this.mats.edgeSelected
+        : mode === 'shadedEdges'
           ? this.mats.edgeSurface
-          : selected
-            ? this.mats.edgeSelected
-            : mode === 'hiddenLine'
-              ? this.mats.edgeLine
-              : this.mats.edgeXray;
+          : mode === 'hiddenLine'
+            ? this.mats.edgeLine
+            : this.mats.edgeXray;
     } else if (edges) {
       edges.visible = false;
+    }
+
+    // 着色模式下选中：叠一层半透明高亮，零件自己的材质仍然看得见
+    let overlay = mesh.userData.slSelectOverlay as THREE.Mesh | undefined;
+    if (selected && shadedMode && this.renderMode === 'raster') {
+      if (!overlay) {
+        overlay = new THREE.Mesh(mesh.geometry, this.mats.selectOverlay);
+        overlay.userData.slInternal = true;
+        overlay.raycast = () => {};
+        overlay.renderOrder = 1;
+        mesh.add(overlay);
+        mesh.userData.slSelectOverlay = overlay;
+      }
+      overlay.visible = true;
+    } else if (overlay) {
+      overlay.visible = false;
     }
   }
 
@@ -296,7 +437,7 @@ export class Viewer {
     switch (this.displayMode) {
       case 'shaded':
       case 'shadedEdges':
-        return selected ? this.mats.selected : m;
+        return m;
       case 'wireframe':
         return selected ? this.mats.wireSelected : this.mats.wire;
       case 'hiddenLine':
@@ -318,19 +459,24 @@ export class Viewer {
         side: THREE.DoubleSide,
         roughness: 0.4,
         metalness: 0,
+        vertexColors: (m as THREE.MeshStandardMaterial).vertexColors,
       });
       this.xrayCache.set(m, x);
     }
     return x;
   }
 
-  private createEdges(mesh: THREE.Mesh): THREE.LineSegments {
-    let geometry = this.edgesCache.get(mesh.geometry);
-    if (!geometry) {
-      geometry = new THREE.EdgesGeometry(mesh.geometry, EDGE_THRESHOLD_DEG);
-      this.edgesCache.set(mesh.geometry, geometry);
+  private getEdges(geometry: THREE.BufferGeometry): THREE.EdgesGeometry {
+    let edges = this.edgesCache.get(geometry);
+    if (!edges) {
+      edges = new THREE.EdgesGeometry(geometry, EDGE_THRESHOLD_DEG);
+      this.edgesCache.set(geometry, edges);
     }
-    const lines = new THREE.LineSegments(geometry, this.mats.edgeSurface);
+    return edges;
+  }
+
+  private createEdges(mesh: THREE.Mesh): THREE.LineSegments {
+    const lines = new THREE.LineSegments(this.getEdges(mesh.geometry), this.mats.edgeSurface);
     lines.userData.slInternal = true;
     lines.raycast = () => {};
     mesh.add(lines);
@@ -385,6 +531,7 @@ export class Viewer {
       this.controls.setLookAt(p.x, p.y, p.z, target.x, target.y, target.z, false);
     }
     this.updateClipping();
+    this.pathTracer?.setCamera(this.camera);
     this.needsRender = true;
   }
 
@@ -449,8 +596,328 @@ export class Viewer {
     if (!this.model) return;
     this.explode.apply(this.model, this.explodeMode, factor, this.wrapper.quaternion);
     this.explodeFactor = factor;
+    this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('explode', factor);
+  }
+
+  // ───────────────────────── 测量 ─────────────────────────
+
+  /** 进入 / 退出测量模式；测量模式下点击模型是取点，不是选中 */
+  setMeasureTool(tool: MeasureTool | null): void {
+    this.measure.setTool(tool);
+    this.renderer.domElement.style.cursor = tool ? 'crosshair' : '';
+    this.events.emit('measurePending', 0);
+    this.needsRender = true;
+  }
+
+  getMeasureTool(): MeasureTool | null {
+    return this.measure.tool;
+  }
+
+  setMeasureFormatter(formatter: MeasureFormatter): void {
+    this.measure.setFormatter(formatter);
+    this.needsRender = true;
+  }
+
+  /** 取消正在进行的测量（已点的点作废） */
+  cancelMeasure(): boolean {
+    const had = this.measure.pendingCount > 0;
+    this.measure.cancelPending();
+    this.events.emit('measurePending', 0);
+    this.needsRender = true;
+    return had;
+  }
+
+  getMeasurements(): Measurement[] {
+    return this.measure.list();
+  }
+
+  removeMeasurement(id: number): void {
+    this.measure.remove(id);
+    this.events.emit('measure', this.measure.list());
+    this.needsRender = true;
+  }
+
+  clearMeasurements(): void {
+    this.measure.clear();
+    this.events.emit('measure', []);
+    this.events.emit('measurePending', 0);
+    this.needsRender = true;
+  }
+
+  // ───────────────────────── 材质 ─────────────────────────
+
+  private modelSize(): number {
+    return this.radius * 2;
+  }
+
+  /** 给对象（零件或组件下的所有网格）指定材质；同一次指定共用一个材质实例 */
+  assignMaterial(id: number, def: MaterialDef): void {
+    const target = this.getObject(id);
+    if (!target) return;
+    const material = createPhysicalMaterial(def, this.modelSize());
+    forEachMesh(target, (mesh) => {
+      if (!('slImported' in mesh.userData)) mesh.userData.slImported = mesh.userData.slOrig;
+      // 几何体按面分了组（例如 STEP 的分色面）时，用同一个材质填满材质数组，光线追踪按组取材质
+      const groups = mesh.geometry.groups.length;
+      mesh.userData.slOrig = groups > 1 ? Array.from({ length: groups }, () => material) : material;
+      mesh.userData.slMaterialDef = def;
+      if (def.pattern && def.pattern !== 'none') ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
+    });
+    this.refreshMaterials();
+    this.markSceneDirty();
+    this.events.emit('material', id);
+  }
+
+  /** 实时修改已指定的材质（材质编辑器拖滑块时调用） */
+  updateMaterial(id: number, def: MaterialDef): void {
+    const target = this.getObject(id);
+    if (!target) return;
+    const touched = new Set<THREE.MeshPhysicalMaterial>();
+    forEachMesh(target, (mesh) => {
+      const orig = mesh.userData.slOrig as THREE.Material | THREE.Material[];
+      const m = Array.isArray(orig) ? orig[0] : orig;
+      if (mesh.userData.slMaterialDef && (m as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
+        touched.add(m as THREE.MeshPhysicalMaterial);
+        mesh.userData.slMaterialDef = def;
+        if (def.pattern && def.pattern !== 'none') ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
+      }
+    });
+    if (!touched.size) return this.assignMaterial(id, def);
+    for (const m of touched) {
+      updatePhysicalMaterial(m, def, this.modelSize());
+      this.xrayCache.get(m)?.dispose();
+      this.xrayCache.delete(m);
+    }
+    this.refreshMaterials();
+    this.events.emit('material', id);
+  }
+
+  /** 恢复文件里的原始材质 */
+  resetMaterial(id: number): void {
+    const target = this.getObject(id);
+    if (!target) return;
+    forEachMesh(target, (mesh) => {
+      if (!('slImported' in mesh.userData)) return;
+      mesh.userData.slOrig = mesh.userData.slImported;
+      delete mesh.userData.slImported;
+      delete mesh.userData.slMaterialDef;
+    });
+    this.refreshMaterials();
+    this.markSceneDirty();
+    this.events.emit('material', id);
+  }
+
+  /** 对象当前指定的材质；用的是文件原始材质时返回 null */
+  getMaterial(id: number): MaterialDef | null {
+    const target = this.getObject(id);
+    if (!target) return null;
+    let def: MaterialDef | null = null;
+    forEachMesh(target, (mesh) => {
+      def ??= (mesh.userData.slMaterialDef as MaterialDef | undefined) ?? null;
+    });
+    return def;
+  }
+
+  /** 材质球缩略图（data URL） */
+  materialThumbnail(def: MaterialDef): string {
+    this.preview ??= new MaterialPreview();
+    return this.preview.thumbnail(def);
+  }
+
+  // ───────────────────────── 环境与渲染 ─────────────────────────
+
+  getRenderSettings(): RenderSettings {
+    return { ...this.renderSettings };
+  }
+
+  setRenderSettings(patch: Partial<RenderSettings>): void {
+    const prev = this.renderSettings;
+    const next = { ...prev, ...patch };
+    this.renderSettings = next;
+
+    if (next.environment !== prev.environment || patch.environment) {
+      if (next.environment === 'custom') {
+        if (this.customEnvironment) this.envTexture = this.customEnvironment;
+      } else {
+        this.envTexture = createEnvironment(next.environment);
+      }
+      this.scene.environment = this.envTexture;
+    }
+    const rot = THREE.MathUtils.degToRad(next.environmentRotation);
+    this.scene.environmentRotation.set(0, rot, 0);
+    this.scene.backgroundRotation.set(0, rot, 0);
+    this.applyEnvironmentIntensity();
+
+    if (next.background === 'environment') {
+      this.scene.background = this.envTexture;
+      this.scene.backgroundBlurriness = 0.12;
+    } else if (next.background === 'color') {
+      this.scene.background = new THREE.Color(next.backgroundColor);
+    } else {
+      this.scene.background = null;
+    }
+
+    this.headlight.intensity = next.headlight && this.renderMode === 'raster' ? 1.4 : 0;
+    this.renderer.toneMapping = TONE_MAPPING[next.toneMapping];
+    this.renderer.toneMappingExposure = next.exposure;
+
+    if (next.groundShadow !== prev.groundShadow) {
+      this.renderer.shadowMap.enabled = next.groundShadow;
+      this.applyShadowCasting();
+      this.updateGround();
+      this.markSceneDirty();
+    }
+    this.pathTracer?.updateEnvironment();
+    this.pathTracer?.updateLights();
+    this.needsRender = true;
+  }
+
+  /** 导入 HDR / EXR / 普通全景图作为环境 */
+  async loadEnvironment(file: File): Promise<void> {
+    const tex = await loadEnvironmentFile(file);
+    this.customEnvironment?.dispose();
+    this.customEnvironment = tex;
+    this.setRenderSettings({ environment: 'custom' });
+  }
+
+  private applyEnvironmentIntensity(): void {
+    const k = this.renderSettings.environmentIntensity * this.theme.environmentIntensity;
+    this.scene.environmentIntensity = k;
+    this.scene.backgroundIntensity = this.renderSettings.environmentIntensity;
+  }
+
+  private applyShadowCasting(): void {
+    const on = this.renderSettings.groundShadow;
+    if (this.model) {
+      forEachMesh(this.model, (m) => {
+        m.castShadow = on;
+        m.receiveShadow = on;
+      });
+    }
+  }
+
+  /** 地面放在模型（未爆炸时）的底部，阴影灯从上方照下来 */
+  private updateGround(): void {
+    if (!this.model) {
+      this.ground.visible = false;
+      return;
+    }
+    const box = boxOf(this.model);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const r = this.radius;
+    this.ground.position.set(center.x, box.min.y - r * 0.002, center.z);
+    this.ground.scale.setScalar(r * 24);
+    this.ground.visible = this.renderSettings.groundShadow && !this.info?.flat;
+    this.shadowLight.position.set(center.x + r * 0.6, center.y + r * 4, center.z + r * 0.9);
+    this.shadowLight.target.position.copy(center);
+    const cam = this.shadowLight.shadow.camera;
+    cam.left = cam.bottom = -r * 1.8;
+    cam.right = cam.top = r * 1.8;
+    cam.near = r * 0.5;
+    cam.far = r * 8;
+    cam.updateProjectionMatrix();
+    this.shadowLight.shadow.needsUpdate = true;
+    this.applyShadowCasting();
+  }
+
+  getRenderMode(): RenderMode {
+    return this.renderMode;
+  }
+
+  /** 光线追踪：第一次开启时才加载 three-gpu-pathtracer */
+  async setRenderMode(mode: RenderMode): Promise<void> {
+    if (mode === this.renderMode) return;
+    if (mode === 'pathtrace') {
+      const { WebGLPathTracer } = await import('three-gpu-pathtracer');
+      if (!this.pathTracer) {
+        const pt = new WebGLPathTracer(this.renderer);
+        pt.bounces = 6;
+        pt.transmissiveBounces = 10;
+        pt.filterGlossyFactor = 0.4;
+        pt.minSamples = 1;
+        pt.renderDelay = 60;
+        pt.fadeDuration = 250;
+        pt.dynamicLowRes = true;
+        pt.lowResScale = 0.35;
+        this.pathTracer = pt;
+      }
+      this.renderMode = 'pathtrace';
+      // 光线追踪只算网格：辅助线、测量线先藏起来，显示模式切回着色
+      this.displayModeBeforeRender = this.displayMode;
+      this.displayMode = 'shaded';
+      this.measure.group.visible = false;
+      this.ground.material = this.groundMatteMaterial;
+      this.headlight.intensity = 0;
+      this.refreshMaterials();
+      this.pathTracer.setScene(this.scene, this.camera);
+      this.ptSceneDirty = false;
+    } else {
+      this.offline?.reject(new Error('cancelled'));
+      this.offline = null;
+      this.renderMode = 'raster';
+      if (this.displayModeBeforeRender) this.displayMode = this.displayModeBeforeRender;
+      this.displayModeBeforeRender = null;
+      this.measure.group.visible = true;
+      this.ground.material = this.groundShadowMaterial;
+      this.headlight.intensity = this.renderSettings.headlight ? 1.4 : 0;
+      this.refreshMaterials();
+    }
+    this.events.emit('renderMode', this.renderMode);
+    this.events.emit('renderSamples', 0);
+    this.needsRender = true;
+  }
+
+  /**
+   * 渲染出图：用光线追踪累积指定的采样数，可以放大分辨率。
+   * 过程中会临时提高画布分辨率，完成后恢复。
+   */
+  async renderImage(options: RenderImageOptions): Promise<Blob> {
+    const wasRaster = this.renderMode === 'raster';
+    await this.setRenderMode('pathtrace');
+    const pt = this.pathTracer!;
+    const ratio = this.renderer.getPixelRatio();
+    const { width, height } = this.size();
+    const maxSize = this.renderer.capabilities.maxTextureSize;
+    const scale = Math.min(options.scale, maxSize / (Math.max(width, height) * ratio));
+    this.renderer.setPixelRatio(ratio * scale);
+    this.renderer.setSize(width, height, false);
+    pt.dynamicLowRes = false;
+    pt.renderDelay = 0;
+    pt.fadeDuration = 0;
+    pt.updateCamera();
+    pt.reset();
+    this.controls.enabled = false;
+
+    const restore = () => {
+      this.renderer.setPixelRatio(ratio);
+      this.renderer.setSize(width, height, false);
+      pt.dynamicLowRes = true;
+      pt.renderDelay = 60;
+      pt.fadeDuration = 250;
+      this.controls.enabled = true;
+      pt.updateCamera();
+      pt.reset();
+      if (wasRaster) void this.setRenderMode('raster');
+    };
+
+    return new Promise<Blob>((resolve, reject) => {
+      this.offline = { target: Math.max(1, options.samples), resolve, reject, onProgress: options.onProgress, restore };
+      options.signal?.addEventListener('abort', () => {
+        if (!this.offline || this.offline.resolve !== resolve) return;
+        this.offline = null;
+        restore();
+        reject(new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  }
+
+  private markSceneDirty(): void {
+    if (this.renderMode !== 'pathtrace') return;
+    this.ptSceneDirty = true;
+    this.ptSceneChangedAt = performance.now();
   }
 
   // ───────────────────────── 选择 & 可见性 ─────────────────────────
@@ -477,6 +944,7 @@ export class Viewer {
     if (!o) return;
     o.visible = visible;
     if (visible) for (let p = o.parent; p && p !== this.wrapper; p = p.parent) p.visible = true;
+    this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('tree', null);
   }
@@ -489,12 +957,14 @@ export class Viewer {
     for (const part of collectParts(this.model)) {
       if (!isAncestorOrSelf(target, part)) part.visible = false;
     }
+    this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('tree', null);
   }
 
   showAll(): void {
     this.setAllVisible(true);
+    this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('tree', null);
   }
@@ -521,7 +991,7 @@ export class Viewer {
         nameKey: o.userData.slNameKey as string | undefined,
         kind: part ? 'part' : 'assembly',
         visible: o.visible,
-        children: part ? [] : contentChildren(o).filter((c) => c.children.length > 0 || isRenderableMesh(c)).map(build),
+        children: part ? [] : contentChildren(o).filter((c) => c.children.length > 0 || isRenderableMesh(c) || isLineObject(c)).map(build),
       };
     };
     return build(this.model);
@@ -537,12 +1007,16 @@ export class Viewer {
     if (!this.model) return null;
     let meshes = 0;
     let triangles = 0;
+    let segments = 0;
     forEachMesh(this.model, (m) => {
       meshes++;
       triangles += triangleCount(m.geometry);
     });
+    forEachLine(this.model, (l) => {
+      segments += segmentCount(l.geometry);
+    });
     const size = this.modelBox(this.model).getSize(new THREE.Vector3());
-    return { parts: collectParts(this.model).length, meshes, triangles, size: [size.x, size.y, size.z] };
+    return { parts: collectParts(this.model).length, meshes, triangles, segments, size: [size.x, size.y, size.z] };
   }
 
   getObjectInfo(id: number): ObjectInfo | null {
@@ -551,11 +1025,23 @@ export class Viewer {
     const path: string[] = [];
     for (let p = o.parent; p && p !== this.wrapper; p = p.parent) path.unshift(p.name);
     let triangles = 0;
+    let segments = 0;
+    let area = 0;
+    let volume = 0;
+    const solid = this.info?.solid === true;
     const materials = new Set<string>();
     forEachMesh(o, (m) => {
       triangles += triangleCount(m.geometry);
+      if (solid) {
+        const av = areaAndVolume(m);
+        area += av.area;
+        volume += av.volume;
+      }
       const orig = m.userData.slOrig as THREE.Material | THREE.Material[];
       for (const mat of Array.isArray(orig) ? orig : [orig]) if (mat.name) materials.add(mat.name);
+    });
+    forEachLine(o, (l) => {
+      segments += segmentCount(l.geometry);
     });
     const size = this.modelBox(o).getSize(new THREE.Vector3());
     return {
@@ -566,7 +1052,10 @@ export class Viewer {
       path,
       parts: collectParts(o).length,
       triangles,
+      segments,
       size: [size.x, size.y, size.z],
+      area: solid && triangles ? area : undefined,
+      volume: solid && triangles ? Math.abs(volume) : undefined,
       materials: [...materials],
       properties: (o.userData.slProps as Record<string, string> | undefined) ?? {},
     };
@@ -575,15 +1064,22 @@ export class Viewer {
   // ───────────────────────── 截图 ─────────────────────────
 
   async screenshot(): Promise<Blob> {
-    this.renderer.render(this.scene, this.camera);
+    if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
+    else this.renderer.render(this.scene, this.camera);
+    return this.captureCanvas();
+  }
+
+  private captureCanvas(): Promise<Blob> {
     const src = this.renderer.domElement;
     const canvas = document.createElement('canvas');
     canvas.width = src.width;
     canvas.height = src.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
-    ctx.fillStyle = this.theme.screenshotBackground;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (this.renderSettings.background === 'theme') {
+      ctx.fillStyle = this.theme.screenshotBackground;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
     ctx.drawImage(src, 0, 0);
     return new Promise((resolve, reject) =>
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png'),
@@ -602,6 +1098,7 @@ export class Viewer {
   private onResize(): void {
     const { width, height } = this.size();
     this.renderer.setSize(width, height, false);
+    this.measure.setSize(width, height);
     this.perspCam.aspect = width / height;
     this.perspCam.updateProjectionMatrix();
     this.updateOrthoFrustum();
@@ -654,12 +1151,62 @@ export class Viewer {
       if (t >= 1) this.explodeAnim = null;
     }
 
+    if (this.renderMode === 'pathtrace' && this.pathTracer) {
+      this.renderPathTraced(moved, now);
+      return;
+    }
+
     if (moved || this.needsRender) {
       this.updateClipping();
+      if (this.measure.hasContent()) this.measure.update();
       this.renderer.render(this.scene, this.camera);
+      this.measure.render(this.camera);
       this.needsRender = false;
     }
   };
+
+  private renderPathTraced(moved: boolean, now: number): void {
+    const pt = this.pathTracer!;
+    if (moved) {
+      this.updateClipping();
+      pt.updateCamera();
+    }
+    // 几何体变了（爆炸、显隐）：停顿一会儿再重建，避免拖动滑块时反复重建
+    if (this.ptSceneDirty && now - this.ptSceneChangedAt > 250 && !this.explodeAnim) {
+      this.ptSceneDirty = false;
+      pt.setScene(this.scene, this.camera);
+    }
+    if (this.ptMaterialsDirty) {
+      this.ptMaterialsDirty = false;
+      pt.updateMaterials();
+      pt.reset();
+    }
+    this.needsRender = false;
+    const target = this.offline?.target ?? this.ptMaxSamples;
+    if (pt.samples < target) pt.renderSample();
+    if (now - this.lastSampleEmit > 200) {
+      this.lastSampleEmit = now;
+      this.events.emit('renderSamples', Math.floor(pt.samples));
+    }
+    const off = this.offline;
+    if (off) {
+      off.onProgress?.(Math.min(1, pt.samples / off.target));
+      if (pt.samples >= off.target) {
+        this.offline = null;
+        // 必须在同一帧里读画布（没有开启 preserveDrawingBuffer）
+        this.captureCanvas().then(
+          (blob) => {
+            off.restore();
+            off.resolve(blob);
+          },
+          (err) => {
+            off.restore();
+            off.reject(err);
+          },
+        );
+      }
+    }
+  }
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     this.pointerDown = e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
@@ -671,39 +1218,153 @@ export class Viewer {
     if (!down || e.button !== 0) return;
     // 拖动旋转不算点击
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+    if (this.measure.tool) {
+      const snap = this.snapAt(e);
+      if (!snap) return;
+      const result = this.measure.addPoint(snap);
+      this.events.emit('measurePending', this.measure.pendingCount);
+      if (result) this.events.emit('measure', this.measure.list());
+      this.needsRender = true;
+      return;
+    }
     this.select(this.pick(e));
   };
 
+  /** 测量模式下：鼠标移动时显示吸附点（每帧最多算一次） */
+  private readonly onPointerMove = (e: PointerEvent): void => {
+    if (!this.measure.tool || e.buttons !== 0) return;
+    this.hoverPointer = { clientX: e.clientX, clientY: e.clientY };
+    if (this.hoverQueued) return;
+    this.hoverQueued = true;
+    requestAnimationFrame(() => {
+      this.hoverQueued = false;
+      if (!this.measure.tool || !this.hoverPointer) return;
+      this.measure.setHover(this.snapAt(this.hoverPointer));
+      this.needsRender = true;
+    });
+  };
+
+  private readonly onPointerLeave = (): void => {
+    this.hoverPointer = null;
+    if (this.measure.tool) {
+      this.measure.setHover(null);
+      this.needsRender = true;
+    }
+  };
+
   private readonly onDoubleClick = (e: MouseEvent): void => {
+    if (this.measure.tool) return;
     const id = this.pick(e);
     if (id !== null) this.fitObject(id);
     else this.fitAll();
   };
 
-  /** 屏幕坐标 → 命中的零件 id */
-  pick(e: { clientX: number; clientY: number }): number | null {
+  /** 一个屏幕像素在某点处对应的世界长度 */
+  private worldPerPixel(at: THREE.Vector3): number {
+    const h = this.renderer.domElement.clientHeight || 1;
+    if (this.projection === 'orthographic') return (this.orthoCam.top - this.orthoCam.bottom) / this.orthoCam.zoom / h;
+    const dist = this.camera.position.distanceTo(at);
+    return (2 * dist * Math.tan(THREE.MathUtils.degToRad(this.perspCam.fov) / 2)) / h;
+  }
+
+  private toScreen(world: THREE.Vector3, rect: DOMRect): THREE.Vector2 {
+    const p = world.clone().project(this.camera);
+    return new THREE.Vector2(((p.x + 1) / 2) * rect.width, ((1 - p.y) / 2) * rect.height);
+  }
+
+  /** 射线检测：网格、线条，以及（可选）图纸文字 */
+  private raycast(e: { clientX: number; clientY: number }, includeAnnotations: boolean): THREE.Intersection | null {
     if (!this.model) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(
-      ((e.clientX - rect.left) / rect.width) * 2 - 1,
-      -((e.clientY - rect.top) / rect.height) * 2 + 1,
-    );
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     this.raycaster.firstHitOnly = true;
-    const candidates: THREE.Mesh[] = [];
-    forEachMesh(
+    const target = this.controls.getTarget(new THREE.Vector3());
+    this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 };
+    const candidates: THREE.Object3D[] = [];
+    forEachRenderable(
       this.model,
-      (m) => {
-        if (!m.geometry.boundsTree) m.geometry.computeBoundsTree();
-        candidates.push(m);
+      (o) => {
+        if (o.userData.slAnnotation === true && !includeAnnotations) return;
+        if (isRenderableMesh(o) && !o.geometry.boundsTree) o.geometry.computeBoundsTree();
+        candidates.push(o);
       },
       true,
     );
     const hits = this.raycaster.intersectObjects(candidates, false);
-    if (!hits.length) return null;
-    let o: THREE.Object3D | null = hits[0].object;
+    return hits[0] ?? null;
+  }
+
+  /** 屏幕坐标 → 命中的零件 id */
+  pick(e: { clientX: number; clientY: number }): number | null {
+    const hit = this.raycast(e, true);
+    if (!hit) return null;
+    let o: THREE.Object3D | null = hit.object;
     while (o && !isPart(o) && o.parent && o.parent !== this.wrapper) o = o.parent;
     return o ? o.id : null;
+  }
+
+  /**
+   * 测量取点：优先吸附到端点、中点，其次是边上的点，最后是面上的点。
+   * 网格用特征边（和「着色 + 边线」显示的边一致），图纸用线段本身。
+   */
+  private snapAt(e: { clientX: number; clientY: number }): SnapPoint | null {
+    const hit = this.raycast(e, false);
+    if (!hit) return null;
+    const obj = hit.object;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const mouse = new THREE.Vector2(e.clientX - rect.left, e.clientY - rect.top);
+    const anchorOf = (world: THREE.Vector3) => ({ object: obj, local: obj.worldToLocal(world.clone()) });
+    const make = (world: THREE.Vector3, kind: SnapPoint['kind']): SnapPoint => ({ world, kind, anchor: anchorOf(world) });
+
+    let a: THREE.Vector3 | null = null;
+    let b: THREE.Vector3 | null = null;
+    let onEdge: THREE.Vector3 | null = null;
+
+    if (isLineObject(obj) && hit.index !== undefined) {
+      const pos = obj.geometry.getAttribute('position');
+      a = new THREE.Vector3().fromBufferAttribute(pos, hit.index).applyMatrix4(obj.matrixWorld);
+      b = new THREE.Vector3().fromBufferAttribute(pos, Math.min(hit.index + 1, pos.count - 1)).applyMatrix4(obj.matrixWorld);
+      onEdge = hit.point.clone();
+    } else if (isRenderableMesh(obj)) {
+      const edges = this.getEdges(obj.geometry).getAttribute('position');
+      if (edges && edges.count <= 400_000) {
+        const local = obj.worldToLocal(hit.point.clone());
+        const seg = new THREE.Line3();
+        const tmp = new THREE.Vector3();
+        let best = Infinity;
+        let bestIndex = -1;
+        const closest = new THREE.Vector3();
+        for (let i = 0; i + 1 < edges.count; i += 2) {
+          seg.start.fromBufferAttribute(edges, i);
+          seg.end.fromBufferAttribute(edges, i + 1);
+          seg.closestPointToPoint(local, true, tmp);
+          const d = tmp.distanceToSquared(local);
+          if (d < best) {
+            best = d;
+            bestIndex = i;
+            closest.copy(tmp);
+          }
+        }
+        if (bestIndex >= 0) {
+          a = new THREE.Vector3().fromBufferAttribute(edges, bestIndex).applyMatrix4(obj.matrixWorld);
+          b = new THREE.Vector3().fromBufferAttribute(edges, bestIndex + 1).applyMatrix4(obj.matrixWorld);
+          onEdge = closest.applyMatrix4(obj.matrixWorld);
+        }
+      }
+    }
+
+    if (a && b) {
+      const da = this.toScreen(a, rect).distanceTo(mouse);
+      const db = this.toScreen(b, rect).distanceTo(mouse);
+      if (Math.min(da, db) <= SNAP_POINT_PX) return make(da <= db ? a : b, 'vertex');
+      const mid = a.clone().lerp(b, 0.5);
+      if (this.toScreen(mid, rect).distanceTo(mouse) <= SNAP_POINT_PX) return make(mid, 'midpoint');
+      if (onEdge && this.toScreen(onEdge, rect).distanceTo(mouse) <= SNAP_EDGE_PX) return make(onEdge, 'edge');
+    }
+    // 线条只能吸附在线上；网格可以取面上的任意点
+    if (isLineObject(obj)) return onEdge ? make(onEdge, 'edge') : null;
+    return make(hit.point.clone(), 'face');
   }
 
   dispose(): void {
@@ -713,8 +1374,13 @@ export class Viewer {
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.onPointerDown);
     canvas.removeEventListener('pointerup', this.onPointerUp);
+    canvas.removeEventListener('pointermove', this.onPointerMove);
+    canvas.removeEventListener('pointerleave', this.onPointerLeave);
     canvas.removeEventListener('dblclick', this.onDoubleClick);
     this.clearModel();
+    this.measure.dispose();
+    this.pathTracer?.dispose();
+    this.preview?.dispose();
     this.controls.dispose();
     Object.values(this.mats).forEach((m: THREE.Material) => m.dispose());
     this.envTexture.dispose();

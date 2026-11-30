@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
-import type { DisplayMode, ExplodeMode, ModelInfo, ModelStats, Projection, TreeNode } from '@shibalens/core';
+import { DEFAULT_RENDER_SETTINGS, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import { createT, detectLanguage, resolveMessages, type LanguagePack, type MessageKey, type MessageParams, type TFunction } from './i18n';
@@ -26,13 +26,30 @@ export interface AppState {
   lang: string;
   customPacks: Record<string, LanguagePack>;
   quality: MeshQuality;
-  panels: { tree: boolean; info: boolean; explode: boolean };
+  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean };
+  /** 右侧面板显示哪个标签页 */
+  rightTab: 'info' | 'material' | 'render';
+  customMaterials: MaterialDef[];
+  renderSettings: RenderSettings;
 
   // 视图
   displayMode: DisplayMode;
   projection: Projection;
   explodeMode: ExplodeMode;
   explode: number;
+
+  // 渲染
+  renderMode: RenderMode;
+  renderSamples: number;
+  /** 正在渲染出图（0..1） */
+  rendering: number | null;
+  /** 选中对象的材质被修改时递增 */
+  materialVersion: number;
+
+  // 测量
+  measureTool: MeasureTool;
+  measurements: Measurement[];
+  measurePending: number;
 
   // 模型
   model: ModelInfo | null;
@@ -54,6 +71,8 @@ const KEYS = {
   packs: 'shibalens.languagePacks',
   quality: 'shibalens.quality',
   panels: 'shibalens.panels',
+  materials: 'shibalens.materials',
+  render: 'shibalens.render',
 } as const;
 
 const storage = getPlatform().storage;
@@ -77,12 +96,29 @@ export const useStore = create<AppState>()(() => ({
   lang: storage.get(KEYS.lang) ?? detectLanguage(),
   customPacks: readJson<Record<string, LanguagePack>>(KEYS.packs, {}),
   quality: (storage.get(KEYS.quality) as MeshQuality | null) ?? 'normal',
-  panels: readJson(KEYS.panels, { tree: !narrow, info: !narrow, explode: false }),
+  // 爆炸 / 测量面板不跨会话保留，避免一打开就处在测量模式
+  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false },
+  rightTab: 'info',
+  customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
+  renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
+    // 自定义 HDR 不会保存，下次启动回到默认环境
+    const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;
+    return env && env !== 'custom' ? env : DEFAULT_RENDER_SETTINGS.environment;
+  })() },
+
+  renderMode: 'raster',
+  renderSamples: 0,
+  rendering: null,
+  materialVersion: 0,
 
   displayMode: 'shaded',
   projection: 'perspective',
   explodeMode: 'hierarchical',
   explode: 0,
+
+  measureTool: 'distance',
+  measurements: [],
+  measurePending: 0,
 
   model: null,
   stats: null,
@@ -104,7 +140,9 @@ useStore.subscribe((s, prev) => {
   if (s.lang !== prev.lang) storage.set(KEYS.lang, s.lang);
   if (s.customPacks !== prev.customPacks) storage.set(KEYS.packs, JSON.stringify(s.customPacks));
   if (s.quality !== prev.quality) storage.set(KEYS.quality, s.quality);
-  if (s.panels !== prev.panels) storage.set(KEYS.panels, JSON.stringify(s.panels));
+  if (s.panels !== prev.panels) storage.set(KEYS.panels, JSON.stringify({ tree: s.panels.tree, info: s.panels.info }));
+  if (s.customMaterials !== prev.customMaterials) storage.set(KEYS.materials, JSON.stringify(s.customMaterials));
+  if (s.renderSettings !== prev.renderSettings) storage.set(KEYS.render, JSON.stringify(s.renderSettings));
 });
 
 export function useT(): TFunction {

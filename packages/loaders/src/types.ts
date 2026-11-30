@@ -14,7 +14,9 @@ export type FormatId =
   | 'ply'
   | '3ds'
   | 'wrl'
-  | 'amf';
+  | 'amf'
+  | 'dxf'
+  | 'dwg';
 
 export type LengthUnit = 'mm' | 'cm' | 'm' | 'inch' | 'unknown';
 export type UpAxis = 'Y' | 'Z';
@@ -24,8 +26,8 @@ export interface FormatDescriptor {
   id: FormatId;
   label: string;
   extensions: string[];
-  /** cad = B-rep 实体，会做三角化；mesh = 网格；scene = 带层级/材质的场景 */
-  kind: 'cad' | 'mesh' | 'scene';
+  /** cad = B-rep 实体，会做三角化；mesh = 网格；scene = 带层级/材质的场景；drawing = 图纸（DXF/DWG） */
+  kind: 'cad' | 'mesh' | 'scene' | 'drawing';
   upAxis: UpAxis;
   unit: LengthUnit;
   /** 在 Web Worker 中解析（大文件不卡界面） */
@@ -54,6 +56,8 @@ export interface LoadResult {
   formatLabel: string;
   unit: LengthUnit;
   upAxis: UpAxis;
+  /** 封闭实体（可以计算体积） */
+  solid: boolean;
   /** i18n key，UI 负责翻译 */
   warnings: { key: string; params?: Record<string, string | number> }[];
 }

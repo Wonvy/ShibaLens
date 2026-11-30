@@ -1,7 +1,7 @@
 import { AlertTriangle, CheckCircle2, Info, Upload, X, XCircle } from 'lucide-react';
 import { cancelLoading } from '../actions';
 import { dismissToast, useStore, useT } from '../store';
-import { formatSize } from './InfoPanel';
+import { formatSize } from '../format';
 import { cls } from './ui';
 
 export function LoadingOverlay() {
@@ -73,8 +73,18 @@ export function StatusBar() {
       <span className="badge">{model.format}</span>
       <span>{t('status.parts', { count: nf.format(stats.parts) })}</span>
       <span className="dot" />
-      <span>{t('status.triangles', { count: nf.format(stats.triangles) })}</span>
-      <span className="dot" />
+      {stats.triangles > 0 && (
+        <>
+          <span>{t('status.triangles', { count: nf.format(stats.triangles) })}</span>
+          <span className="dot" />
+        </>
+      )}
+      {stats.segments > 0 && (
+        <>
+          <span>{t('status.segments', { count: nf.format(stats.segments) })}</span>
+          <span className="dot" />
+        </>
+      )}
       <span>{formatSize(stats.size, model.unit, lang)}</span>
       <span className="dot" />
       <span>{t(projection === 'perspective' ? 'view.perspective' : 'view.orthographic')}</span>

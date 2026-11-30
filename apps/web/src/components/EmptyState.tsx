@@ -10,6 +10,7 @@ const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.robot', file: 'robot-arm.glb', format: 'glTF' },
   { key: 'sample.gearbox', file: 'gearbox.obj', format: 'OBJ' },
   { key: 'sample.bracket', file: 'bracket.stl', format: 'STL' },
+  { key: 'sample.plate', file: 'plate.dxf', format: 'DXF' },
 ];
 
 export function EmptyState() {

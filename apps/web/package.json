@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@shibalens/core": "*",
+    "@shibalens/loader-dwg": "*",
     "@shibalens/loaders": "*",
     "@shibalens/platform": "*",
     "lucide-react": "^1.84.0",
