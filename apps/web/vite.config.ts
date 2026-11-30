@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { playerPlugin } from './player-plugin.ts';
 import { sharePlugin } from './share-plugin.ts';
 
 /**
@@ -22,7 +23,7 @@ const allowedHosts = [
 const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export default defineConfig({
-  plugins: [react(), sharePlugin()],
+  plugins: [react(), sharePlugin(), playerPlugin()],
   define: { __APP_VERSION__: JSON.stringify(version) },
   // 部署到子路径（例如 GitHub Pages 的 /ShibaLens/）时设置 SHIBALENS_BASE
   base: process.env.SHIBALENS_BASE ?? '/',

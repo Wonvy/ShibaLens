@@ -1,4 +1,4 @@
-import { Aperture, Camera, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Camera, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
 import {
   closeModel,
@@ -6,6 +6,7 @@ import {
   copySvg,
   DISPLAY_MODES,
   exportPdf,
+  exportStaticPage,
   fitAll,
   pickAndOpen,
   saveSvg,
@@ -358,6 +359,9 @@ function ExportMenu() {
           <MenuItem icon={<FileImage size={16} />} label={t('export.saveSvg')} onClick={run(close, () => void saveSvg())} />
           <MenuItem icon={<FileDown size={16} />} label={t('export.pdf')} onClick={run(close, () => void exportPdf())} />
           <div className="menu-note">{t('export.pdfHint')}</div>
+          <MenuSeparator />
+          <MenuItem icon={<PanelsTopLeft size={16} />} label={t('page.export')} onClick={run(close, () => void exportStaticPage())} />
+          <div className="menu-note">{t('page.exportHint')}</div>
         </>
       )}
     </Menu>

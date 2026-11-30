@@ -313,3 +313,30 @@ export function disposeObject(root: THREE.Object3D): void {
     m.dispose();
   }
 }
+
+/**
+ * 复制一份用来导出（GLB）的对象树：只要模型内容（不要边线这类内部辅助对象），
+ * 网格用文件本身 / 指定的材质（不是显示模式临时换上的材质），几何体共享不复制。
+ */
+export function cloneForExport(o: THREE.Object3D): THREE.Object3D {
+  let out: THREE.Object3D;
+  const mesh = o as THREE.Mesh;
+  const line = o as THREE.LineSegments;
+  if (mesh.isMesh) {
+    out = new THREE.Mesh(mesh.geometry, (o.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[]);
+  } else if (line.isLine) {
+    const material = (o.userData.slOrig ?? line.material) as THREE.Material | THREE.Material[];
+    out = line.isLineSegments ? new THREE.LineSegments(line.geometry, material) : new THREE.Line(line.geometry, material);
+  } else {
+    out = new THREE.Group();
+  }
+  out.name = o.name;
+  // glTF 读回来时会改名字（空格变下划线、重名加后缀），原样的名字另存一份（写进 glTF 的 extras）
+  if (o.name) out.userData = { name: o.name };
+  out.position.copy(o.position);
+  out.quaternion.copy(o.quaternion);
+  out.scale.copy(o.scale);
+  out.visible = o.visible;
+  for (const child of o.children) if (!isInternal(child)) out.add(cloneForExport(child));
+  return out;
+}

@@ -18,6 +18,7 @@ import { ViewCube } from './viewcube';
 import {
   areaAndVolume,
   boxOf,
+  cloneForExport,
   collectParts,
   contentChildren,
   disposeObject,
@@ -1697,6 +1698,23 @@ export class Viewer {
     }
     const type = options.type ?? 'image/png';
     return new Promise((resolve, reject) => out.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), type, 0.92));
+  }
+
+  /**
+   * 当前看到的模型导出成 GLB（展示页面用）：只要看得见的零件，用文件本身 / 指定的材质，
+   * 保留当前的爆炸 / 平铺位置。外面套一层和视口一样的上方向旋转，所以 getCameraState() 的相机坐标可以直接用。
+   */
+  async exportGlb(): Promise<ArrayBuffer> {
+    if (!this.model || !this.info) throw new Error('no model');
+    const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
+    const root = new THREE.Group();
+    root.name = this.info.name;
+    root.quaternion.copy(this.wrapper.quaternion);
+    root.add(cloneForExport(this.model));
+    root.updateMatrixWorld(true);
+    const out = await new GLTFExporter().parseAsync(root, { binary: true, onlyVisible: true });
+    if (!(out instanceof ArrayBuffer)) throw new Error('GLB export failed');
+    return out;
   }
 
   /**

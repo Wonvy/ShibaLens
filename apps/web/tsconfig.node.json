@@ -10,6 +10,7 @@
   },
   "include": [
     "vite.config.ts",
-    "share-plugin.ts"
+    "share-plugin.ts",
+    "player-plugin.ts"
   ]
 }

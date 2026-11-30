@@ -1,0 +1,221 @@
+/* 展示页面的样式：和主程序同一套配色（亮色 / 暗色跟随系统） */
+
+:root {
+  color-scheme: light dark;
+  --bg: radial-gradient(ellipse 90% 80% at 50% 40%, #fbfcfe 0%, #edf0f5 55%, #dfe4eb 100%);
+  --panel: rgba(255, 255, 255, 0.86);
+  --border: rgba(22, 32, 54, 0.08);
+  --shadow: 0 10px 30px rgba(28, 40, 64, 0.1), 0 1px 3px rgba(28, 40, 64, 0.08);
+  --text: #1a2130;
+  --text-2: #586274;
+  --text-3: #8a93a4;
+  --hover: rgba(22, 32, 54, 0.06);
+  --accent: #2f6bff;
+  --accent-soft: rgba(47, 107, 255, 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: radial-gradient(ellipse 90% 80% at 50% 40%, #2b303a 0%, #1b1e25 58%, #121419 100%);
+    --panel: rgba(31, 35, 43, 0.88);
+    --border: rgba(255, 255, 255, 0.07);
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.3);
+    --text: #e7eaf0;
+    --text-2: #a2aaba;
+    --text-3: #6d7688;
+    --hover: rgba(255, 255, 255, 0.07);
+    --accent: #6b97ff;
+    --accent-soft: rgba(107, 151, 255, 0.16);
+  }
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #e6e9ee;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  font-size: 14px;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.sl-root {
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sl-viewport {
+  position: absolute;
+  inset: 0;
+}
+
+.sl-viewport canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}
+
+.sl-title,
+.sl-toolbar,
+.sl-picked,
+.sl-hint {
+  position: absolute;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(160%);
+}
+
+.sl-title {
+  top: 12px;
+  left: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-width: calc(100% - 24px);
+  padding: 8px 14px;
+  border-radius: 14px;
+}
+
+.sl-title b {
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sl-title span {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.sl-picked {
+  top: 12px;
+  left: 50%;
+  max-width: min(420px, calc(100% - 24px));
+  padding: 6px 14px;
+  border-radius: 999px;
+  overflow: hidden;
+  color: var(--accent);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translate(-50%, -6px);
+  transition: opacity 0.15s, transform 0.15s;
+  pointer-events: none;
+}
+
+.sl-picked.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.sl-toolbar {
+  bottom: 14px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 14px;
+  transform: translateX(-50%);
+}
+
+.sl-btn {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.sl-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.sl-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sl-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: var(--border);
+}
+
+.sl-hint {
+  bottom: 70px;
+  left: 50%;
+  padding: 6px 12px;
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  transition: opacity 0.4s;
+  pointer-events: none;
+}
+
+.sl-hint.hide {
+  opacity: 0;
+}
+
+.sl-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--text-2);
+  transition: opacity 0.3s;
+}
+
+.sl-loading.hide {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sl-loading.error .sl-spinner {
+  display: none;
+}
+
+.sl-spinner {
+  width: 34px;
+  height: 34px;
+  border: 3px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: sl-spin 0.8s linear infinite;
+}
+
+@keyframes sl-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (pointer: coarse) {
+  .sl-btn {
+    width: 44px;
+    height: 42px;
+  }
+}

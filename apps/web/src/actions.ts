@@ -8,6 +8,7 @@ import { getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPdf } from './export/bom';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
+import { buildStaticPage, PLAYER_URL } from './export/page';
 import { lineArtToSvg } from './export/svg';
 import { formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
@@ -608,6 +609,58 @@ export async function exportPdf(): Promise<void> {
     toast('success', 'export.saved', { name: `${exportName()}.pdf` });
   } catch (err) {
     toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+/** 展示页面超过这个大小时提醒（手机打开会比较慢） */
+const LARGE_PAGE = 60 * 1024 * 1024;
+
+/**
+ * 导出展示页面：当前看到的模型（GLB）和精简查看器写进一个 HTML，客户离线双击打开，只能操作视图。
+ */
+export async function exportStaticPage(): Promise<void> {
+  const v = viewer;
+  const st = getState();
+  if (!v || !st.model) return;
+  toast('info', 'page.exporting');
+  try {
+    const [glb, player] = await Promise.all([
+      v.exportGlb(),
+      fetch(PLAYER_URL, { cache: 'no-store' }).then((r) => {
+        if (!r.ok) throw new Error(`player ${r.status}`);
+        return r.text();
+      }),
+    ]);
+    const t = getT();
+    const blob = await buildStaticPage({
+      name: st.model.name,
+      lang: st.lang,
+      glb,
+      player,
+      camera: v.getCameraState(),
+      labels: {
+        loading: t('page.loading'),
+        failed: t('page.failed'),
+        hint: t('page.hint'),
+        hintTouch: t('page.hintTouch'),
+        iso: t('view.iso'),
+        front: t('view.front'),
+        top: t('view.top'),
+        right: t('view.right'),
+        fit: t('page.fit'),
+        edges: t('page.edges'),
+        fullscreen: t('page.fullscreen'),
+        madeWith: t('page.madeWith'),
+      },
+    });
+    const name = `${exportName()}.html`;
+    await getPlatform().saveFile(name, blob);
+    const mb = (blob.size / 1048576).toFixed(1);
+    toast('success', 'page.saved', { name, size: mb });
+    if (blob.size > LARGE_PAGE) toast('warn', 'page.large', { size: mb }, 8000);
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+    console.error(err);
   }
 }
 

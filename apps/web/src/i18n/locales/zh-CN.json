@@ -565,5 +565,19 @@
     "share.installing": "第一次使用，正在下载安装外网组件 cloudflared（约 {size} MB）…"
   ,
     "share.timeout": "90 秒内没能连上 Cloudflare，可能是当前网络拦截了隧道连接（常见于公司网络或部分宽带）。可以换个网络，例如手机热点，再点一次开启。下面是 cloudflared 最后报告的问题："
+  ,
+    "page.export": "导出展示页面（HTML）",
+    "page.exportHint": "当前看到的模型和视角存成一个网页文件，客户双击就能离线打开，只能旋转、缩放查看，不能改动",
+    "page.exporting": "正在生成展示页面…",
+    "page.saved": "已导出 {name}（{size} MB）",
+    "page.large": "展示页面有 {size} MB，手机打开可能比较慢",
+    "page.loading": "正在加载模型…",
+    "page.failed": "模型加载失败：",
+    "page.hint": "拖动旋转 · 右键拖动平移 · 滚轮缩放 · 单击查看零件名称 · 双击聚焦",
+    "page.hintTouch": "单指旋转 · 双指平移和缩放 · 轻点查看零件名称 · 双击聚焦",
+    "page.fit": "显示全部",
+    "page.edges": "显示边线",
+    "page.fullscreen": "全屏",
+    "page.madeWith": "用 ShibaLens 制作"
   }
 }

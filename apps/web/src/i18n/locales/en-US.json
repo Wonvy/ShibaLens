@@ -565,5 +565,19 @@
     "share.installing": "First time: downloading and installing cloudflared (about {size} MB)…"
   ,
     "share.timeout": "Couldn't reach Cloudflare within 90 seconds. The network may be blocking the tunnel (common on office networks). Try another network, such as a phone hotspot, and turn it on again. Last problem cloudflared reported:"
+  ,
+    "page.export": "Export viewer page (HTML)",
+    "page.exportHint": "Saves the model and view as one web page. Your client double-clicks it to open it offline and can rotate and zoom but not change anything.",
+    "page.exporting": "Creating the viewer page…",
+    "page.saved": "Exported {name} ({size} MB)",
+    "page.large": "The viewer page is {size} MB and may open slowly on phones",
+    "page.loading": "Loading model…",
+    "page.failed": "Couldn't load the model:",
+    "page.hint": "Drag to rotate · Right-drag to pan · Scroll to zoom · Click a part to see its name · Double-click to focus",
+    "page.hintTouch": "One finger to rotate · Two fingers to pan and zoom · Tap a part to see its name · Double-tap to focus",
+    "page.fit": "Show all",
+    "page.edges": "Show edges",
+    "page.fullscreen": "Full screen",
+    "page.madeWith": "Made with ShibaLens"
   }
 }
