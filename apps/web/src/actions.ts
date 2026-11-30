@@ -3,7 +3,7 @@
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
 import { Viewer, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
-import { acceptExtensions, LoadError, loadFiles, loadUrl, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
+import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import { measureFormatter } from './format';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
@@ -12,6 +12,8 @@ import { applyTheme, readViewerTheme, resolveTheme, type ThemePref } from './the
 
 let viewer: Viewer | null = null;
 let currentLoad: AbortController | null = null;
+/** 当前模型的来源（共享时用） */
+let currentSource: { files?: File[]; url?: string; sharedPath?: string } = {};
 
 export function getViewer(): Viewer | null {
   return viewer;
@@ -65,7 +67,7 @@ export function mountViewer(container: HTMLElement): () => void {
 
 // ───────────────────────── 打开文件 ─────────────────────────
 
-async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<LoadResult>): Promise<void> {
+async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<LoadResult>, sourceFiles?: File[], sourceUrl?: string): Promise<void> {
   currentLoad?.abort();
   const controller = new AbortController();
   currentLoad = controller;
@@ -85,6 +87,8 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
     toast('success', 'toast.loaded', { name: result.name, time: seconds });
     for (const w of result.warnings) toast('warn', w.key as never, w.params, 8000);
     document.title = `${result.name} · ShibaLens`;
+    if (sourceFiles) void rememberRecent(sourceFiles, result.name, result.formatLabel);
+    currentSource = sourceFiles ? { files: sourceFiles } : sourceUrl ? { url: sourceUrl } : {};
   } catch (err) {
     if (controller.signal.aborted) return;
     const e = err instanceof LoadError ? err : new LoadError('parse', err instanceof Error ? err.message : String(err));
@@ -103,12 +107,51 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
 
 export function openFiles(files: File[]): Promise<void> {
   if (!files.length) return Promise.resolve();
-  return runLoad(files[0].name, (opts) => loadFiles(files, opts));
+  return runLoad(files[0].name, (opts) => loadFiles(files, opts), files);
+}
+
+// ───────────────────────── 最近打开 ─────────────────────────
+
+export async function refreshRecent(): Promise<void> {
+  setState({ recent: await getPlatform().recent.list() });
+}
+
+/** 记入最近打开，等相机动画结束后再截一张缩略图 */
+async function rememberRecent(files: File[], name: string, format: string): Promise<void> {
+  const recent = getPlatform().recent;
+  const entry = await recent.add(files, { name, format });
+  await refreshRecent();
+  if (!entry) return;
+  setTimeout(async () => {
+    const thumb = viewer?.thumbnail(320);
+    if (!thumb) return;
+    await recent.setThumbnail(entry.id, thumb);
+    await refreshRecent();
+  }, 900);
+}
+
+export async function openRecent(id: string): Promise<void> {
+  const files = await getPlatform().recent.open(id);
+  if (!files?.length) {
+    toast('warn', 'recent.notCached');
+    return;
+  }
+  await openFiles(files);
+}
+
+export async function removeRecent(id: string): Promise<void> {
+  await getPlatform().recent.remove(id);
+  await refreshRecent();
+}
+
+export async function clearRecent(): Promise<void> {
+  await getPlatform().recent.clear();
+  await refreshRecent();
 }
 
 export function openUrl(url: string): Promise<void> {
   const name = decodeURIComponent(url.split('/').pop() ?? url);
-  return runLoad(name, (opts) => loadUrl(url, opts));
+  return runLoad(name, (opts) => loadUrl(url, opts), undefined, url);
 }
 
 export async function pickAndOpen(): Promise<void> {
@@ -168,6 +211,10 @@ export function setExplodeMode(mode: ExplodeMode): void {
   setState({ explodeMode: mode });
 }
 
+function isNarrow(): boolean {
+  return window.innerWidth < 760;
+}
+
 export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure'): void {
   setPanel(panel, !getState().panels[panel]);
 }
@@ -177,6 +224,9 @@ export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure', open: b
   const panels = { ...getState().panels, [panel]: open };
   if (open && panel === 'explode') panels.measure = false;
   if (open && panel === 'measure') panels.explode = false;
+  // 手机竖屏放不下两个侧边面板，同一时间只开一个
+  if (open && isNarrow() && panel === 'tree') panels.info = false;
+  if (open && isNarrow() && panel === 'info') panels.tree = false;
   setState({ panels });
   viewer?.setMeasureTool(panels.measure ? getState().measureTool : null);
 }
@@ -324,7 +374,7 @@ export function setQuality(q: MeshQuality): void {
 export function toggleRightTab(tab: 'info' | 'material' | 'render'): void {
   const { panels, rightTab } = getState();
   if (panels.info && rightTab === tab) setState({ panels: { ...panels, info: false } });
-  else setState({ panels: { ...panels, info: true }, rightTab: tab });
+  else setState({ panels: { ...panels, info: true, tree: isNarrow() ? false : panels.tree }, rightTab: tab });
 }
 
 // ───────────────────────── 材质 ─────────────────────────
@@ -478,4 +528,107 @@ export async function renderImage(scale: number, samples: number): Promise<void>
 
 export function cancelRender(): void {
   renderAbort?.abort();
+}
+
+// ───────────────────────── 共享（局域网 / 外网） ─────────────────────────
+
+export interface ShareInfo {
+  mode: 'dev' | 'preview';
+  port: number;
+  lan: string[];
+  /** 当前页面是不是在运行服务的电脑上打开的（只有主机能开关外网、上传模型） */
+  isHost: boolean;
+  tunnel: { state: 'off' | 'starting' | 'on' | 'error' | 'missing'; url?: string; error?: string };
+}
+
+/** 页面不是由 ShibaLens 自己的服务提供时（桌面版、静态托管）返回 null */
+export async function fetchShareInfo(): Promise<ShareInfo | null> {
+  try {
+    const res = await fetch('/__shibalens/share', { cache: 'no-store' });
+    if (!res.ok || !res.headers.get('content-type')?.includes('json')) return null;
+    return (await res.json()) as ShareInfo;
+  } catch {
+    return null;
+  }
+}
+
+export async function setTunnel(on: boolean): Promise<void> {
+  await fetch('/__shibalens/share/tunnel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+}
+
+/**
+ * 当前模型的共享路径（拼到 ?model= 后面）。
+ * 从 URL 打开的直接复用 URL；本地文件先上传到本机服务，内容只存在内存里。
+ */
+export async function shareCurrentModel(): Promise<string | null> {
+  if (currentSource.url) return currentSource.url;
+  if (currentSource.sharedPath) return currentSource.sharedPath;
+  const files = currentSource.files;
+  if (!files?.length) return null;
+  const main = pickMainFile(files)?.file ?? files[0];
+  const head = new TextEncoder().encode(JSON.stringify({ main: main.name, files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })) }));
+  const len = new Uint8Array(4);
+  new DataView(len.buffer).setUint32(0, head.length, true);
+  const res = await fetch('/__shibalens/share/model', { method: 'POST', body: new Blob([len, head, ...files]) });
+  if (!res.ok) return null;
+  const { path } = (await res.json()) as { path: string };
+  currentSource.sharedPath = path;
+  return path;
+}
+
+/** 复制到剪贴板；局域网 http 页面没有 clipboard API，退回到老办法 */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fall through */
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  return ok;
+}
+
+// ───────────────────────── 在线更新（桌面版） ─────────────────────────
+
+export async function checkForUpdates(silent = false): Promise<void> {
+  const updater = getPlatform().updater;
+  if (!updater) return;
+  setState({ update: { state: 'checking' } });
+  try {
+    const info = await updater.check();
+    if (!info) {
+      setState({ update: { state: 'none' } });
+      if (!silent) toast('success', 'update.none');
+      return;
+    }
+    setState({ update: { state: 'available', version: info.version, notes: info.notes } });
+    toast('info', 'update.available', { version: info.version }, 20000, { key: 'update.install', run: () => void installUpdate() });
+  } catch (err) {
+    setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
+    if (!silent) toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+export async function installUpdate(): Promise<void> {
+  const updater = getPlatform().updater;
+  const st = getState().update;
+  if (!updater || st.state !== 'available') return;
+  const version = st.version;
+  setState({ update: { state: 'installing', version, progress: null } });
+  try {
+    // 下载完成后会自动重启应用
+    await updater.install((p) => setState({ update: { state: 'installing', version, progress: p } }));
+  } catch (err) {
+    setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
+    toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
+  }
 }

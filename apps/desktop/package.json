@@ -1,0 +1,15 @@
+{
+  "name": "@shibalens/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ShibaLens 桌面版（Tauri 2）：复用 apps/web 的构建产物",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icon": "tauri icon ../web/public/favicon.svg"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

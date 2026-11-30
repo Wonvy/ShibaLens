@@ -194,6 +194,9 @@ export class Viewer {
   private raf = 0;
   private disposed = false;
   private pointerDown: { x: number; y: number } | null = null;
+  /** 上一次轻点（触屏双击判断用） */
+  private lastTap: { t: number; x: number; y: number } | null = null;
+  private lastPointerType = 'mouse';
   private hoverPointer: { clientX: number; clientY: number } | null = null;
   private hoverQueued = false;
 
@@ -1069,6 +1072,22 @@ export class Viewer {
     return this.captureCanvas();
   }
 
+  /** 当前画面的小缩略图（JPEG data URL），用于「最近打开」 */
+  thumbnail(width = 320): string {
+    if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
+    else this.renderer.render(this.scene, this.camera);
+    const src = this.renderer.domElement;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = Math.max(1, Math.round((width * src.height) / src.width));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.fillStyle = this.theme.screenshotBackground;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  }
+
   private captureCanvas(): Promise<Blob> {
     const src = this.renderer.domElement;
     const canvas = document.createElement('canvas');
@@ -1209,17 +1228,34 @@ export class Viewer {
   }
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    this.pointerDown = e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
+    this.lastPointerType = e.pointerType;
+    this.pointerDown = e.button === 0 && e.isPrimary ? { x: e.clientX, y: e.clientY } : null;
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     const down = this.pointerDown;
     this.pointerDown = null;
     if (!down || e.button !== 0) return;
-    // 拖动旋转不算点击
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+    // 拖动旋转不算点击（手指按下时会有几像素抖动）
+    const touch = e.pointerType !== 'mouse';
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > (touch ? 10 : 4)) return;
+
+    // 触屏双击：聚焦到零件（鼠标双击走 dblclick 事件）
+    if (touch && !this.measure.tool) {
+      const now = performance.now();
+      const last = this.lastTap;
+      if (last && now - last.t < 320 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 30) {
+        this.lastTap = null;
+        const id = this.pick(e);
+        if (id !== null) this.fitObject(id);
+        else this.fitAll();
+        return;
+      }
+      this.lastTap = { t: now, x: e.clientX, y: e.clientY };
+    }
+
     if (this.measure.tool) {
-      const snap = this.snapAt(e);
+      const snap = this.snapAt(e, touch ? 2.2 : 1);
       if (!snap) return;
       const result = this.measure.addPoint(snap);
       this.events.emit('measurePending', this.measure.pendingCount);
@@ -1253,7 +1289,8 @@ export class Viewer {
   };
 
   private readonly onDoubleClick = (e: MouseEvent): void => {
-    if (this.measure.tool) return;
+    // 触屏上浏览器也可能补发 dblclick，已经在 pointerup 里处理过了
+    if (this.measure.tool || this.lastPointerType !== 'mouse') return;
     const id = this.pick(e);
     if (id !== null) this.fitObject(id);
     else this.fitAll();
@@ -1273,14 +1310,14 @@ export class Viewer {
   }
 
   /** 射线检测：网格、线条，以及（可选）图纸文字 */
-  private raycast(e: { clientX: number; clientY: number }, includeAnnotations: boolean): THREE.Intersection | null {
+  private raycast(e: { clientX: number; clientY: number }, includeAnnotations: boolean, pxScale = 1): THREE.Intersection | null {
     if (!this.model) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     this.raycaster.firstHitOnly = true;
     const target = this.controls.getTarget(new THREE.Vector3());
-    this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 };
+    this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 * pxScale };
     const candidates: THREE.Object3D[] = [];
     forEachRenderable(
       this.model,
@@ -1297,7 +1334,7 @@ export class Viewer {
 
   /** 屏幕坐标 → 命中的零件 id */
   pick(e: { clientX: number; clientY: number }): number | null {
-    const hit = this.raycast(e, true);
+    const hit = this.raycast(e, true, this.lastPointerType === 'mouse' ? 1 : 2.2);
     if (!hit) return null;
     let o: THREE.Object3D | null = hit.object;
     while (o && !isPart(o) && o.parent && o.parent !== this.wrapper) o = o.parent;
@@ -1308,8 +1345,9 @@ export class Viewer {
    * 测量取点：优先吸附到端点、中点，其次是边上的点，最后是面上的点。
    * 网格用特征边（和「着色 + 边线」显示的边一致），图纸用线段本身。
    */
-  private snapAt(e: { clientX: number; clientY: number }): SnapPoint | null {
-    const hit = this.raycast(e, false);
+  /** @param pxScale 吸附半径倍数（手指比鼠标粗，触屏用更大的半径） */
+  private snapAt(e: { clientX: number; clientY: number }, pxScale = 1): SnapPoint | null {
+    const hit = this.raycast(e, false, pxScale);
     if (!hit) return null;
     const obj = hit.object;
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -1357,10 +1395,10 @@ export class Viewer {
     if (a && b) {
       const da = this.toScreen(a, rect).distanceTo(mouse);
       const db = this.toScreen(b, rect).distanceTo(mouse);
-      if (Math.min(da, db) <= SNAP_POINT_PX) return make(da <= db ? a : b, 'vertex');
+      if (Math.min(da, db) <= SNAP_POINT_PX * pxScale) return make(da <= db ? a : b, 'vertex');
       const mid = a.clone().lerp(b, 0.5);
-      if (this.toScreen(mid, rect).distanceTo(mouse) <= SNAP_POINT_PX) return make(mid, 'midpoint');
-      if (onEdge && this.toScreen(onEdge, rect).distanceTo(mouse) <= SNAP_EDGE_PX) return make(onEdge, 'edge');
+      if (this.toScreen(mid, rect).distanceTo(mouse) <= SNAP_POINT_PX * pxScale) return make(mid, 'midpoint');
+      if (onEdge && this.toScreen(onEdge, rect).distanceTo(mouse) <= SNAP_EDGE_PX * pxScale) return make(onEdge, 'edge');
     }
     // 线条只能吸附在线上；网格可以取面上的任意点
     if (isLineObject(obj)) return onEdge ? make(onEdge, 'edge') : null;

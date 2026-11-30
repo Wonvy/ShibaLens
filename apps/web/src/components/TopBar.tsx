@@ -1,4 +1,5 @@
-import { Aperture, Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, Rotate3d, Ruler, Settings, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, Sparkles, Sun, X } from 'lucide-react';
+import { getPlatform } from '@shibalens/platform';
 import type { StandardView } from '@shibalens/core';
 import {
   closeModel,
@@ -19,6 +20,7 @@ import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS, type ThemePref } from '../theme';
 import { DisplayModeIcon, ExplodeIcon, Logo } from './icons';
+import { RecentMenu } from './Recent';
 import { IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented } from './ui';
 
 const VIEWS: StandardView[] = ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'];
@@ -57,6 +59,7 @@ export function TopBar() {
           <FolderOpen size={16} />
           <span>{t('toolbar.open')}</span>
         </button>
+        <RecentMenu />
         {model && (
           <div className="model-chip" title={model.name}>
             <span className="model-name">{model.name}</span>
@@ -70,11 +73,39 @@ export function TopBar() {
 
       {model && (
         <div className="panel topbar-group topbar-center">
-          <Segmented
-            value={displayMode}
-            onChange={setDisplayMode}
-            options={DISPLAY_MODES.map((m, i) => ({ value: m, label: `${t(`mode.${m}`)} · ${i + 1}`, icon: <DisplayModeIcon mode={m} /> }))}
-          />
+          <div className="hide-narrow">
+            <Segmented
+              value={displayMode}
+              onChange={setDisplayMode}
+              options={DISPLAY_MODES.map((m, i) => ({ value: m, label: `${t(`mode.${m}`)} · ${i + 1}`, icon: <DisplayModeIcon mode={m} /> }))}
+            />
+          </div>
+          {/* 手机上放不下 5 个按钮：收成一个下拉菜单 */}
+          <div className="show-narrow">
+            <Menu
+              align="start"
+              trigger={({ open, toggle }) => (
+                <IconButton label={t('toolbar.displayMode')} active={open} onClick={toggle} tipSide="none">
+                  <DisplayModeIcon mode={displayMode} />
+                </IconButton>
+              )}
+            >
+              {(close) =>
+                DISPLAY_MODES.map((m) => (
+                  <MenuItem
+                    key={m}
+                    icon={<DisplayModeIcon mode={m} />}
+                    label={t(`mode.${m}`)}
+                    checked={displayMode === m}
+                    onClick={() => {
+                      setDisplayMode(m);
+                      close();
+                    }}
+                  />
+                ))
+              }
+            </Menu>
+          </div>
           <div className="divider-v" />
           <Menu
             align="center"
@@ -140,16 +171,21 @@ export function TopBar() {
             <IconButton label={t('toolbar.render')} active={panels.info && rightTab === 'render'} onClick={() => toggleRightTab('render')}>
               <Aperture size={18} />
             </IconButton>
-            <IconButton label={t('toolbar.screenshot')} onClick={() => void screenshot()}>
+            <IconButton label={t('toolbar.screenshot')} onClick={() => void screenshot()} className="hide-narrow">
               <Camera size={18} />
             </IconButton>
             <div className="divider-v" />
           </>
         )}
+        {getPlatform().kind === 'web' && (
+          <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
+            <QrCode size={18} />
+          </IconButton>
+        )}
         <Menu
           align="end"
           trigger={({ open, toggle }) => (
-            <IconButton label={t('toolbar.theme')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+            <IconButton label={t('toolbar.theme')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
               <ThemeIcon size={18} />
             </IconButton>
           )}
@@ -175,7 +211,7 @@ export function TopBar() {
         <Menu
           align="end"
           trigger={({ open, toggle }) => (
-            <IconButton label={t('toolbar.language')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+            <IconButton label={t('toolbar.language')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
               <Languages size={18} />
             </IconButton>
           )}

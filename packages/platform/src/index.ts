@@ -1,9 +1,13 @@
 /**
  * 平台抽象层。
  *
- * UI 和核心只通过这个接口做文件读写和本地存储，
- * 网页端用浏览器 API 实现；以后的桌面端（Tauri）提供另一份实现即可，上层代码不用改。
+ * UI 和核心只通过这个接口做文件读写、本地存储、最近文件和更新，
+ * 网页端用浏览器 API 实现；桌面端（Tauri）在启动时用 setPlatform() 换成自己的实现，上层代码不用改。
  */
+import { createRecentStore, type RecentStore } from './recent';
+
+export { createRecentStore } from './recent';
+export type { RecentEntry, RecentStore, RecentStoreOptions } from './recent';
 
 export interface PickFilesOptions {
   /** 例如 ['.step', '.skp']，为空表示不限 */
@@ -17,15 +21,32 @@ export interface KeyValueStorage {
   remove(key: string): void;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes?: string;
+  date?: string;
+}
+
+/** 在线更新（只有桌面端有） */
+export interface Updater {
+  check(): Promise<UpdateInfo | null>;
+  /** 下载并安装刚才检查到的更新，完成后重启应用 */
+  install(onProgress?: (ratio: number | null) => void): Promise<void>;
+}
+
 export interface Platform {
   readonly kind: 'web' | 'desktop';
   pickFiles(options?: PickFilesOptions): Promise<File[]>;
   saveFile(fileName: string, data: Blob): Promise<void>;
   readonly storage: KeyValueStorage;
+  readonly recent: RecentStore;
+  readonly updater?: Updater;
+  /** 应用外部要求打开的文件（桌面端的文件关联、拖到程序图标上） */
+  onOpenFiles?(handler: (files: File[]) => void): () => void;
 }
 
 /** 浏览器存储可能被禁用（隐私模式、第三方嵌入等），所有读写都要容错 */
-const safeLocalStorage: KeyValueStorage = {
+export const safeLocalStorage: KeyValueStorage = {
   get(key) {
     try {
       return window.localStorage.getItem(key);
@@ -49,6 +70,13 @@ const safeLocalStorage: KeyValueStorage = {
   },
 };
 
+/** iOS / iPadOS 的文件选择框不认识 .step 这类扩展名，会把文件置灰，触屏设备上就不限制类型 */
+function acceptFor(accept: string[] | undefined): string {
+  if (!accept?.length) return '';
+  const touchApple = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return touchApple ? '' : accept.join(',');
+}
+
 export const webPlatform: Platform = {
   kind: 'web',
 
@@ -57,7 +85,8 @@ export const webPlatform: Platform = {
       const input = document.createElement('input');
       input.type = 'file';
       input.multiple = options.multiple ?? true;
-      if (options.accept?.length) input.accept = options.accept.join(',');
+      const accept = acceptFor(options.accept);
+      if (accept) input.accept = accept;
       input.style.display = 'none';
       let settled = false;
       const finish = (files: File[]) => {
@@ -87,6 +116,7 @@ export const webPlatform: Platform = {
   },
 
   storage: safeLocalStorage,
+  recent: createRecentStore(),
 };
 
 let current: Platform = webPlatform;
@@ -98,4 +128,8 @@ export function setPlatform(platform: Platform): void {
 
 export function getPlatform(): Platform {
   return current;
+}
+
+export function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }

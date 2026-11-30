@@ -29,7 +29,7 @@ export function registerFormat(descriptor: FormatDescriptor, loader: ExternalLoa
 }
 
 /** 多个文件里挑出主模型文件（其余当作材质、贴图等附属文件） */
-function pickMainFile(files: File[]): { file: File; format: FormatDescriptor } | null {
+export function pickMainFile(files: File[]): { file: File; format: FormatDescriptor } | null {
   for (const format of FORMATS) {
     const file = files.find((f) => detectFormat(f.name)?.id === format.id);
     if (file) return { file, format };

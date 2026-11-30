@@ -1,0 +1,119 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ShibaLens",
+  "version": "../../../package.json",
+  "identifier": "com.wonvy.shibalens",
+  "build": {
+    "frontendDist": "../../web/dist",
+    "devUrl": "http://localhost:8080",
+    "beforeDevCommand": "npm run dev -w @shibalens/web",
+    "beforeBuildCommand": "npm run build -w @shibalens/web"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "ShibaLens",
+        "width": 1320,
+        "height": 860,
+        "minWidth": 720,
+        "minHeight": 480,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Wonvy",
+    "copyright": "© Wonvy",
+    "category": "GraphicsAndDesign",
+    "shortDescription": "多格式 3D 模型预览",
+    "longDescription": "ShibaLens 可以预览 STEP、SKP、DWG、DXF、OBJ、glTF 等 3D 和 CAD 文件，支持爆炸图、测量、材质和光线追踪渲染。",
+    "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/Wonvy/ShibaLens",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": false,
+    "fileAssociations": [
+      {
+        "ext": [
+          "step",
+          "stp",
+          "iges",
+          "igs",
+          "brep"
+        ],
+        "name": "CAD Model",
+        "description": "CAD model",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "skp"
+        ],
+        "name": "SketchUp Model",
+        "description": "SketchUp model",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "dwg",
+          "dxf"
+        ],
+        "name": "CAD Drawing",
+        "description": "CAD drawing",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "glb",
+          "gltf",
+          "obj",
+          "fbx",
+          "dae",
+          "3mf",
+          "stl",
+          "ply",
+          "3ds",
+          "amf",
+          "wrl"
+        ],
+        "name": "3D Model",
+        "description": "3D model",
+        "role": "Viewer"
+      }
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "nsis": {
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": true
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4RkIxNEY4MDg4OTg2OTEKUldTUmhva0krQlQ3R1A4OHdZSjRZL1MyWkw4U1JsVFJyOE82d3FUY2VadTFzcW9tc0g1eUc2VUIK",
+      "endpoints": [
+        "https://github.com/Wonvy/ShibaLens/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

@@ -18,6 +18,10 @@
 - **模型树**：搜索、显示 / 隐藏、只显示选中、双击聚焦；点模型里的零件会自动定位到树节点
 - **视图**：7 个标准视图、透视 / 正交投影、上方向切换（Y / Z 轴朝上）、截图
 - **界面**：中文 / 英文，语言包可以导入导出；亮色 / 暗色 / 质感三种主题，也可以跟随系统
+- **最近打开**：网页版把文件缓存在浏览器里（带缩略图），桌面版记住文件路径
+- **触屏**：手机、平板上按钮和列表自动加大，双击聚焦，手指测量有更大的吸附范围
+- **共享**：局域网地址和二维码；一键开启外网访问（Cloudflare 临时隧道）；可以把当前模型一起分享出去
+- **桌面版**：macOS / Windows / Linux 安装包，双击模型文件直接打开，在线更新
 
 ## 开发
 
@@ -25,10 +29,12 @@
 
 ```bash
 npm install
-npm run dev        # 开发服务器 http://localhost:8080
-npm run build      # 类型检查 + 生产构建，输出到 apps/web/dist
-npm run preview    # 预览生产构建 http://localhost:8081
-npm run samples    # 重新生成内置示例模型
+npm run dev            # 开发服务器 http://localhost:8080
+npm run build          # 类型检查 + 生产构建，输出到 apps/web/dist
+npm run preview        # 预览生产构建 http://localhost:8081
+npm run samples        # 重新生成内置示例模型
+npm run desktop:dev    # 桌面版开发（需要 Rust）
+npm run desktop:build  # 本机打包桌面版
 ```
 
 ### 端口和外部访问
@@ -41,6 +47,10 @@ npm run samples    # 重新生成内置示例模型
 | `PREVIEW_PORT` | 8081 | 预览服务器端口 |
 | `SHIBALENS_ALLOWED_HOSTS` | 空 | 通过域名访问时，允许的域名，逗号分隔，例如 `.example.com` |
 
+工具栏的二维码按钮会显示局域网地址和二维码，手机扫码即可打开；勾选「同时分享当前打开的模型」后，对方打开链接就直接看到这个模型。
+
+**一键外网访问**：在运行服务的电脑上点「一键开启外网访问」，会启动 Cloudflare 的免费临时隧道，生成一个 `https://*.trycloudflare.com` 链接，关闭后立即失效。需要先安装 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（macOS：`brew install cloudflared`，Windows：`winget install Cloudflare.cloudflared`）。只有从主机本身访问的页面才能开关隧道、上传模型，经隧道或局域网访问的页面不行。
+
 通过 IP 访问不需要额外配置。通过域名访问时，必须把域名加进 `SHIBALENS_ALLOWED_HOSTS`，否则会返回 403。这是 Vite 自带的防护（防 DNS 重绑定）。
 
 > 开放到外网时建议用 `npm run build && npm run preview`。
@@ -52,6 +62,33 @@ npm run samples    # 重新生成内置示例模型
 
 也可以用 `?model=<url>` 直接打开一个模型。
 
+## 发布
+
+推送 `v*` 标签就会触发 GitHub Actions，自动构建各平台安装包并发布到 [Releases](https://github.com/Wonvy/ShibaLens/releases)：
+
+```bash
+# 先把根目录 package.json 的 version 改成新版本号，提交后：
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+| 工作流 | 触发 | 作用 |
+|---|---|---|
+| `ci.yml` | 推送到 main、PR | 类型检查 + 网页构建 |
+| `release.yml` | 推送 `v*` 标签 | 构建 macOS（Apple 芯片 / Intel）、Windows、Linux 安装包并发布 |
+| `pages.yml` | 手动 | 把网页版部署到 GitHub Pages（需要先在仓库 Settings → Pages 里选择「GitHub Actions」） |
+
+### 在线更新
+
+桌面版启动后会检查 `releases/latest/download/latest.json`，发现新版本时提示更新，下载完成后自动重启。更新包需要签名，第一次发布前要在仓库 **Settings → Secrets and variables → Actions** 里添加两个 secret：
+
+| 名称 | 内容 |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件 `~/.tauri/shibalens.key` 的内容 |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 密码文件 `~/.tauri/shibalens.key.password` 的内容 |
+
+对应的公钥已经写在 `apps/desktop/src-tauri/tauri.conf.json` 里。私钥丢了就没法给已安装的版本推送更新，请备份好。
+
 ## 目录结构
 
 ```
@@ -61,7 +98,8 @@ packages/
   loader-dwg/ DWG 支持（GPL-3.0，单独成包，见下方「许可」）
   platform/   平台接口：打开 / 保存文件、本地存储（网页实现；桌面端换成 Tauri 实现）
 apps/
-  web/        React 界面
+  web/        React 界面（share-plugin.ts：局域网 / 外网共享的服务端插件）
+  desktop/    Tauri 2 桌面外壳（src-tauri：Rust 入口、权限、图标、打包配置）
 scripts/
   gen-samples.mjs   生成示例模型
 ```
@@ -106,7 +144,7 @@ scripts/
 
 ## 后续计划
 
-- 桌面端：Tauri 2 外壳，接入原生文件对话框、文件关联、最近文件
+- 桌面版代码签名和 Apple 公证（目前首次打开需要右键 →「打开」）
 - 剖切面
 - 曲面轮廓线（消隐线模式下圆柱等曲面的外轮廓）
 - DXF：填充（HATCH）、线型、线宽

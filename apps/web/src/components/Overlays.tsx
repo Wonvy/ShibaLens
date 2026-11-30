@@ -50,6 +50,18 @@ export function Toasts() {
           <div key={toast.id} className={cls('panel toast', toast.kind)}>
             <Icon size={17} />
             <span>{t(toast.key, toast.params)}</span>
+            {toast.action && (
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => {
+                  dismissToast(toast.id);
+                  toast.action?.run();
+                }}
+              >
+                {t(toast.action.key)}
+              </button>
+            )}
             <button type="button" className="toast-close" onClick={() => dismissToast(toast.id)} aria-label={t('common.close')}>
               <X size={14} />
             </button>

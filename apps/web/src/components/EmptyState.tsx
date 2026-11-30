@@ -4,6 +4,7 @@ import { openUrl, pickAndOpen } from '../actions';
 import type { MessageKey } from '../i18n';
 import { useT } from '../store';
 import { Logo } from './icons';
+import { RecentGrid } from './Recent';
 
 const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.cabin', file: 'cabin.skp', format: 'SKP' },
@@ -29,6 +30,8 @@ export function EmptyState() {
           <FolderOpen size={18} />
           {t('empty.open')}
         </button>
+
+        <RecentGrid />
 
         <div className="empty-section">
           <div className="section-label">{t('empty.samples')}</div>

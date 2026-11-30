@@ -1,10 +1,13 @@
 import { Check, Download, FileDown, Keyboard, Languages, Palette, Shapes, Trash, Upload, X } from 'lucide-react';
 import type { MeshQuality } from '@shibalens/loaders';
 import { useEffect, useRef } from 'react';
+import { getPlatform } from '@shibalens/platform';
 import {
+  checkForUpdates,
   exportCurrentLanguage,
   exportLanguageTemplate,
   importLanguagePack,
+  installUpdate,
   removeLanguagePack,
   setLanguage,
   setQuality,
@@ -36,6 +39,7 @@ export function SettingsDialog() {
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
   const quality = useStore((s) => s.quality);
+  const update = useStore((s) => s.update);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const close = () => setState({ settingsOpen: false });
@@ -167,6 +171,25 @@ export function SettingsDialog() {
 
           <section>
             <h3>{t('settings.about')}</h3>
+            <div className="setting-row">
+              <span>
+                ShibaLens · {t('about.version', { version: __APP_VERSION__ })} · {getPlatform().kind === 'desktop' ? t('about.desktop') : t('about.web')}
+              </span>
+              {getPlatform().updater &&
+                (update.state === 'available' ? (
+                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                    {t('update.install')} {update.version}
+                  </button>
+                ) : update.state === 'installing' ? (
+                  <span className="muted">{t('update.installing', { percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%` })}</span>
+                ) : (
+                  <button type="button" className="btn sm" disabled={update.state === 'checking'} onClick={() => void checkForUpdates()}>
+                    {update.state === 'checking' ? t('update.checking') : t('update.check')}
+                  </button>
+                ))}
+            </div>
+            {!getPlatform().updater && <p className="hint">{t('update.webHint')}</p>}
+            {update.state === 'none' && <p className="hint">{t('update.none')}</p>}
             <p className="hint">{t('settings.aboutText')}</p>
           </section>
         </div>

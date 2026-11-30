@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
+import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
+  checkForUpdates,
   DISPLAY_MODES,
   escape,
   MATERIAL_MIME,
   fitAll,
   hideSelected,
   previewMaterialTarget,
+  refreshRecent,
   isolateSelected,
   mountViewer,
   openFiles,
@@ -25,6 +28,7 @@ import { ModelTree } from './components/ModelTree';
 import { RightPanel } from './components/RightPanel';
 import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Overlays';
 import { SettingsDialog } from './components/SettingsDialog';
+import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
 import { getState, useStore } from './store';
 import { onSystemThemeChange } from './theme';
@@ -116,6 +120,17 @@ export function App() {
   useShortcuts();
 
   useEffect(() => mountViewer(viewportRef.current!), []);
+  useEffect(() => void refreshRecent(), []);
+
+  // 桌面版：双击关联文件、拖到程序图标上打开
+  useEffect(() => getPlatform().onOpenFiles?.((files) => void openFiles(files)), []);
+
+  // 桌面版：启动几秒后静默检查一次更新
+  useEffect(() => {
+    if (!getPlatform().updater) return;
+    const timer = setTimeout(() => void checkForUpdates(true), 4000);
+    return () => clearTimeout(timer);
+  }, []);
   useEffect(() => onSystemThemeChange(syncSystemTheme), []);
 
   // 支持 ?model=<url> 直接打开模型（分享链接、桌面端文件关联都可以复用）
@@ -157,6 +172,7 @@ export function App() {
       <LoadingOverlay />
       {dragging && <DropOverlay />}
       <SettingsDialog />
+      <ShareDialog />
       <Toasts />
     </div>
   );

@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { sharePlugin } from './share-plugin';
 
 /**
  * 端口和访问控制都可以用环境变量覆盖：
@@ -9,12 +11,21 @@ import react from '@vitejs/plugin-react';
  */
 const devPort = Number(process.env.PORT) || 8080;
 const previewPort = Number(process.env.PREVIEW_PORT) || 8081;
-const allowedHosts = process.env.SHIBALENS_ALLOWED_HOSTS?.split(',')
-  .map((h) => h.trim())
-  .filter(Boolean);
+// 一键外网访问用的是 Cloudflare 临时隧道，域名固定是 *.trycloudflare.com
+const allowedHosts = [
+  '.trycloudflare.com',
+  ...(process.env.SHIBALENS_ALLOWED_HOSTS?.split(',')
+    .map((h) => h.trim())
+    .filter(Boolean) ?? []),
+];
+
+const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), sharePlugin()],
+  define: { __APP_VERSION__: JSON.stringify(version) },
+  // 部署到子路径（例如 GitHub Pages 的 /ShibaLens/）时设置 SHIBALENS_BASE
+  base: process.env.SHIBALENS_BASE ?? '/',
   // Worker 里用到了动态 import 和代码分割，需要 ES 模块格式
   worker: { format: 'es' },
   optimizeDeps: {

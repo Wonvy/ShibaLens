@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useMemo } from 'react';
 import { DEFAULT_RENDER_SETTINGS, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
-import { getPlatform } from '@shibalens/platform';
+import { getPlatform, type RecentEntry } from '@shibalens/platform';
 import { createT, detectLanguage, resolveMessages, type LanguagePack, type MessageKey, type MessageParams, type TFunction } from './i18n';
 import { resolveTheme, type ResolvedTheme, type ThemePref } from './theme';
 
@@ -11,7 +11,15 @@ export interface Toast {
   kind: 'info' | 'success' | 'warn' | 'error';
   key: MessageKey;
   params?: MessageParams;
+  /** 提示里的操作按钮，例如「立即更新」 */
+  action?: { key: MessageKey; run: () => void };
 }
+
+export type UpdateStatus =
+  | { state: 'idle' | 'checking' | 'none' }
+  | { state: 'available'; version: string; notes?: string }
+  | { state: 'installing'; version: string; progress: number | null }
+  | { state: 'error'; error: string };
 
 export interface LoadingState {
   fileName: string;
@@ -60,8 +68,12 @@ export interface AppState {
   selection: number | null;
   loading: LoadingState | null;
 
+  recent: RecentEntry[];
+  update: UpdateStatus;
+
   // 其他界面状态
   settingsOpen: boolean;
+  shareOpen: boolean;
   toasts: Toast[];
 }
 
@@ -127,7 +139,11 @@ export const useStore = create<AppState>()(() => ({
   selection: null,
   loading: null,
 
+  recent: [],
+  update: { state: 'idle' },
+
   settingsOpen: false,
+  shareOpen: false,
   toasts: [],
 }));
 
@@ -158,9 +174,15 @@ export function getT(): TFunction {
 }
 
 let toastId = 0;
-export function toast(kind: Toast['kind'], key: MessageKey, params?: MessageParams, durationMs = kind === 'error' ? 7000 : 3500): void {
+export function toast(
+  kind: Toast['kind'],
+  key: MessageKey,
+  params?: MessageParams,
+  durationMs = kind === 'error' ? 7000 : 3500,
+  action?: Toast['action'],
+): void {
   const id = ++toastId;
-  setState((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, key, params }] }));
+  setState((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, key, params, action }] }));
   setTimeout(() => dismissToast(id), durationMs);
 }
 

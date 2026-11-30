@@ -1238,6 +1238,8 @@ p {
   inset: 0;
   z-index: 100;
   display: grid;
+  /* 列宽不能被内容撑开，否则窄屏上对话框会溢出 */
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 16px;
   background: rgba(8, 12, 22, 0.32);
@@ -1254,6 +1256,8 @@ p {
   display: flex;
   flex-direction: column;
   width: min(640px, 100%);
+  max-width: 100%;
+  min-width: 0;
   max-height: calc(100vh - 32px);
   border-radius: 18px;
   outline: none;
@@ -2071,6 +2075,372 @@ input[type='color']::-webkit-color-swatch {
   margin: 4px 0;
 }
 
+/* ═══════════════════════════ 最近打开 ═══════════════════════════ */
+
+.section-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.section-label-row .section-label {
+  margin: 0;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.link-btn:hover {
+  color: var(--accent);
+}
+
+.recent-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.recent-card {
+  position: relative;
+}
+
+.recent-open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 6px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--input-bg);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.recent-open:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.recent-card.unavailable .recent-thumb {
+  opacity: 0.45;
+}
+
+.recent-thumb {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 10;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--hover);
+  color: var(--text-3);
+}
+
+.recent-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.recent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.recent-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.recent-remove {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.recent-card:hover .recent-remove {
+  opacity: 1;
+}
+
+.menu-thumb {
+  width: 22px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 3px;
+}
+
+.menu-empty {
+  padding: 8px 10px;
+  color: var(--text-3);
+}
+
+.menu .menu-item .menu-text {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ═══════════════════════════ 共享 ═══════════════════════════ */
+
+.share-dialog {
+  width: min(560px, 100%);
+}
+
+.share-block {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.share-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.qr {
+  flex: none;
+  width: 196px;
+  height: 196px;
+  padding: 8px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+
+.qr img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.link-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 9px;
+  background: var(--input-bg);
+}
+
+.link-row code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.hint.warn {
+  color: var(--warn);
+}
+
+.with-spinner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.spinner.small {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+
+/* ═══════════════════════════ 触屏 ═══════════════════════════ */
+
+body {
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* 手指操作：按钮、列表、滑块都加大，没有悬停效果的地方直接显示操作按钮 */
+@media (pointer: coarse) {
+  .icon-btn {
+    width: 42px;
+    height: 42px;
+  }
+
+  .icon-btn.sm {
+    width: 36px;
+    height: 36px;
+  }
+
+  .topbar-group {
+    height: 54px;
+  }
+
+  .seg-item {
+    min-width: 42px;
+    height: 38px;
+  }
+
+  .seg-sm .seg-item {
+    height: 32px;
+  }
+
+  .btn {
+    height: 40px;
+  }
+
+  .btn.sm {
+    height: 34px;
+  }
+
+  .tree-row {
+    height: 40px;
+  }
+
+  .eye,
+  .tree-row .eye {
+    opacity: 1;
+    width: 36px;
+    height: 32px;
+  }
+
+  .twisty {
+    width: 28px;
+    height: 28px;
+  }
+
+  .menu-item {
+    height: 44px;
+  }
+
+  .slider {
+    height: 34px;
+  }
+
+  .slider::-webkit-slider-thumb {
+    width: 26px;
+    height: 26px;
+    margin-top: -10px;
+  }
+
+  .slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
+
+  .switch {
+    width: 44px;
+    height: 26px;
+  }
+
+  .switch::after {
+    width: 20px;
+    height: 20px;
+  }
+
+  .switch:checked::after {
+    transform: translateX(18px);
+  }
+
+  .recent-remove,
+  .mat-remove {
+    opacity: 1;
+    display: grid;
+  }
+
+  .measure-row,
+  .lang-pick {
+    min-height: 44px;
+  }
+
+  /* 触屏没有悬停，提示气泡只会在点按后卡住 */
+  [data-tip]:hover::after {
+    display: none;
+  }
+
+  .tree-row,
+  .mat-tile,
+  .recent-open,
+  .sample-card {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.show-narrow {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .hide-narrow {
+    display: none !important;
+  }
+
+  .show-narrow {
+    display: block;
+  }
+
+  /* 工具栏在手机上会换成三行 */
+  .side-panel,
+  .side-panel.right {
+    top: 190px;
+  }
+
+  .explode-panel {
+    bottom: 50px;
+    width: calc(100% - 16px);
+    padding: 10px;
+  }
+
+  .explode-head {
+    flex-wrap: wrap;
+  }
+
+  .explode-head .segmented {
+    order: 10;
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  .share-block {
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .share-side {
+    width: 100%;
+  }
+
+  .dialog {
+    max-height: calc(100vh - 16px);
+  }
+}
+
 /* ═══════════════════════════ 滚动条 ═══════════════════════════ */
 
 * {
@@ -2127,7 +2497,8 @@ input[type='color']::-webkit-color-swatch {
   }
 
   .sample-grid,
-  .theme-grid {
+  .theme-grid,
+  .recent-grid {
     grid-template-columns: repeat(2, 1fr);
   }
 
