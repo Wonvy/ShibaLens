@@ -1,6 +1,6 @@
 {
   "name": "@shibalens/core",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "3D 渲染核心：场景、相机、显示模式、爆炸图、选择（不依赖 UI 框架）",
