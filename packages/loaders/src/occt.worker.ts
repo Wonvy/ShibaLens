@@ -27,6 +27,89 @@ const DEFAULT_COLOR: [number, number, number] = [0.78, 0.8, 0.84];
 
 const post = (msg: WorkerMessage, transfer: Transferable[] = []) => self.postMessage(msg, transfer);
 
+/** 和 three.js EdgesGeometry 的阈值一致：夹角小于它的边不会被当成折边画出来 */
+const CREASE_COS = Math.cos((25 * Math.PI) / 180);
+
+/**
+ * 找出 B-rep 面与面之间的「相切边」。
+ *
+ * OpenCASCADE 给出了每个 B-rep 面对应的三角形范围。两个三角形共用一条边、却属于不同的面，
+ * 这条边就是 CAD 模型里的一条边；如果两侧几乎共面（倒圆角、相切过渡），三角网格上没有折角，
+ * 普通的边线算法画不出来，就由这里补上。真正的折边仍然交给 EdgesGeometry，两者不重复。
+ */
+function findTangentEdges(positions: Float32Array, indices: Uint32Array, faces: { first: number; last: number }[]): Float32Array | undefined {
+  const triCount = indices.length / 3;
+  if (faces.length < 2 || triCount < 2) return undefined;
+  const faceOf = new Int32Array(triCount).fill(-1);
+  faces.forEach((f, i) => {
+    for (let t = f.first; t <= f.last && t < triCount; t++) faceOf[t] = i;
+  });
+
+  // 不同面在边界上各有一份顶点，按位置合并（容差是包围盒对角线的百万分之一）
+  let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < positions.length; i += 3) {
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  const tol = Math.max(Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 1e-6, 1e-9);
+  const weldIndex = new Map<string, number>();
+  const weld = new Uint32Array(positions.length / 3);
+  for (let v = 0; v < weld.length; v++) {
+    const key = `${Math.round(positions[v * 3] / tol)},${Math.round(positions[v * 3 + 1] / tol)},${Math.round(positions[v * 3 + 2] / tol)}`;
+    let id = weldIndex.get(key);
+    if (id === undefined) {
+      id = weldIndex.size;
+      weldIndex.set(key, id);
+    }
+    weld[v] = id;
+  }
+  const n = weldIndex.size;
+
+  const normal = (t: number, out: number[]) => {
+    const a = indices[t * 3] * 3, b = indices[t * 3 + 1] * 3, c = indices[t * 3 + 2] * 3;
+    const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
+    const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    out[0] = nx / len;
+    out[1] = ny / len;
+    out[2] = nz / len;
+    return len > 0;
+  };
+
+  // 每条边记下第一次出现的三角形；第二次出现时如果属于另一个面，就是一条 B-rep 边
+  const first = new Map<number, number>();
+  const out: number[] = [];
+  const n1 = [0, 0, 0];
+  const n2 = [0, 0, 0];
+  for (let t = 0; t < triCount; t++) {
+    for (let k = 0; k < 3; k++) {
+      const ia = indices[t * 3 + k];
+      const ib = indices[t * 3 + ((k + 1) % 3)];
+      const a = weld[ia], b = weld[ib];
+      if (a === b) continue;
+      const key = a < b ? a * n + b : b * n + a;
+      const prev = first.get(key);
+      if (prev === undefined) {
+        first.set(key, t);
+        continue;
+      }
+      if (prev < 0) continue; // 已经处理过
+      first.set(key, -1);
+      if (faceOf[prev] === faceOf[t] || faceOf[t] < 0) continue;
+      if (!normal(prev, n1) || !normal(t, n2)) continue;
+      if (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] <= CREASE_COS) continue; // 折边，EdgesGeometry 会画
+      out.push(positions[ia * 3], positions[ia * 3 + 1], positions[ia * 3 + 2], positions[ib * 3], positions[ib * 3 + 1], positions[ib * 3 + 2]);
+    }
+  }
+  return out.length ? Float32Array.from(out) : undefined;
+}
+
 function convert(res: OcctResult, fileName: string): ModelDoc {
   const materials: DocMaterial[] = [];
   const materialIndex = new Map<string, number>();
@@ -51,8 +134,9 @@ function convert(res: OcctResult, fileName: string): ModelDoc {
 
     // B-rep 的每个面可以有自己的颜色：按三角形标记材质，再合并成连续区段
     const faces = m.brep_faces ?? [];
+    const tangentEdges = findTangentEdges(positions, indices, faces);
     if (!faces.some((f) => f.color)) {
-      return { positions, normals, indices, groups: [{ start: 0, count: indices.length, material: base }] };
+      return { positions, normals, indices, tangentEdges, groups: [{ start: 0, count: indices.length, material: base }] };
     }
     const perTri = new Int32Array(triCount).fill(base);
     for (const f of faces) {
@@ -66,7 +150,7 @@ function convert(res: OcctResult, fileName: string): ModelDoc {
       if (last && last.material === perTri[t]) last.count += 3;
       else groups.push({ start: t * 3, count: 3, material: perTri[t] });
     }
-    return { positions, normals, indices, groups };
+    return { positions, normals, indices, tangentEdges, groups };
   });
 
   const convertNode = (n: OcctNode): DocNode => {

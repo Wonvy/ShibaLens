@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
-import { DEFAULT_RENDER_SETTINGS, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
+import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type MaterialLibrary, type RecentEntry } from '@shibalens/platform';
 import type { ScanResult } from './materials/scan';
@@ -40,6 +40,10 @@ export interface AppState {
   rightTab: 'info' | 'material' | 'render';
   customMaterials: MaterialDef[];
   renderSettings: RenderSettings;
+  /** 说明书视图：填充和线宽 */
+  illustration: IllustrationSettings;
+  /** 单视图 / 四视图（主视图、左视图、俯视图 + 三维） */
+  layout: 'single' | 'quad';
 
   // 视图
   displayMode: DisplayMode;
@@ -96,6 +100,8 @@ const KEYS = {
   panels: 'shibalens.panels',
   materials: 'shibalens.materials',
   render: 'shibalens.render',
+  illustration: 'shibalens.illustration',
+  layout: 'shibalens.layout',
 } as const;
 
 const storage = getPlatform().storage;
@@ -123,6 +129,8 @@ export const useStore = create<AppState>()(() => ({
   panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false },
   rightTab: 'info',
   customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
+  illustration: { ...DEFAULT_ILLUSTRATION, ...readJson<Partial<IllustrationSettings>>(KEYS.illustration, {}) },
+  layout: storage.get(KEYS.layout) === 'quad' ? 'quad' : 'single',
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;
@@ -175,6 +183,8 @@ useStore.subscribe((s, prev) => {
   if (s.panels !== prev.panels) storage.set(KEYS.panels, JSON.stringify({ tree: s.panels.tree, info: s.panels.info }));
   if (s.customMaterials !== prev.customMaterials) storage.set(KEYS.materials, JSON.stringify(s.customMaterials));
   if (s.renderSettings !== prev.renderSettings) storage.set(KEYS.render, JSON.stringify(s.renderSettings));
+  if (s.illustration !== prev.illustration) storage.set(KEYS.illustration, JSON.stringify(s.illustration));
+  if (s.layout !== prev.layout) storage.set(KEYS.layout, s.layout);
 });
 
 export function useT(): TFunction {

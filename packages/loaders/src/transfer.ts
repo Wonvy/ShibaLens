@@ -12,6 +12,7 @@ export function transferables(doc: ModelDoc): ArrayBuffer[] {
     add(m.uvs);
     add(m.colors);
     add(m.indices);
+    add(m.tangentEdges);
   }
   for (const l of doc.lines ?? []) {
     add(l.positions);

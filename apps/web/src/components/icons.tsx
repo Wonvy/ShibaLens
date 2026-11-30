@@ -53,6 +53,13 @@ function Cube({ mode, ...props }: { mode: DisplayMode } & SVGProps<SVGSVGElement
         </>
       )}
       {mode === 'hiddenLine' && <path d={VISIBLE_EDGES} strokeWidth="1.6" />}
+      {mode === 'illustration' && (
+        <>
+          <polygon points={TOP} fill="currentColor" opacity={0.12} stroke="none" />
+          <path d="M12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5Z" strokeWidth="2.3" />
+          <path d="M4 7.5 12 12 20 7.5 M12 12V21" strokeWidth="1.1" />
+        </>
+      )}
       {mode === 'xray' && (
         <>
           {faces([0.12, 0.18, 0.24])}

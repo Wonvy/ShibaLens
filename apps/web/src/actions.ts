@@ -2,16 +2,20 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { Viewer, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { Viewer, type DisplayMode, type ExplodeMode, type IllustrationSettings, type MaterialDef, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
+import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
+import { imageToPdf, lineArtToPdf } from './export/pdf';
+import { lineArtToSvg } from './export/svg';
 import { measureFormatter } from './format';
 import { readLibraryTexture, scanLibrary } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { getState, getT, setState, toast, useStore } from './store';
-import { applyTheme, readViewerTheme, resolveTheme, type ThemePref } from './theme';
+import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 
 let viewer: Viewer | null = null;
+let viewCube: ViewCube | null = null;
 let currentLoad: AbortController | null = null;
 /** 当前模型的来源（共享时用） */
 let currentSource: { files?: File[]; url?: string; sharedPath?: string } = {};
@@ -22,12 +26,31 @@ export function getViewer(): Viewer | null {
 
 // ───────────────────────── 视口 ─────────────────────────
 
-export function mountViewer(container: HTMLElement): () => void {
+function viewCubeLabels() {
+  const t = getT();
+  return {
+    front: t('viewcube.front'),
+    back: t('viewcube.back'),
+    left: t('viewcube.left'),
+    right: t('viewcube.right'),
+    top: t('viewcube.top'),
+    bottom: t('viewcube.bottom'),
+  };
+}
+
+export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () => void {
   const v = new Viewer(container);
   viewer = v;
   const s = getState();
   v.setTheme(readViewerTheme());
+  v.setIllustration(s.illustration);
   v.setDisplayMode(s.displayMode);
+  if (cubeHost) {
+    const cube = v.createViewCube(cubeHost, window.innerWidth < 760 ? 84 : 104);
+    cube.setColors(readViewCubeColors());
+    cube.setLabels(viewCubeLabels());
+    viewCube = cube;
+  }
   v.setProjection(s.projection);
   v.setExplodeMode(s.explodeMode);
   v.setRenderSettings(s.renderSettings);
@@ -58,13 +81,19 @@ export function mountViewer(container: HTMLElement): () => void {
   ];
   // 切换语言时，测量标签的数字格式也跟着变
   const unsubscribe = useStore.subscribe((st, prev) => {
-    if (st.lang !== prev.lang) updateFormatter();
+    if (st.lang !== prev.lang || st.customPacks !== prev.customPacks) {
+      updateFormatter();
+      viewCube?.setLabels(viewCubeLabels());
+    }
   });
   return () => {
     unsubscribe();
     offs.forEach((off) => off());
     v.dispose();
-    if (viewer === v) viewer = null;
+    if (viewer === v) {
+      viewer = null;
+      viewCube = null;
+    }
   };
 }
 
@@ -176,7 +205,12 @@ export function closeModel(): void {
 
 // ───────────────────────── 视图 ─────────────────────────
 
-export const DISPLAY_MODES: DisplayMode[] = ['shaded', 'shadedEdges', 'wireframe', 'hiddenLine', 'xray'];
+export const DISPLAY_MODES: DisplayMode[] = ['shaded', 'shadedEdges', 'wireframe', 'hiddenLine', 'xray', 'illustration'];
+
+export function setIllustration(patch: Partial<IllustrationSettings>): void {
+  setState((s) => ({ illustration: { ...s.illustration, ...patch } }));
+  viewer?.setIllustration(patch);
+}
 
 export function setDisplayMode(mode: DisplayMode): void {
   viewer?.setDisplayMode(mode);
@@ -292,6 +326,116 @@ export function isolateSelected(): void {
 
 // ───────────────────────── 截图 ─────────────────────────
 
+// ───────────────────────── 导出 ─────────────────────────
+
+function exportName(): string {
+  return getState().model?.name ?? 'shibalens';
+}
+
+function errorDetail(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** 复制当前画面（透明背景、2 倍分辨率）到剪贴板；不能用剪贴板时改成下载 */
+export function copyImage(): void {
+  if (!viewer || !getState().model) return;
+  // 必须在点击的同一时刻创建剪贴板内容（Safari 的要求），图片稍后生成
+  const png = viewer.captureImage({ scale: 2, transparent: true });
+  if (!clipboardAvailable()) {
+    void png.then((b) => getPlatform().saveFile(`${exportName()}.png`, b));
+    toast('info', 'export.clipboardFallback');
+    return;
+  }
+  writeClipboard({ 'image/png': png }).then(
+    () => toast('success', 'export.pngCopied'),
+    // 浏览器拒绝写剪贴板（权限、嵌入页面等）：改成下载，不让用户白点一次
+    async (err) => {
+      await getPlatform().saveFile(`${exportName()}.png`, await png);
+      toast('info', 'export.copyFallback', { detail: errorDetail(err) });
+    },
+  );
+}
+
+function buildSvg(): string | null {
+  const { illustration } = getState();
+  const art = viewer?.exportLineArt({ tangentEdges: illustration.tangentEdges });
+  return art ? lineArtToSvg(art, illustration.lineWidth, exportName()) : null;
+}
+
+/** 复制矢量线稿（SVG）：支持的浏览器同时放图片和源码，粘贴到 Figma / Illustrator / PPT 都可以 */
+export function copySvg(): void {
+  let svg: string | null;
+  try {
+    svg = buildSvg();
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+    return;
+  }
+  if (!svg) return;
+  if (!clipboardAvailable()) {
+    void getPlatform().saveFile(`${exportName()}.svg`, new Blob([svg], { type: 'image/svg+xml' }));
+    toast('info', 'export.clipboardFallback');
+    return;
+  }
+  const items: Record<string, Blob> = { 'text/plain': new Blob([svg], { type: 'text/plain' }) };
+  if (clipboardSupportsSvg()) items['image/svg+xml'] = new Blob([svg], { type: 'image/svg+xml' });
+  writeClipboard(items).then(
+    () => toast('success', 'export.svgCopied'),
+    async (err) => {
+      await getPlatform().saveFile(`${exportName()}.svg`, new Blob([svg], { type: 'image/svg+xml' }));
+      toast('info', 'export.copyFallback', { detail: errorDetail(err) });
+    },
+  );
+}
+
+export async function saveSvg(): Promise<void> {
+  try {
+    const svg = buildSvg();
+    if (!svg) return;
+    await getPlatform().saveFile(`${exportName()}.svg`, new Blob([svg], { type: 'image/svg+xml' }));
+    toast('success', 'export.saved', { name: `${exportName()}.svg` });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+/** PDF：说明书 / 消隐线是矢量线稿，其他显示模式嵌入高清图片 */
+export async function exportPdf(): Promise<void> {
+  if (!viewer || !getState().model) return;
+  const { displayMode, illustration, renderMode } = getState();
+  try {
+    let pdf: Blob;
+    if (renderMode === 'raster' && (displayMode === 'illustration' || displayMode === 'hiddenLine')) {
+      const art = viewer.exportLineArt({ tangentEdges: illustration.tangentEdges });
+      if (!art) return;
+      pdf = lineArtToPdf(art, illustration.lineWidth, exportName());
+    } else {
+      const jpeg = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
+      pdf = await imageToPdf(jpeg, exportName());
+    }
+    await getPlatform().saveFile(`${exportName()}.pdf`, pdf);
+    toast('success', 'export.saved', { name: `${exportName()}.pdf` });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+// ───────────────────────── 四视图 ─────────────────────────
+
+export function setLayout(layout: 'single' | 'quad'): void {
+  setState({ layout });
+}
+
+export function toggleLayout(): void {
+  setLayout(getState().layout === 'quad' ? 'single' : 'quad');
+}
+
+/** 四视图的三个辅助视图挂上去；返回的函数用来拆掉 */
+export function attachQuadViews(list: { host: HTMLElement; view: StandardView }[]): () => void {
+  viewer?.setAuxViews(list);
+  return () => viewer?.setAuxViews(null);
+}
+
 export async function screenshot(): Promise<void> {
   if (!viewer) return;
   const blob = await viewer.screenshot();
@@ -308,6 +452,7 @@ export function setThemePref(pref: ThemePref): void {
   applyTheme(resolved);
   setState({ themePref: pref, resolvedTheme: resolved });
   viewer?.setTheme(readViewerTheme());
+  viewCube?.setColors(readViewCubeColors());
 }
 
 /** 系统深浅色变化时，如果用户选的是「跟随系统」就跟着变 */

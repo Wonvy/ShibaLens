@@ -40,6 +40,10 @@
   --vp-measure: #0d7cff;
   --vp-shot-bg: #eef1f5;
   --vp-env: 0.85;
+  --vc-face: #f7f8fa;
+  --vc-edge: #9aa3b5;
+  --vc-text: #3a4458;
+  --vc-hover: #0d7cff;
 }
 
 :root[data-theme='dark'] {
@@ -71,6 +75,10 @@
   --vp-measure: #4da3ff;
   --vp-shot-bg: #1b1e25;
   --vp-env: 0.75;
+  --vc-face: #3a404c;
+  --vc-edge: #6b7486;
+  --vc-text: #e3e7ef;
+  --vc-hover: #4da3ff;
 }
 
 /* 质感：极光渐变背景 + 毛玻璃面板 + 细颗粒噪点 */
@@ -111,6 +119,10 @@
   --vp-measure: #5eead4;
   --vp-shot-bg: #12173a;
   --vp-env: 1;
+  --vc-face: #2c3366;
+  --vc-edge: #7d86c9;
+  --vc-text: #eef0ff;
+  --vc-hover: #5eead4;
 }
 
 /* ═══════════════════════════ 基础 ═══════════════════════════ */
@@ -2778,4 +2790,166 @@ body {
     left: 8px;
     max-width: none;
   }
+}
+
+/* ═══════════════════════════ 视图立方体 ═══════════════════════════ */
+
+.viewcube {
+  position: absolute;
+  top: 66px;
+  right: 12px;
+  z-index: 8;
+  transition:
+    right 0.22s ease,
+    opacity 0.2s ease;
+}
+
+/* 右侧面板打开时让到面板左边 */
+.viewcube.shifted {
+  right: 324px;
+}
+
+.viewcube.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.viewcube.dim {
+  opacity: 0.55;
+}
+
+.viewcube canvas {
+  filter: drop-shadow(0 2px 6px rgb(0 0 0 / 0.12));
+}
+
+.viewcube-home {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--panel-bg);
+  color: var(--text-2);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.viewcube:hover .viewcube-home,
+.viewcube-home:focus-visible {
+  opacity: 1;
+}
+
+.viewcube-home:hover {
+  color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .viewcube-home {
+    opacity: 1;
+    width: 32px;
+    height: 32px;
+  }
+}
+
+/* 手机上放在右下角，拇指够得到（工具栏会换成好几行，放上面会被挡住） */
+@media (max-width: 760px) {
+  .viewcube,
+  .viewcube.shifted {
+    top: auto;
+    right: 6px;
+    bottom: 52px;
+  }
+}
+
+/* ═══════════════════════════ 导出菜单 ═══════════════════════════ */
+
+.menu-note {
+  max-width: 260px;
+  padding: 4px 10px 6px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* ═══════════════════════════ 四视图 ═══════════════════════════ */
+
+.app.quad {
+  --quad-gap: 8px;
+  --qw: calc((100% - var(--qa-left) - var(--qa-right) - var(--quad-gap)) / 2);
+  --qh: calc((100% - var(--qa-top) - var(--qa-bottom) - var(--quad-gap)) / 2);
+}
+
+.app.quad .viewport,
+.quad-pane {
+  position: absolute;
+  width: var(--qw);
+  height: var(--qh);
+  overflow: hidden;
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-bg) 35%, transparent);
+}
+
+.app.quad .viewport {
+  inset: auto;
+  left: calc(var(--qa-left) + var(--qw) + var(--quad-gap));
+  top: calc(var(--qa-top) + var(--qh) + var(--quad-gap));
+}
+
+.quad-pane {
+  z-index: 1;
+}
+
+.quad-pane.tl {
+  left: var(--qa-left);
+  top: var(--qa-top);
+}
+
+.quad-pane.tr {
+  left: calc(var(--qa-left) + var(--qw) + var(--quad-gap));
+  top: var(--qa-top);
+}
+
+.quad-pane.bl {
+  left: var(--qa-left);
+  top: calc(var(--qa-top) + var(--qh) + var(--quad-gap));
+}
+
+.quad-canvas {
+  position: absolute;
+  inset: 0;
+}
+
+.quad-label {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 2px 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 7px;
+  background: var(--panel-bg);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.quad-main-label {
+  left: calc(var(--qa-left) + var(--qw) + var(--quad-gap) + 8px);
+  top: calc(var(--qa-top) + var(--qh) + var(--quad-gap) + 8px);
+}
+
+/* 四视图时视图立方体放在三维视图的右上角 */
+.app.quad .viewcube,
+.app.quad .viewcube.shifted {
+  top: calc(var(--qa-top) + var(--qh) + var(--quad-gap) + 6px);
+  right: calc(var(--qa-right) + 6px);
+  bottom: auto;
 }

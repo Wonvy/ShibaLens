@@ -1,4 +1,4 @@
-import type { ViewerTheme } from '@shibalens/core';
+import type { ViewCubeColors, ViewerTheme } from '@shibalens/core';
 
 export type ThemePref = 'system' | 'light' | 'dark' | 'texture';
 export type ResolvedTheme = 'light' | 'dark' | 'texture';
@@ -36,5 +36,15 @@ export function readViewerTheme(): ViewerTheme {
     measure: readVar('--vp-measure') || '#0d7cff',
     screenshotBackground: readVar('--vp-shot-bg') || '#eef1f5',
     environmentIntensity: parseFloat(readVar('--vp-env')) || 0.85,
+  };
+}
+
+/** 视图立方体的颜色 */
+export function readViewCubeColors(): ViewCubeColors {
+  return {
+    face: readVar('--vc-face') || '#f4f6f9',
+    edge: readVar('--vc-edge') || '#9aa3b5',
+    text: readVar('--vc-text') || '#3a4458',
+    hover: readVar('--vc-hover') || '#0d7cff',
   };
 }

@@ -4,7 +4,18 @@ export type DisplayMode =
   | 'shadedEdges' //  着色 + 边线
   | 'wireframe' //    三角网格线框
   | 'hiddenLine' //   消隐线（只看可见边）
-  | 'xray'; //        透视（半透明）
+  | 'xray' //        透视（半透明）
+  | 'illustration'; // 说明书（白纸黑线的线稿，曲面也有轮廓线）
+
+/** 说明书视图的设置 */
+export interface IllustrationSettings {
+  /** 填充：白色 / 浅灰明暗 / 零件原色 */
+  fill: 'white' | 'shaded' | 'color';
+  /** 线宽（CSS 像素），最外圈轮廓自动加粗 */
+  lineWidth: number;
+  /** 画相切边（倒圆角、相切过渡的分界线，只有 STEP / IGES 有） */
+  tangentEdges: boolean;
+}
 
 /** 爆炸方式 */
 export type ExplodeMode =

@@ -6,7 +6,11 @@ import { ExplodeController } from './explode';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
+import { AuxView } from './auxview';
+import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
+import { OUTLINE_LAYER, OutlinePass, type OutlineOptions } from './outline';
 import { MaterialPreview } from './preview';
+import { ViewCube } from './viewcube';
 import {
   areaAndVolume,
   boxOf,
@@ -28,6 +32,7 @@ import {
 import type {
   DisplayMode,
   ExplodeMode,
+  IllustrationSettings,
   MaterialDef,
   RenderImageOptions,
   RenderMode,
@@ -81,6 +86,39 @@ export const DEFAULT_VIEWER_THEME: ViewerTheme = {
   environmentIntensity: 0.85,
 };
 
+export const DEFAULT_ILLUSTRATION: IllustrationSettings = { fill: 'shaded', lineWidth: 1.5, tangentEdges: true };
+
+/** 说明书视图：白纸、黑线，不跟随界面主题（看到的就是打印出来的） */
+const PAPER = '#ffffff';
+const INK = '#17191e';
+
+/** 说明书视图用的 matcap：左上方亮、边缘淡淡的灰，不依赖灯光 */
+function createMatcap(): THREE.Texture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const g = ctx.createRadialGradient(size * 0.4, size * 0.34, size * 0.04, size * 0.5, size * 0.5, size * 0.52);
+  g.addColorStop(0, '#ffffff');
+  g.addColorStop(0.55, '#f3f4f6');
+  g.addColorStop(0.85, '#dcdfe4');
+  g.addColorStop(1, '#c9cdd4');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** 方位角取最短路径（camera-controls 的方位角是累加的，直接转过去可能多绕一圈） */
+function nearestAngle(current: number, target: number): number {
+  const twoPi = Math.PI * 2;
+  let d = (target - current) % twoPi;
+  if (d > Math.PI) d -= twoPi;
+  if (d < -Math.PI) d += twoPi;
+  return current + d;
+}
+
 /** 标准视图对应的相机方向（世界坐标，Y 轴朝上；Z 轴朝上的模型已在加载时转正） */
 const VIEW_DIRECTIONS: Record<StandardView, [number, number, number]> = {
   front: [0, 0, 1],
@@ -112,11 +150,24 @@ interface ModeMaterials {
   lineSelected: THREE.LineBasicMaterial;
   /** 着色模式下的选中效果：半透明叠色，不遮挡零件本身的材质 */
   selectOverlay: THREE.MeshBasicMaterial;
+  illusWhite: THREE.MeshBasicMaterial;
+  illusShaded: THREE.MeshMatcapMaterial;
+  illusSelected: THREE.MeshMatcapMaterial;
+  edgeInk: THREE.LineBasicMaterial;
+  /** 相切边：比折边淡一些，和 CAD 工程图的习惯一致 */
+  tangentInk: THREE.LineBasicMaterial;
+  tangentLine: THREE.LineBasicMaterial;
 }
 
-function createModeMaterials(): ModeMaterials {
+function createModeMaterials(matcap: THREE.Texture): ModeMaterials {
   const offset = { polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 };
   return {
+    illusWhite: new THREE.MeshBasicMaterial({ color: PAPER, side: THREE.DoubleSide, ...offset }),
+    illusShaded: new THREE.MeshMatcapMaterial({ matcap, side: THREE.DoubleSide, ...offset }),
+    illusSelected: new THREE.MeshMatcapMaterial({ matcap, side: THREE.DoubleSide, ...offset }),
+    edgeInk: new THREE.LineBasicMaterial({ color: INK }),
+    tangentInk: new THREE.LineBasicMaterial({ color: INK, transparent: true, opacity: 0.55 }),
+    tangentLine: new THREE.LineBasicMaterial({ transparent: true, opacity: 0.5 }),
     selected: new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.05, side: THREE.DoubleSide, ...offset }),
     wire: new THREE.MeshBasicMaterial({ wireframe: true }),
     wireSelected: new THREE.MeshBasicMaterial({ wireframe: true }),
@@ -172,9 +223,19 @@ export class Viewer {
   private lastSampleEmit = 0;
   private offline: { target: number; resolve: (b: Blob) => void; reject: (e: unknown) => void; onProgress?: (r: number) => void; restore: () => void } | null = null;
   private displayModeBeforeRender: DisplayMode | null = null;
-  private readonly mats = createModeMaterials();
+  private readonly matcap = createMatcap();
+  private readonly mats = createModeMaterials(this.matcap);
   private readonly xrayCache = new Map<THREE.Material, THREE.Material>();
+  private readonly illusCache = new Map<THREE.Material, THREE.Material>();
+  private illustration: IllustrationSettings = { ...DEFAULT_ILLUSTRATION };
+  private outline: OutlinePass | null = null;
+  private viewCube: ViewCube | null = null;
+  /** 四视图里的辅助视图（主视图 / 左视图 / 俯视图） */
+  private auxViews: AuxView[] = [];
+  private auxPending = false;
+  private auxFitDirty = true;
   private readonly edgesCache = new Map<THREE.BufferGeometry, THREE.EdgesGeometry>();
+  private readonly tangentCache = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly explode = new ExplodeController();
   private readonly measure: MeasureController;
   private readonly raycaster = new THREE.Raycaster();
@@ -275,8 +336,12 @@ export class Viewer {
     this.wrapper.updateMatrixWorld(true);
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
 
-    forEachMesh(model, (mesh) => this.applyMaterials(mesh, false));
+    forEachMesh(model, (mesh) => {
+      mesh.layers.enable(OUTLINE_LAYER);
+      this.applyMaterials(mesh, false);
+    });
     this.applyAutoColors();
+    this.viewCube?.setAxesRotation(this.wrapper.quaternion);
 
     const sphere = boxOf(model).getBoundingSphere(new THREE.Sphere());
     this.radius = Math.max(sphere.radius, 1e-6);
@@ -291,6 +356,7 @@ export class Viewer {
     this.info = { ...info, flat };
     this.updateGround();
     this.markSceneDirty();
+    this.auxFitDirty = true;
     this.setView(flat ? 'top' : 'iso', false);
 
     this.events.emit('model', this.info);
@@ -315,8 +381,12 @@ export class Viewer {
     disposeObject(this.model);
     for (const g of this.edgesCache.values()) g.dispose();
     this.edgesCache.clear();
+    for (const g of this.tangentCache.values()) g.dispose();
+    this.tangentCache.clear();
     for (const m of this.xrayCache.values()) m.dispose();
     this.xrayCache.clear();
+    for (const m of this.illusCache.values()) m.dispose();
+    this.illusCache.clear();
     this.model = null;
     this.info = null;
     this.events.emit('model', null);
@@ -337,6 +407,7 @@ export class Viewer {
     this.wrapper.rotation.set(axis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.updateMatrixWorld(true);
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
+    this.viewCube?.setAxesRotation(this.wrapper.quaternion);
     if (factor > 0) this.applyExplode(factor);
     this.updateGround();
     this.markSceneDirty();
@@ -349,7 +420,25 @@ export class Viewer {
   setDisplayMode(mode: DisplayMode): void {
     if (mode === this.displayMode) return;
     this.displayMode = mode;
+    this.onDisplayModeChanged();
+  }
+
+  /** 显示模式变了：材质、背景、地面、图纸线颜色都要跟着变 */
+  private onDisplayModeChanged(): void {
     this.refreshMaterials();
+    this.applyBackground();
+    this.applyAutoColors();
+    this.updateGround();
+  }
+
+  getIllustration(): IllustrationSettings {
+    return { ...this.illustration };
+  }
+
+  setIllustration(patch: Partial<IllustrationSettings>): void {
+    this.illustration = { ...this.illustration, ...patch };
+    if (this.displayMode === 'illustration') this.refreshMaterials();
+    this.needsRender = true;
   }
 
   getDisplayMode(): DisplayMode {
@@ -368,9 +457,11 @@ export class Viewer {
     this.mats.edgeSurface.color.set(theme.edgeOnSurface);
     this.mats.edgeLine.color.set(theme.lineOnBackground);
     this.mats.edgeXray.color.set(theme.lineOnBackground);
+    this.mats.tangentLine.color.set(theme.lineOnBackground);
     this.mats.edgeSelected.color.copy(sel);
     this.mats.lineSelected.color.copy(sel);
     this.mats.selectOverlay.color.copy(sel);
+    this.mats.illusSelected.color.set(PAPER).lerp(sel, 0.4);
     this.applyEnvironmentIntensity();
     this.measure.setColor(theme.measure);
     this.applyAutoColors();
@@ -382,7 +473,7 @@ export class Viewer {
     this.model?.traverse((o) => {
       if (o.userData.slAutoColor !== true) return;
       const m = (o.userData.slOrig ?? (o as THREE.Mesh).material) as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
-      m.color?.set(this.theme.lineOnBackground);
+      m.color?.set(this.displayMode === 'illustration' ? INK : this.theme.lineOnBackground);
     });
   }
 
@@ -416,9 +507,38 @@ export class Viewer {
           ? this.mats.edgeSurface
           : mode === 'hiddenLine'
             ? this.mats.edgeLine
-            : this.mats.edgeXray;
+            : mode === 'illustration'
+              ? this.mats.edgeInk
+              : this.mats.edgeXray;
     } else if (edges) {
       edges.visible = false;
+    }
+
+    // 相切边（只有 STEP / IGES 有）：说明书和消隐线模式里画出来，不然倒圆角的零件只剩一圈外轮廓
+    const tangentData = mesh.geometry.userData.slTangentEdges as Float32Array | undefined;
+    const needTangent =
+      !!tangentData &&
+      this.renderMode === 'raster' &&
+      (mode === 'hiddenLine' || (mode === 'illustration' && this.illustration.tangentEdges));
+    let tangent = mesh.userData.slTangent as THREE.LineSegments | undefined;
+    if (needTangent) {
+      if (!tangent) {
+        let g = this.tangentCache.get(mesh.geometry);
+        if (!g) {
+          g = new THREE.BufferGeometry();
+          g.setAttribute('position', new THREE.BufferAttribute(tangentData!, 3));
+          this.tangentCache.set(mesh.geometry, g);
+        }
+        tangent = new THREE.LineSegments(g, this.mats.tangentInk);
+        tangent.userData.slInternal = true;
+        tangent.raycast = () => {};
+        mesh.add(tangent);
+        mesh.userData.slTangent = tangent;
+      }
+      tangent.visible = true;
+      tangent.material = selected ? this.mats.edgeSelected : mode === 'illustration' ? this.mats.tangentInk : this.mats.tangentLine;
+    } else if (tangent) {
+      tangent.visible = false;
     }
 
     // 着色模式下选中：叠一层半透明高亮，零件自己的材质仍然看得见
@@ -449,7 +569,33 @@ export class Viewer {
         return selected ? this.mats.hiddenFillSelected : this.mats.hiddenFill;
       case 'xray':
         return selected ? this.mats.selected : this.xrayMaterial(m);
+      case 'illustration':
+        if (selected) return this.mats.illusSelected;
+        if (this.illustration.fill === 'white') return this.mats.illusWhite;
+        if (this.illustration.fill === 'shaded') return this.mats.illusShaded;
+        return this.illustrationColorMaterial(m);
     }
+  }
+
+  /** 说明书视图「原色」填充：保留零件颜色和贴图，用 matcap 做柔和的明暗 */
+  private illustrationColorMaterial(m: THREE.Material): THREE.Material {
+    let x = this.illusCache.get(m);
+    if (!x) {
+      const src = m as THREE.MeshStandardMaterial;
+      const color = (src.color ?? new THREE.Color('#d0d4da')).clone().lerp(new THREE.Color(1, 1, 1), 0.12);
+      x = new THREE.MeshMatcapMaterial({
+        matcap: this.matcap,
+        color,
+        map: src.map ?? null,
+        vertexColors: src.vertexColors,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      });
+      this.illusCache.set(m, x);
+    }
+    return x;
   }
 
   private xrayMaterial(m: THREE.Material): THREE.Material {
@@ -545,11 +691,40 @@ export class Viewer {
   }
 
   setView(view: StandardView, animate = true): void {
-    const d = new THREE.Vector3(...VIEW_DIRECTIONS[view]).normalize();
-    const azimuth = Math.atan2(d.x, d.z);
-    const polar = Math.acos(THREE.MathUtils.clamp(d.y, -1, 1));
-    void this.controls.rotateTo(azimuth, polar, animate);
+    this.lookFrom(new THREE.Vector3(...VIEW_DIRECTIONS[view]), animate);
     this.fitAll(animate);
+  }
+
+  /** 从某个方向（世界坐标，指向相机）看向当前目标，不改变缩放 */
+  lookFrom(direction: THREE.Vector3, animate = true): void {
+    const d = direction.clone().normalize();
+    // 正上方 / 正下方：方位角取 0，保证「前」在屏幕下方
+    const azimuth = Math.hypot(d.x, d.z) < 1e-6 ? 0 : Math.atan2(d.x, d.z);
+    const polar = Math.acos(THREE.MathUtils.clamp(d.y, -1, 1));
+    void this.controls.rotateTo(nearestAngle(this.controls.azimuthAngle, azimuth), polar, animate);
+  }
+
+  /** 按角度旋转视图（弧度），和在视口里拖动的效果一样 */
+  orbit(azimuth: number, polar: number, animate = false): void {
+    void this.controls.rotate(azimuth, polar, animate);
+  }
+
+  /** 在 parent 里放一个视图立方体，跟着相机转；点面 / 棱 / 角转到对应方向 */
+  createViewCube(parent: HTMLElement, size?: number): ViewCube {
+    this.viewCube?.dispose();
+    const cube = new ViewCube(
+      {
+        camera: () => this.camera,
+        lookFrom: (d) => this.lookFrom(d),
+        orbit: (az, polar) => this.orbit(az, polar),
+      },
+      size,
+    );
+    parent.appendChild(cube.element);
+    cube.setAxesRotation(this.wrapper.quaternion);
+    cube.update();
+    this.viewCube = cube;
+    return cube;
   }
 
   /** 让所有可见内容充满视口 */
@@ -566,7 +741,8 @@ export class Viewer {
   private fitBox(box: THREE.Box3, animate: boolean): void {
     if (box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
-    sphere.radius = Math.max(sphere.radius, this.radius * 1e-3);
+    // 留一点边距：工具栏和面板浮在视口上，贴边的话模型顶部会被挡住
+    sphere.radius = Math.max(sphere.radius * 1.08, this.radius * 1e-3);
     void this.controls.fitToSphere(sphere, animate);
   }
 
@@ -715,6 +891,8 @@ export class Viewer {
       this.attachTextures(m, def);
       this.xrayCache.get(m)?.dispose();
       this.xrayCache.delete(m);
+      this.illusCache.get(m)?.dispose();
+      this.illusCache.delete(m);
     }
     this.refreshMaterials();
     this.events.emit('material', id);
@@ -776,14 +954,7 @@ export class Viewer {
     this.scene.backgroundRotation.set(0, rot, 0);
     this.applyEnvironmentIntensity();
 
-    if (next.background === 'environment') {
-      this.scene.background = this.envTexture;
-      this.scene.backgroundBlurriness = 0.12;
-    } else if (next.background === 'color') {
-      this.scene.background = new THREE.Color(next.backgroundColor);
-    } else {
-      this.scene.background = null;
-    }
+    this.applyBackground();
 
     this.headlight.intensity = next.headlight && this.renderMode === 'raster' ? 1.4 : 0;
     this.renderer.toneMapping = TONE_MAPPING[next.toneMapping];
@@ -806,6 +977,26 @@ export class Viewer {
     this.customEnvironment?.dispose();
     this.customEnvironment = tex;
     this.setRenderSettings({ environment: 'custom' });
+  }
+
+  private applyBackground(): void {
+    const s = this.renderSettings;
+    if (this.displayMode === 'illustration' && this.renderMode === 'raster') {
+      // 说明书视图：白纸背景，截图也是白底
+      this.scene.background = null;
+      this.renderer.setClearColor(PAPER, 1);
+    } else {
+      this.renderer.setClearColor(0x000000, 0);
+      if (s.background === 'environment') {
+        this.scene.background = this.envTexture;
+        this.scene.backgroundBlurriness = 0.12;
+      } else if (s.background === 'color') {
+        this.scene.background = new THREE.Color(s.backgroundColor);
+      } else {
+        this.scene.background = null;
+      }
+    }
+    this.needsRender = true;
   }
 
   private applyEnvironmentIntensity(): void {
@@ -836,7 +1027,7 @@ export class Viewer {
     const r = this.radius;
     this.ground.position.set(center.x, box.min.y - r * 0.002, center.z);
     this.ground.scale.setScalar(r * 24);
-    this.ground.visible = this.renderSettings.groundShadow && !this.info?.flat;
+    this.ground.visible = this.renderSettings.groundShadow && !this.info?.flat && this.displayMode !== 'illustration';
     this.shadowLight.position.set(center.x + r * 0.6, center.y + r * 4, center.z + r * 0.9);
     this.shadowLight.target.position.copy(center);
     const cam = this.shadowLight.shadow.camera;
@@ -877,7 +1068,7 @@ export class Viewer {
       this.measure.group.visible = false;
       this.ground.material = this.groundMatteMaterial;
       this.headlight.intensity = 0;
-      this.refreshMaterials();
+      this.onDisplayModeChanged();
       this.pathTracer.setScene(this.scene, this.camera);
       this.ptSceneDirty = false;
     } else {
@@ -889,7 +1080,7 @@ export class Viewer {
       this.measure.group.visible = true;
       this.ground.material = this.groundShadowMaterial;
       this.headlight.intensity = this.renderSettings.headlight ? 1.4 : 0;
-      this.refreshMaterials();
+      this.onDisplayModeChanged();
     }
     this.events.emit('renderMode', this.renderMode);
     this.events.emit('renderSamples', 0);
@@ -941,6 +1132,7 @@ export class Viewer {
   }
 
   private markSceneDirty(): void {
+    this.auxFitDirty = true;
     if (this.renderMode !== 'pathtrace') return;
     this.ptSceneDirty = true;
     this.ptSceneChangedAt = performance.now();
@@ -1090,15 +1282,116 @@ export class Viewer {
   // ───────────────────────── 截图 ─────────────────────────
 
   async screenshot(): Promise<Blob> {
-    if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
-    else this.renderer.render(this.scene, this.camera);
-    return this.captureCanvas();
+    return this.captureImage({ background: this.renderSettings.background === 'theme' ? this.theme.screenshotBackground : undefined });
+  }
+
+  /**
+   * 截取当前画面（四视图时把四个视图拼在一起）。
+   * - scale：分辨率倍数（光线追踪时忽略，直接取当前累积的结果）
+   * - transparent：透明背景（说明书视图的白纸、环境背景都去掉）
+   * - background：给透明的地方铺底色
+   */
+  captureImage(options: { scale?: number; transparent?: boolean; background?: string; type?: 'image/png' | 'image/jpeg' } = {}): Promise<Blob> {
+    const transparent = options.transparent === true;
+    const views: { element: HTMLElement; renderer: THREE.WebGLRenderer; draw: () => void; resizable: boolean; size: () => { width: number; height: number } }[] = [
+      {
+        element: this.container,
+        renderer: this.renderer,
+        size: () => this.size(),
+        resizable: this.renderMode === 'raster',
+        draw: () => {
+          if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
+          else this.renderFrame();
+        },
+      },
+      ...this.auxViews.map((v) => ({ element: v.host, renderer: v.renderer, size: () => v.size(), resizable: true, draw: () => this.renderAuxView(v, transparent) })),
+    ];
+    const rects = views.map((v) => v.element.getBoundingClientRect());
+    const left = Math.min(...rects.map((r) => r.left));
+    const top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right));
+    const bottom = Math.max(...rects.map((r) => r.bottom));
+    const ratio = this.renderer.getPixelRatio();
+    const limit = Math.min(this.renderer.capabilities.maxTextureSize, 16384);
+    const s = Math.max(0.1, Math.min(options.scale ?? 1, limit / (Math.max(right - left, bottom - top) * ratio)));
+
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round((right - left) * ratio * s));
+    out.height = Math.max(1, Math.round((bottom - top) * ratio * s));
+    const ctx = out.getContext('2d');
+    if (!ctx) return Promise.reject(new Error('Canvas 2D context unavailable'));
+    if (options.background) {
+      ctx.fillStyle = options.background;
+      ctx.fillRect(0, 0, out.width, out.height);
+    }
+
+    const prevBackground = this.scene.background;
+    const prevClear = this.renderer.getClearColor(new THREE.Color());
+    const prevAlpha = this.renderer.getClearAlpha();
+    if (transparent) {
+      this.scene.background = null;
+      this.renderer.setClearColor(prevClear, 0);
+    }
+    try {
+      views.forEach((v, i) => {
+        const r = v.renderer;
+        const pr = r.getPixelRatio();
+        const { width, height } = v.size();
+        if (v.resizable && s !== 1) {
+          r.setPixelRatio(pr * s);
+          r.setSize(width, height, false);
+        }
+        // 必须在同一帧里画完就读（画布没有开 preserveDrawingBuffer）
+        v.draw();
+        const rect = rects[i];
+        ctx.drawImage(r.domElement, (rect.left - left) * ratio * s, (rect.top - top) * ratio * s, rect.width * ratio * s, rect.height * ratio * s);
+        if (v.resizable && s !== 1) {
+          r.setPixelRatio(pr);
+          r.setSize(width, height, false);
+        }
+      });
+    } finally {
+      this.scene.background = prevBackground;
+      this.renderer.setClearColor(prevClear, prevAlpha);
+      this.needsRender = true;
+      this.auxPending = true;
+    }
+    const type = options.type ?? 'image/png';
+    return new Promise((resolve, reject) => out.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), type, 0.92));
+  }
+
+  /**
+   * 矢量线稿（只有看得见的线），用来导出 SVG / PDF。四视图时每个视图一组，按屏幕上的位置排好。
+   */
+  exportLineArt(options: Omit<LineArtOptions, 'autoLineColor'> = {}): LineArt | null {
+    if (!this.model) return null;
+    const views: { element: HTMLElement; camera: THREE.PerspectiveCamera | THREE.OrthographicCamera; size: { width: number; height: number } }[] = [
+      { element: this.container, camera: this.camera, size: this.size() },
+      ...this.auxViews.map((v) => ({ element: v.host, camera: v.camera, size: v.size() })),
+    ];
+    if (this.auxFitDirty) this.fitAuxViews();
+    const rects = views.map((v) => v.element.getBoundingClientRect());
+    const left = Math.min(...rects.map((r) => r.left));
+    const top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right));
+    const bottom = Math.max(...rects.map((r) => r.bottom));
+    return {
+      width: right - left,
+      height: bottom - top,
+      views: views.map((v, i) => ({
+        x: rects[i].left - left,
+        y: rects[i].top - top,
+        width: v.size.width,
+        height: v.size.height,
+        paths: extractLineArt(this.renderer, this.scene, this.model!, v.camera, v.size.width, v.size.height, { ...options, autoLineColor: INK }),
+      })),
+    };
   }
 
   /** 当前画面的小缩略图（JPEG data URL），用于「最近打开」 */
   thumbnail(width = 320): string {
     if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
-    else this.renderer.render(this.scene, this.camera);
+    else this.renderFrame();
     const src = this.renderer.domElement;
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -1129,6 +1422,29 @@ export class Viewer {
   }
 
   // ───────────────────────── 内部：渲染循环、尺寸、拾取 ─────────────────────────
+
+  /** 哪些显示模式要补画曲面轮廓线 */
+  private outlineOptions(): OutlineOptions | null {
+    if (this.renderMode !== 'raster' || !this.model) return null;
+    switch (this.displayMode) {
+      case 'illustration': {
+        const w = this.illustration.lineWidth;
+        return { width: w * 0.75, outerWidth: w * 1.4, color: INK, creases: true, creaseAngle: 35 };
+      }
+      case 'hiddenLine':
+        return { width: 0.5, outerWidth: 0.75, color: this.theme.lineOnBackground, creases: false, creaseAngle: 35 };
+      case 'shadedEdges':
+        return { width: 0.5, outerWidth: 0.75, color: this.theme.edgeOnSurface, creases: false, creaseAngle: 35 };
+      default:
+        return null;
+    }
+  }
+
+  private renderFrame(): void {
+    this.renderer.render(this.scene, this.camera);
+    const options = this.outlineOptions();
+    if (options) (this.outline ??= new OutlinePass()).render(this.renderer, this.scene, this.camera, options);
+  }
 
   private size(): { width: number; height: number } {
     return {
@@ -1184,6 +1500,7 @@ export class Viewer {
     const delta = Math.min((now - this.lastTime) / 1000, 0.1);
     this.lastTime = now;
     const moved = this.controls.update(delta);
+    this.viewCube?.update();
 
     if (this.explodeAnim) {
       const { from, to, start, duration } = this.explodeAnim;
@@ -1193,19 +1510,114 @@ export class Viewer {
       if (t >= 1) this.explodeAnim = null;
     }
 
+    // 辅助视图不跟着主相机动：主视口在转的时候先不画，停下来再补一帧
+    if (this.needsRender) this.auxPending = true;
+
     if (this.renderMode === 'pathtrace' && this.pathTracer) {
       this.renderPathTraced(moved, now);
-      return;
-    }
-
-    if (moved || this.needsRender) {
+    } else if (moved || this.needsRender) {
       this.updateClipping();
       if (this.measure.hasContent()) this.measure.update();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       this.measure.render(this.camera);
       this.needsRender = false;
     }
+
+    if (this.auxPending && !moved && this.auxViews.length) {
+      this.auxPending = false;
+      for (const v of this.auxViews) this.renderAuxView(v);
+    }
   };
+
+  // ───────────────────────── 四视图 ─────────────────────────
+
+  /** 打开四视图：传入三个辅助视图的容器和方向；传 null 关闭 */
+  setAuxViews(list: { host: HTMLElement; view: StandardView }[] | null): void {
+    for (const v of this.auxViews) v.dispose();
+    this.auxViews = (list ?? []).map(({ host, view }) => {
+      const aux = new AuxView(host, view, {
+        onResize: () => {
+          this.auxFitDirty = true;
+          this.auxPending = true;
+        },
+        onClick: (v, e) => {
+          if (this.measure.tool) return;
+          this.select(this.pickIn(e, v.camera, v.renderer.domElement));
+        },
+        onDoubleClick: (v) => this.setView(v.view),
+      });
+      this.scene.add(aux.camera);
+      return aux;
+    });
+    this.auxFitDirty = true;
+    this.auxPending = true;
+  }
+
+  /** 三个辅助视图用同一个比例（和工程图一样），都对准模型中心，所以视图之间是对齐的 */
+  private fitAuxViews(): void {
+    this.auxFitDirty = false;
+    if (!this.model || !this.auxViews.length) return;
+    const box = boxOf(this.model, true);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 1e-6);
+    const corners: THREE.Vector3[] = [];
+    for (let i = 0; i < 8; i++) {
+      corners.push(new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+    }
+    let half = 0;
+    const p = new THREE.Vector3();
+    for (const v of this.auxViews) {
+      const cam = v.camera;
+      const dir = new THREE.Vector3(...VIEW_DIRECTIONS[v.view]).normalize();
+      if (v.view === 'top') cam.up.set(0, 0, -1);
+      else if (v.view === 'bottom') cam.up.set(0, 0, 1);
+      else cam.up.set(0, 1, 0);
+      cam.position.copy(center).addScaledVector(dir, r * 4);
+      cam.lookAt(center);
+      cam.updateMatrixWorld();
+      const { width, height } = v.size();
+      const aspect = width / height;
+      for (const c of corners) {
+        p.copy(c).applyMatrix4(cam.matrixWorldInverse);
+        half = Math.max(half, Math.abs(p.y), Math.abs(p.x) / aspect);
+      }
+    }
+    half *= 1.1;
+    for (const v of this.auxViews) {
+      const { width, height } = v.size();
+      const aspect = width / height;
+      const cam = v.camera;
+      cam.left = -half * aspect;
+      cam.right = half * aspect;
+      cam.top = half;
+      cam.bottom = -half;
+      cam.near = r * 0.01;
+      cam.far = r * 10;
+      cam.zoom = 1;
+      cam.updateProjectionMatrix();
+    }
+  }
+
+  private renderAuxView(v: AuxView, transparent = false): void {
+    if (this.auxFitDirty) this.fitAuxViews();
+    const r = v.renderer;
+    r.toneMapping = this.renderer.toneMapping;
+    r.toneMappingExposure = this.renderer.toneMappingExposure;
+    r.shadowMap.enabled = this.renderer.shadowMap.enabled;
+    r.shadowMap.type = this.renderer.shadowMap.type;
+    const paper = this.displayMode === 'illustration' && this.renderMode === 'raster';
+    r.setClearColor(paper ? PAPER : 0x000000, paper && !transparent ? 1 : 0);
+    // 头灯临时挂到这个视图的相机上，光照不跟着主视口变
+    this.attachHeadlight(v.camera);
+    try {
+      r.render(this.scene, v.camera);
+      const options = this.displayMode === 'shaded' || this.renderMode !== 'raster' ? null : this.outlineOptions();
+      if (options) (v.outline ??= new OutlinePass()).render(r, this.scene, v.camera, options);
+    } finally {
+      this.attachHeadlight(this.camera);
+    }
+  }
 
   private renderPathTraced(moved: boolean, now: number): void {
     const pt = this.pathTracer!;
@@ -1333,11 +1745,17 @@ export class Viewer {
   }
 
   /** 射线检测：网格、线条，以及（可选）图纸文字 */
-  private raycast(e: { clientX: number; clientY: number }, includeAnnotations: boolean, pxScale = 1): THREE.Intersection | null {
+  private raycast(
+    e: { clientX: number; clientY: number },
+    includeAnnotations: boolean,
+    pxScale = 1,
+    camera: THREE.Camera = this.camera,
+    element: HTMLElement = this.renderer.domElement,
+  ): THREE.Intersection | null {
     if (!this.model) return null;
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = element.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-    this.raycaster.setFromCamera(ndc, this.camera);
+    this.raycaster.setFromCamera(ndc, camera);
     this.raycaster.firstHitOnly = true;
     const target = this.controls.getTarget(new THREE.Vector3());
     this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 * pxScale };
@@ -1357,7 +1775,11 @@ export class Viewer {
 
   /** 屏幕坐标 → 命中的零件 id */
   pick(e: { clientX: number; clientY: number }): number | null {
-    const hit = this.raycast(e, true, this.lastPointerType === 'mouse' ? 1 : 2.2);
+    return this.pickIn(e, this.camera, this.renderer.domElement);
+  }
+
+  private pickIn(e: { clientX: number; clientY: number }, camera: THREE.Camera, element: HTMLElement): number | null {
+    const hit = this.raycast(e, true, this.lastPointerType === 'mouse' ? 1 : 2.2, camera, element);
     if (!hit) return null;
     let o: THREE.Object3D | null = hit.object;
     while (o && !isPart(o) && o.parent && o.parent !== this.wrapper) o = o.parent;
@@ -1442,8 +1864,12 @@ export class Viewer {
     this.measure.dispose();
     this.pathTracer?.dispose();
     this.preview?.dispose();
+    this.viewCube?.dispose();
+    this.outline?.dispose();
+    this.setAuxViews(null);
     this.controls.dispose();
     Object.values(this.mats).forEach((m: THREE.Material) => m.dispose());
+    this.matcap.dispose();
     this.envTexture.dispose();
     this.renderer.dispose();
     canvas.remove();

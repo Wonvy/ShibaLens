@@ -1,18 +1,24 @@
-import { Aperture, Camera, FolderOpen, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Camera, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
 import { getPlatform } from '@shibalens/platform';
 import type { StandardView } from '@shibalens/core';
 import {
   closeModel,
+  copyImage,
+  copySvg,
   DISPLAY_MODES,
+  exportPdf,
   fitAll,
   pickAndOpen,
+  saveSvg,
   screenshot,
   setDisplayMode,
+  setIllustration,
   setLanguage,
   setProjection,
   setThemePref,
   setUpAxis,
   setView,
+  toggleLayout,
   togglePanel,
   toggleRightTab,
 } from '../actions';
@@ -43,6 +49,7 @@ export function TopBar() {
   const themePref = useStore((s) => s.themePref);
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
+  const layout = useStore((s) => s.layout);
   const ThemeIcon = THEME_ICONS[themePref];
 
   return (
@@ -107,6 +114,7 @@ export function TopBar() {
               }
             </Menu>
           </div>
+          {displayMode === 'illustration' && <IllustrationMenu />}
           <div className="divider-v" />
           <Menu
             align="center"
@@ -148,6 +156,11 @@ export function TopBar() {
           <IconButton label={t('view.fit')} onClick={fitAll}>
             <Maximize size={17} />
           </IconButton>
+          {!model.flat && (
+            <IconButton label={t('toolbar.quad')} active={layout === 'quad'} onClick={toggleLayout}>
+              <Grid2x2 size={17} />
+            </IconButton>
+          )}
           <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
             <ExplodeIcon />
           </IconButton>
@@ -172,9 +185,7 @@ export function TopBar() {
             <IconButton label={t('toolbar.render')} active={panels.info && rightTab === 'render'} onClick={() => toggleRightTab('render')}>
               <Aperture size={18} />
             </IconButton>
-            <IconButton label={t('toolbar.screenshot')} onClick={() => void screenshot()} className="hide-narrow">
-              <Camera size={18} />
-            </IconButton>
+            <ExportMenu />
             <div className="divider-v" />
           </>
         )}
@@ -249,5 +260,83 @@ export function TopBar() {
         </IconButton>
       </div>
     </header>
+  );
+}
+
+const LINE_WEIGHTS = [
+  { key: 'illus.lineThin', value: 1 },
+  { key: 'illus.lineMedium', value: 1.5 },
+  { key: 'illus.lineBold', value: 2.2 },
+] as const;
+
+/** 说明书视图的选项：填充、线宽、导出白底图片 */
+function IllustrationMenu() {
+  const t = useT();
+  const illus = useStore((s) => s.illustration);
+  return (
+    <Menu
+      align="center"
+      trigger={({ open, toggle }) => (
+        <IconButton label={t('illus.options')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+          <SlidersHorizontal size={17} />
+        </IconButton>
+      )}
+    >
+      {(close) => (
+        <>
+          <MenuLabel>{t('illus.fill')}</MenuLabel>
+          <MenuItem label={t('illus.fillWhite')} checked={illus.fill === 'white'} onClick={() => setIllustration({ fill: 'white' })} />
+          <MenuItem label={t('illus.fillShaded')} checked={illus.fill === 'shaded'} onClick={() => setIllustration({ fill: 'shaded' })} />
+          <MenuItem label={t('illus.fillColor')} checked={illus.fill === 'color'} onClick={() => setIllustration({ fill: 'color' })} />
+          <MenuSeparator />
+          <MenuLabel>{t('illus.line')}</MenuLabel>
+          {LINE_WEIGHTS.map((w) => (
+            <MenuItem key={w.key} label={t(w.key)} checked={Math.abs(illus.lineWidth - w.value) < 0.01} onClick={() => setIllustration({ lineWidth: w.value })} />
+          ))}
+          <MenuSeparator />
+          <MenuItem label={t('illus.tangent')} checked={illus.tangentEdges} onClick={() => setIllustration({ tangentEdges: !illus.tangentEdges })} />
+          <MenuSeparator />
+          <MenuItem
+            icon={<ImageDown size={16} />}
+            label={t('illus.export')}
+            onClick={() => {
+              close();
+              void screenshot();
+            }}
+          />
+        </>
+      )}
+    </Menu>
+  );
+}
+
+/** 导出：截图、透明 PNG / SVG 线稿到剪贴板、PDF */
+function ExportMenu() {
+  const t = useT();
+  const run = (close: () => void, fn: () => void) => () => {
+    close();
+    fn();
+  };
+  return (
+    <Menu
+      align="end"
+      trigger={({ open, toggle }) => (
+        <IconButton label={t('toolbar.export')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+          <Camera size={18} />
+        </IconButton>
+      )}
+    >
+      {(close) => (
+        <>
+          <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copyPng')} onClick={run(close, copyImage)} />
+          <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copySvg')} onClick={run(close, copySvg)} />
+          <MenuSeparator />
+          <MenuItem icon={<ImageDown size={16} />} label={t('export.savePng')} onClick={run(close, () => void screenshot())} />
+          <MenuItem icon={<FileImage size={16} />} label={t('export.saveSvg')} onClick={run(close, () => void saveSvg())} />
+          <MenuItem icon={<FileDown size={16} />} label={t('export.pdf')} onClick={run(close, () => void exportPdf())} />
+          <div className="menu-note">{t('export.pdfHint')}</div>
+        </>
+      )}
+    </Menu>
   );
 }

@@ -32,6 +32,11 @@ export interface DocMesh {
   indices?: Uint32Array;
   /** 按材质分段（index 范围），至少一段 */
   groups: { start: number; count: number; material: number }[];
+  /**
+   * 相切边（每两个点一段）：CAD 曲面之间平滑过渡的分界线，例如倒圆角和平面的交界。
+   * 三角网格上这里没有折角，按法线找不出来；只有 STEP / IGES 这种带 B-rep 面信息的格式才有。
+   */
+  tangentEdges?: Float32Array;
 }
 
 /** 线段集合（每两个点一段），用于 DXF / DWG 图纸 */
@@ -189,6 +194,7 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     if (m.indices) g.setIndex(new THREE.BufferAttribute(m.indices, 1));
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     if (m.groups.length > 1) m.groups.forEach((gr, i) => g.addGroup(gr.start, gr.count, i));
+    if (m.tangentEdges?.length) g.userData.slTangentEdges = m.tangentEdges;
     g.computeBoundingBox();
     g.computeBoundingSphere();
     return g;

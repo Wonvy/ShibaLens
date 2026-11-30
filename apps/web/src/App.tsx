@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { House } from 'lucide-react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
@@ -17,8 +18,10 @@ import {
   openUrl,
   pickAndOpen,
   setDisplayMode,
+  setView,
   showAll,
   syncSystemTheme,
+  toggleLayout,
   togglePanel,
   toggleProjection,
 } from './actions';
@@ -26,13 +29,15 @@ import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
+import { QuadViews } from './components/QuadViews';
 import { RightPanel } from './components/RightPanel';
 import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Overlays';
 import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
+import { cls } from './components/ui';
 import { reportModel, startPresence } from './presence';
-import { getState, setState, useStore } from './store';
+import { getState, setState, useStore, useT } from './store';
 import { onSystemThemeChange } from './theme';
 
 function isTyping(target: EventTarget | null): boolean {
@@ -59,6 +64,7 @@ function useShortcuts() {
       if (key === 'e') return togglePanel('explode');
       if (key === 'm') return togglePanel('measure');
       if (key === 'p') return toggleProjection();
+      if (key === 'q') return toggleLayout();
       if (key === 'h') return hideSelected();
       if (key === 'i') return isolateSelected();
       if (key === 'u') return showAll();
@@ -67,6 +73,39 @@ function useShortcuts() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+}
+
+/**
+ * 四视图的可用区域：避开顶栏、左右面板和底部状态栏（面板是浮在视口上的，四视图不应该被挡住）。
+ * 结果写成 CSS 变量，四个格子的位置在 styles.css 里用 calc 算。
+ */
+function useQuadInsets(active: boolean, tree: boolean, info: boolean): CSSProperties | undefined {
+  const [top, setTop] = useState(70);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 760);
+  useEffect(() => {
+    if (!active) return;
+    const bar = document.querySelector('.topbar');
+    const update = () => {
+      setNarrow(window.innerWidth < 760);
+      if (bar) setTop(Math.round(bar.getBoundingClientRect().bottom + 8));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    if (bar) ro.observe(bar);
+    window.addEventListener('resize', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [active]);
+  if (!active) return undefined;
+  const side = (open: boolean, width: number) => (narrow ? 6 : open ? 12 + width + 8 : 12);
+  return {
+    ['--qa-top' as string]: `${top}px`,
+    ['--qa-left' as string]: `${side(tree, 288)}px`,
+    ['--qa-right' as string]: `${side(info, 300)}px`,
+    ['--qa-bottom' as string]: narrow ? '48px' : '52px',
+  };
 }
 
 /** 整个窗口都可以拖入文件 */
@@ -114,14 +153,20 @@ function useFileDrop(): boolean {
 }
 
 export function App() {
+  const t = useT();
   const viewportRef = useRef<HTMLDivElement>(null);
+  const cubeRef = useRef<HTMLDivElement>(null);
   const model = useStore((s) => s.model);
+  const renderMode = useStore((s) => s.renderMode);
+  const layout = useStore((s) => s.layout);
+  const quad = layout === 'quad' && !!model && !model.flat;
   const loading = useStore((s) => s.loading);
   const panels = useStore((s) => s.panels);
+  const quadInsets = useQuadInsets(quad, panels.tree, panels.info);
   const dragging = useFileDrop();
   useShortcuts();
 
-  useEffect(() => mountViewer(viewportRef.current!), []);
+  useEffect(() => mountViewer(viewportRef.current!, cubeRef.current!), []);
   useEffect(() => void refreshRecent(), []);
 
   // 在线访客：页面由 ShibaLens 服务提供时（局域网 / 外网）连接在线列表，并告诉主机自己在看哪个模型
@@ -162,7 +207,7 @@ export function App() {
   }, []);
 
   return (
-    <div className="app">
+    <div className={cls('app', quad && 'quad')} style={quadInsets}>
       <div
         className="viewport"
         ref={viewportRef}
@@ -184,6 +229,14 @@ export function App() {
           }
         }}
       />
+      {quad && <QuadViews />}
+      {/* 视图立方体：画布由 Viewer 放进去；没有模型或在看平面图纸时隐藏 */}
+      <div className={cls('viewcube', (!model || model.flat) && 'hidden', panels.info && 'shifted', renderMode === 'pathtrace' && 'dim')}>
+        <div ref={cubeRef} />
+        <button type="button" className="viewcube-home" aria-label={t('viewcube.home')} data-tip={t('viewcube.home')} onClick={() => setView('iso')}>
+          <House size={14} />
+        </button>
+      </div>
       <TopBar />
       {model && panels.tree && <ModelTree />}
       {model && panels.info && <RightPanel />}
