@@ -89,7 +89,10 @@ void main() {
     float zc = viewDepth(vUv);
     // 这个深度上一个（设备）像素对应的世界尺寸
     float pw = isOrtho > 0.5 ? pixelWorld : pixelWorld * zc;
-    float threshold = 3.0 * pw * innerRadius;
+    // 表面越斜，相邻像素的深度本来就差得越多；三角化的小折角在斜面上也会被放大。
+    // 阈值按法线算出的「本来该有的深度变化」加大，只有真正的遮挡（深度突然跳很多）才画线
+    float slope = length(c.xy) / max(abs(c.z), 0.08);
+    float threshold = 3.0 * pw * innerRadius * (1.0 + 1.5 * slope);
     for (int i = 0; i < 4; i++) {
       vec2 o = dirs[i] * texel * innerRadius;
       vec4 n1 = readNormal(vUv + o);
@@ -107,6 +110,9 @@ void main() {
       float creaseEdge = useCreases * smoothstep(creaseCos, creaseCos - 0.12, min(dot(c.xyz, n1.xyz), dot(c.xyz, n2.xyz)));
       inner = max(inner, max(depthEdge, creaseEdge));
     }
+    // 曲面转到侧面（快要和视线平行）时，法线在屏幕上变化极快，会被误判成折边，这里淡掉；
+    // 真正的轮廓已经由覆盖度和另一侧（朝向相机的面）的深度跳变画出来了
+    inner *= smoothstep(0.08, 0.25, abs(c.z));
   }
 
   float e = max(silhouette, inner);

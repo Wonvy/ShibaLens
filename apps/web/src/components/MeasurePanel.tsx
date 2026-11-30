@@ -1,4 +1,4 @@
-import { MapPin, Radius, Ruler, Trash, TriangleRight, X } from 'lucide-react';
+import { MapPin, Radius, Ruler, ScanLine, Trash, TriangleRight, X } from 'lucide-react';
 import type { MeasureTool, Measurement } from '@shibalens/core';
 import { clearMeasurements, removeMeasurement, setMeasureTool, togglePanel } from '../actions';
 import { formatAngle, formatLength, formatPoint } from '../format';
@@ -7,6 +7,7 @@ import { useStore, useT } from '../store';
 import { IconButton, Segmented } from './ui';
 
 const TOOLS: { tool: MeasureTool; icon: typeof Ruler; hint: MessageKey; points: number }[] = [
+  { tool: 'quick', icon: ScanLine, hint: 'measure.hintQuick', points: 0 },
   { tool: 'distance', icon: Ruler, hint: 'measure.hintDistance', points: 2 },
   { tool: 'angle', icon: TriangleRight, hint: 'measure.hintAngle', points: 3 },
   { tool: 'radius', icon: Radius, hint: 'measure.hintRadius', points: 3 },
@@ -20,7 +21,10 @@ export function MeasurePanel() {
   const pending = useStore((s) => s.measurePending);
   const unit = useStore((s) => s.model?.unit ?? 'unknown');
   const lang = useStore((s) => s.lang);
-  const current = TOOLS.find((x) => x.tool === tool) ?? TOOLS[0];
+  // 快速测量只对图纸（平面的线）有意义
+  const drawing = useStore((s) => !!s.model?.flat);
+  const tools = drawing ? TOOLS : TOOLS.filter((x) => x.tool !== 'quick');
+  const current = tools.find((x) => x.tool === tool) ?? tools[0];
 
   const describe = (m: Measurement): { value: string; detail: string } => {
     const len = (v: number) => formatLength(v, unit, lang);
@@ -37,6 +41,7 @@ export function MeasurePanel() {
           detail: `Ø ${len((m.radius ?? 0) * 2)} · ${t('measure.center')} ${m.center ? formatPoint(m.center, unit, lang) : ''}`,
         };
       case 'point':
+      case 'quick':
         return { value: formatPoint(m.points[0], unit, lang), detail: '' };
     }
   };
@@ -50,9 +55,9 @@ export function MeasurePanel() {
         <Segmented
           size="sm"
           tipSide="top"
-          value={tool}
+          value={current.tool}
           onChange={setMeasureTool}
-          options={TOOLS.map(({ tool: value, icon: Icon }) => ({
+          options={tools.map(({ tool: value, icon: Icon }) => ({
             value,
             label: t(`measure.${value}`),
             icon: <Icon size={14} />,

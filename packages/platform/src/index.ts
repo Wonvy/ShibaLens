@@ -10,7 +10,7 @@ import { createRecentStore, type RecentStore } from './recent';
 export { createRecentStore } from './recent';
 export type { RecentEntry, RecentStore, RecentStoreOptions } from './recent';
 export { createLibraryStore, isLibraryFile, LIBRARY_EXTENSIONS } from './libraries';
-export type { DesktopLibraryAccess, LibraryFile, LibraryStore, MaterialLibrary } from './libraries';
+export type { DesktopLibraryAccess, DetectedFolder, LibraryFile, LibraryStore, MaterialLibrary } from './libraries';
 
 export interface PickFilesOptions {
   /** 例如 ['.step', '.skp']，为空表示不限 */
@@ -33,7 +33,9 @@ export interface UpdateInfo {
 /** 在线更新（只有桌面端有） */
 export interface Updater {
   check(): Promise<UpdateInfo | null>;
-  /** 下载并安装刚才检查到的更新，完成后重启应用 */
+  /** 在后台下载刚才检查到的更新（不安装） */
+  download(onProgress?: (ratio: number | null) => void): Promise<void>;
+  /** 安装更新（没下载的话先下载），完成后重启应用 */
   install(onProgress?: (ratio: number | null) => void): Promise<void>;
 }
 

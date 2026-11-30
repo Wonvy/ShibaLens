@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
-  checkForUpdates,
+  startUpdateSchedule,
   DISPLAY_MODES,
   escape,
   fetchShareInfo,
@@ -13,6 +13,7 @@ import {
   MATERIAL_MIME,
   previewMaterialTarget,
   refreshRecent,
+  runViewCommand,
   mountViewer,
   openFiles,
   openUrl,
@@ -30,6 +31,7 @@ import { ExplodePanel } from './components/ExplodePanel';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
 import { QuadViews } from './components/QuadViews';
+import { matchKey, navPreset } from './navigation';
 import { RightPanel } from './components/RightPanel';
 import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Overlays';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -51,6 +53,15 @@ function useShortcuts() {
     const onKey = (e: KeyboardEvent) => {
       if (isTyping(e.target) || getState().settingsOpen) return;
       const mod = e.metaKey || e.ctrlKey;
+      // 当前操作方式（Blender / Rhino / SolidWorks…）的视图快捷键优先
+      if (getState().model) {
+        const cmd = matchKey(navPreset(getState().navPreset), e);
+        if (cmd) {
+          e.preventDefault();
+          runViewCommand(cmd);
+          return;
+        }
+      }
       if (mod && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void pickAndOpen();
@@ -59,12 +70,13 @@ function useShortcuts() {
       if (mod || e.altKey || !getState().model) return;
       const key = e.key.toLowerCase();
       const n = Number(e.key);
-      if (n >= 1 && n <= DISPLAY_MODES.length) return setDisplayMode(DISPLAY_MODES[n - 1]);
+      const drawing = !!getState().model?.flat;
+      if (!drawing && n >= 1 && n <= DISPLAY_MODES.length) return setDisplayMode(DISPLAY_MODES[n - 1]);
       if (key === 'f') return fitAll();
-      if (key === 'e') return togglePanel('explode');
+      if (key === 'e' && !drawing) return togglePanel('explode');
       if (key === 'm') return togglePanel('measure');
       if (key === 'p') return toggleProjection();
-      if (key === 'q') return toggleLayout();
+      if (key === 'q' && !drawing) return toggleLayout();
       if (key === 'h') return hideSelected();
       if (key === 'i') return isolateSelected();
       if (key === 'u') return showAll();
@@ -192,12 +204,8 @@ export function App() {
   // 桌面版：双击关联文件、拖到程序图标上打开
   useEffect(() => getPlatform().onOpenFiles?.((files) => void openFiles(files)), []);
 
-  // 桌面版：启动几秒后静默检查一次更新
-  useEffect(() => {
-    if (!getPlatform().updater) return;
-    const timer = setTimeout(() => void checkForUpdates(true), 4000);
-    return () => clearTimeout(timer);
-  }, []);
+  // 桌面版：启动几秒后静默检查一次更新，之后每 6 小时再查一次
+  useEffect(() => startUpdateSchedule(), []);
   useEffect(() => onSystemThemeChange(syncSystemTheme), []);
 
   // 支持 ?model=<url> 直接打开模型（分享链接、桌面端文件关联都可以复用）
@@ -240,7 +248,7 @@ export function App() {
       <TopBar />
       {model && panels.tree && <ModelTree />}
       {model && panels.info && <RightPanel />}
-      {model && panels.explode && <ExplodePanel />}
+      {model && panels.explode && !model.flat && <ExplodePanel />}
       {model && panels.measure && <MeasurePanel />}
       {!model && !loading && <EmptyState />}
       {model && <StatusBar />}

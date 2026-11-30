@@ -14,12 +14,16 @@ const TABS = [
 /** 右侧面板：属性 / 材质 / 渲染 */
 export function RightPanel() {
   const t = useT();
-  const tab = useStore((s) => s.rightTab);
+  const drawing = useStore((s) => !!s.model?.flat);
+  // 二维图纸用不到材质和渲染
+  const tabs = drawing ? TABS.filter((x) => x.id === 'info') : TABS;
+  const stored = useStore((s) => s.rightTab);
+  const tab = tabs.some((x) => x.id === stored) ? stored : 'info';
   const panels = useStore((s) => s.panels);
   return (
     <aside className="panel side-panel right">
       <div className="panel-head tabs-head">
-        {TABS.map(({ id, icon: Icon, key }) => (
+        {tabs.map(({ id, icon: Icon, key }) => (
           <button key={id} type="button" className={cls('tab', tab === id && 'active')} onClick={() => setState({ rightTab: id })}>
             <Icon size={14} />
             {t(key)}

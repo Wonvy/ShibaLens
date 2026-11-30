@@ -1,4 +1,4 @@
-import { Aperture, Camera, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Camera, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
 import { getPlatform } from '@shibalens/platform';
 import type { StandardView } from '@shibalens/core';
 import {
@@ -50,6 +50,8 @@ export function TopBar() {
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
   const layout = useStore((s) => s.layout);
+  /** 二维图纸（DXF / DWG）：只留和图纸有关的按钮 */
+  const drawing = !!model?.flat;
   const ThemeIcon = THEME_ICONS[themePref];
 
   return (
@@ -81,6 +83,8 @@ export function TopBar() {
 
       {model && (
         <div className="panel topbar-group topbar-center">
+          {!drawing && (
+            <>
           <div className="hide-narrow">
             <Segmented
               value={displayMode}
@@ -115,6 +119,10 @@ export function TopBar() {
             </Menu>
           </div>
           {displayMode === 'illustration' && <IllustrationMenu />}
+            </>
+          )}
+          {!drawing && (
+            <>
           <div className="divider-v" />
           <Menu
             align="center"
@@ -153,17 +161,21 @@ export function TopBar() {
               </>
             )}
           </Menu>
+            </>
+          )}
           <IconButton label={t('view.fit')} onClick={fitAll}>
             <Maximize size={17} />
           </IconButton>
-          {!model.flat && (
-            <IconButton label={t('toolbar.quad')} active={layout === 'quad'} onClick={toggleLayout}>
-              <Grid2x2 size={17} />
-            </IconButton>
+          {!drawing && (
+            <>
+              <IconButton label={t('toolbar.quad')} active={layout === 'quad'} onClick={toggleLayout}>
+                <Grid2x2 size={17} />
+              </IconButton>
+              <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
+                <ExplodeIcon />
+              </IconButton>
+            </>
           )}
-          <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
-            <ExplodeIcon />
-          </IconButton>
           <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
             <Ruler size={18} />
           </IconButton>
@@ -173,18 +185,22 @@ export function TopBar() {
       <div className="panel topbar-group topbar-right">
         {model && (
           <>
-            <IconButton label={t('toolbar.tree')} active={panels.tree} onClick={() => togglePanel('tree')}>
-              <ListTree size={18} />
+            <IconButton label={drawing ? t('tree.layers') : t('toolbar.tree')} active={panels.tree} onClick={() => togglePanel('tree')}>
+              {drawing ? <Layers size={18} /> : <ListTree size={18} />}
             </IconButton>
             <IconButton label={t('toolbar.info')} active={panels.info && rightTab === 'info'} onClick={() => toggleRightTab('info')}>
               <Info size={18} />
             </IconButton>
-            <IconButton label={t('toolbar.material')} active={panels.info && rightTab === 'material'} onClick={() => toggleRightTab('material')}>
-              <Palette size={18} />
-            </IconButton>
-            <IconButton label={t('toolbar.render')} active={panels.info && rightTab === 'render'} onClick={() => toggleRightTab('render')}>
-              <Aperture size={18} />
-            </IconButton>
+            {!drawing && (
+              <>
+                <IconButton label={t('toolbar.material')} active={panels.info && rightTab === 'material'} onClick={() => toggleRightTab('material')}>
+                  <Palette size={18} />
+                </IconButton>
+                <IconButton label={t('toolbar.render')} active={panels.info && rightTab === 'render'} onClick={() => toggleRightTab('render')}>
+                  <Aperture size={18} />
+                </IconButton>
+              </>
+            )}
             <ExportMenu />
             <div className="divider-v" />
           </>
@@ -295,6 +311,11 @@ function IllustrationMenu() {
           ))}
           <MenuSeparator />
           <MenuItem label={t('illus.tangent')} checked={illus.tangentEdges} onClick={() => setIllustration({ tangentEdges: !illus.tangentEdges })} />
+          <MenuSeparator />
+          <MenuLabel>{t('illus.simplify')}</MenuLabel>
+          {(['off', 'auto', 'more', 'max'] as const).map((level) => (
+            <MenuItem key={level} label={t(`illus.simplify.${level}`)} checked={(illus.simplify ?? 'auto') === level} onClick={() => setIllustration({ simplify: level })} />
+          ))}
           <MenuSeparator />
           <MenuItem
             icon={<ImageDown size={16} />}

@@ -1,6 +1,7 @@
-export { Viewer, DEFAULT_VIEWER_THEME, DEFAULT_RENDER_SETTINGS, DEFAULT_ILLUSTRATION } from './Viewer';
+export { Viewer, DEFAULT_VIEWER_THEME, DEFAULT_RENDER_SETTINGS, DEFAULT_ILLUSTRATION, DEFAULT_NAVIGATION } from './Viewer';
 export type { ViewCube, ViewCubeColors, ViewCubeLabels } from './viewcube';
-export type { LineArt, LineArtPath, LineArtView, LineKind } from './lineart';
+export { optimizeLineArt } from './lineart';
+export type { LineArt, LineArtOptimizeOptions, LineArtPath, LineArtView, LineKind } from './lineart';
 export { PRESET_MATERIALS, hasTextures } from './materials';
 export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';

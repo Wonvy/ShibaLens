@@ -27,20 +27,32 @@ const DEFAULT_COLOR: [number, number, number] = [0.78, 0.8, 0.84];
 
 const post = (msg: WorkerMessage, transfer: Transferable[] = []) => self.postMessage(msg, transfer);
 
-/** 和 three.js EdgesGeometry 的阈值一致：夹角小于它的边不会被当成折边画出来 */
+/** 没有法线时用三角面法线判断折边（和 three.js EdgesGeometry 的阈值一致） */
 const CREASE_COS = Math.cos((25 * Math.PI) / 180);
+/** 有曲面法线时：两侧法线夹角小于这个值就算相切（G1 连续），否则是折边 */
+const TANGENT_COS = Math.cos((6 * Math.PI) / 180);
+
+interface BrepEdges {
+  /** 相切边：B-rep 面之间光滑过渡的分界线 */
+  tangent?: Float32Array;
+  /** 折边：B-rep 面之间有折角的分界线，以及开放面的边界 */
+  sharp?: Float32Array;
+}
 
 /**
- * 找出 B-rep 面与面之间的「相切边」。
+ * 从 B-rep 面信息找出 CAD 模型真正的边。
  *
- * OpenCASCADE 给出了每个 B-rep 面对应的三角形范围。两个三角形共用一条边、却属于不同的面，
- * 这条边就是 CAD 模型里的一条边；如果两侧几乎共面（倒圆角、相切过渡），三角网格上没有折角，
- * 普通的边线算法画不出来，就由这里补上。真正的折边仍然交给 EdgesGeometry，两者不重复。
+ * OpenCASCADE 给出了每个 B-rep 面对应的三角形范围，同一个面里的顶点是共用的。
+ * 两个三角形共用一条边、却属于不同的面，这条边就是 CAD 模型里的一条边；
+ * 再按两侧的曲面法线分成「相切边」和「折边」。
+ *
+ * 不能按三角形之间的折角找边：曲面三角化时相邻三角形最多可以差 0.5 弧度（约 29°），
+ * 光滑的圆管、样条曲面上会冒出一堆锯齿状的假边线。
  */
-function findTangentEdges(positions: Float32Array, indices: Uint32Array, faces: { first: number; last: number }[]): Float32Array | undefined {
+function findBrepEdges(positions: Float32Array, indices: Uint32Array, normals: Float32Array | undefined, faces: { first: number; last: number }[]): BrepEdges {
   const triCount = indices.length / 3;
-  if (faces.length < 2 || triCount < 2) return undefined;
-  const faceOf = new Int32Array(triCount).fill(-1);
+  if (triCount < 1) return {};
+  const faceOf = new Int32Array(triCount);
   faces.forEach((f, i) => {
     for (let t = f.first; t <= f.last && t < triCount; t++) faceOf[t] = i;
   });
@@ -70,23 +82,35 @@ function findTangentEdges(positions: Float32Array, indices: Uint32Array, faces: 
   }
   const n = weldIndex.size;
 
-  const normal = (t: number, out: number[]) => {
+  const faceNormal = (t: number, out: number[]) => {
     const a = indices[t * 3] * 3, b = indices[t * 3 + 1] * 3, c = indices[t * 3 + 2] * 3;
     const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
     const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz);
+    const len = Math.hypot(nx, ny, nz) || 1;
     out[0] = nx / len;
     out[1] = ny / len;
     out[2] = nz / len;
-    return len > 0;
   };
+  const vertexDot = (i: number, j: number) =>
+    normals![i * 3] * normals![j * 3] + normals![i * 3 + 1] * normals![j * 3 + 1] + normals![i * 3 + 2] * normals![j * 3 + 2];
 
-  // 每条边记下第一次出现的三角形；第二次出现时如果属于另一个面，就是一条 B-rep 边
+  /** 边的位置（三角形 × 3 + 第几条边）→ 两个顶点 */
+  const slotVerts = (slot: number): [number, number] => {
+    const t = Math.floor(slot / 3);
+    const k = slot % 3;
+    return [indices[t * 3 + k], indices[t * 3 + ((k + 1) % 3)]];
+  };
+  // 每条边：第一次出现记下三角形和两个顶点；第二次出现时如果属于另一个面，就是一条 B-rep 边
   const first = new Map<number, number>();
-  const out: number[] = [];
+  const firstVerts = new Map<number, number>();
+  const tangent: number[] = [];
+  const sharp: number[] = [];
   const n1 = [0, 0, 0];
   const n2 = [0, 0, 0];
+  const pushEdge = (out: number[], ia: number, ib: number) =>
+    out.push(positions[ia * 3], positions[ia * 3 + 1], positions[ia * 3 + 2], positions[ib * 3], positions[ib * 3 + 1], positions[ib * 3 + 2]);
+
   for (let t = 0; t < triCount; t++) {
     for (let k = 0; k < 3; k++) {
       const ia = indices[t * 3 + k];
@@ -97,17 +121,37 @@ function findTangentEdges(positions: Float32Array, indices: Uint32Array, faces: 
       const prev = first.get(key);
       if (prev === undefined) {
         first.set(key, t);
+        firstVerts.set(key, t * 3 + k);
         continue;
       }
-      if (prev < 0) continue; // 已经处理过
+      if (prev < 0) continue; // 已经配过对
       first.set(key, -1);
-      if (faceOf[prev] === faceOf[t] || faceOf[t] < 0) continue;
-      if (!normal(prev, n1) || !normal(t, n2)) continue;
-      if (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] <= CREASE_COS) continue; // 折边，EdgesGeometry 会画
-      out.push(positions[ia * 3], positions[ia * 3 + 1], positions[ia * 3 + 2], positions[ib * 3], positions[ib * 3 + 1], positions[ib * 3 + 2]);
+      if (faceOf[prev] === faceOf[t]) continue; // 同一个面内部（包括圆柱面的接缝）
+
+      // 两侧在同一个端点上的曲面法线（有的话）决定是相切还是折边
+      const [pa, pb] = slotVerts(firstVerts.get(key)!);
+      let smooth: boolean;
+      if (normals) {
+        const [qa, qb] = weld[pa] === a ? [pa, pb] : [pb, pa];
+        smooth = Math.min(vertexDot(ia, qa), vertexDot(ib, qb)) > TANGENT_COS;
+      } else {
+        faceNormal(prev, n1);
+        faceNormal(t, n2);
+        smooth = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] > CREASE_COS;
+      }
+      pushEdge(smooth ? tangent : sharp, ia, ib);
     }
   }
-  return out.length ? Float32Array.from(out) : undefined;
+  // 只出现一次的边：开放面（片体）的边界，也算折边
+  for (const [key, t] of first) {
+    if (t < 0) continue;
+    const [pa, pb] = slotVerts(firstVerts.get(key)!);
+    pushEdge(sharp, pa, pb);
+  }
+  return {
+    tangent: tangent.length ? Float32Array.from(tangent) : undefined,
+    sharp: Float32Array.from(sharp),
+  };
 }
 
 function convert(res: OcctResult, fileName: string): ModelDoc {
@@ -134,9 +178,10 @@ function convert(res: OcctResult, fileName: string): ModelDoc {
 
     // B-rep 的每个面可以有自己的颜色：按三角形标记材质，再合并成连续区段
     const faces = m.brep_faces ?? [];
-    const tangentEdges = findTangentEdges(positions, indices, faces);
+    const edges = findBrepEdges(positions, indices, normals, faces);
+    const extra = { tangentEdges: edges.tangent, sharpEdges: edges.sharp };
     if (!faces.some((f) => f.color)) {
-      return { positions, normals, indices, tangentEdges, groups: [{ start: 0, count: indices.length, material: base }] };
+      return { positions, normals, indices, ...extra, groups: [{ start: 0, count: indices.length, material: base }] };
     }
     const perTri = new Int32Array(triCount).fill(base);
     for (const f of faces) {
@@ -150,7 +195,7 @@ function convert(res: OcctResult, fileName: string): ModelDoc {
       if (last && last.material === perTri[t]) last.count += 3;
       else groups.push({ start: t * 3, count: 3, material: perTri[t] });
     }
-    return { positions, normals, indices, tangentEdges, groups };
+    return { positions, normals, indices, ...extra, groups };
   });
 
   const convertNode = (n: OcctNode): DocNode => {

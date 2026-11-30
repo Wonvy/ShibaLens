@@ -2,16 +2,17 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { Viewer, type DisplayMode, type ExplodeMode, type IllustrationSettings, type MaterialDef, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { optimizeLineArt, Viewer, type DisplayMode, type LineArt, type ExplodeMode, type IllustrationSettings, type MaterialDef, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
 import { lineArtToSvg } from './export/svg';
 import { measureFormatter } from './format';
+import { navPreset, type ViewCommand } from './navigation';
 import { readLibraryTexture, scanLibrary } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
-import { getState, getT, setState, toast, useStore } from './store';
+import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 
 let viewer: Viewer | null = null;
@@ -44,6 +45,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   const s = getState();
   v.setTheme(readViewerTheme());
   v.setIllustration(s.illustration);
+  v.setNavigation(navPreset(s.navPreset).mouse, { invertWheel: s.invertWheel });
   v.setDisplayMode(s.displayMode);
   if (cubeHost) {
     const cube = v.createViewCube(cubeHost, window.innerWidth < 760 ? 84 : 104);
@@ -68,6 +70,12 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
       updateFormatter();
       // 平面图纸默认正交俯视
       if (info?.flat && getState().projection !== 'orthographic') setProjection('orthographic');
+      // 图纸默认用快速测量；三维模型没有快速测量
+      if (info) {
+        const tool = getState().measureTool;
+        if (info.flat && tool === 'distance') setState({ measureTool: 'quick' });
+        if (!info.flat && tool === 'quick') setState({ measureTool: 'distance' });
+      }
       if (info && getState().panels.measure) v.setMeasureTool(getState().measureTool);
     }),
     v.events.on('tree', () => setState((st) => ({ tree: v.getTree(), treeVersion: st.treeVersion + 1 }))),
@@ -356,10 +364,21 @@ export function copyImage(): void {
   );
 }
 
-function buildSvg(): string | null {
+/** 线稿简化程度 → 合并距离（CSS 像素）。「自动」按线宽：比线宽还近的两条线看起来本来就是一条 */
+const SIMPLIFY_FACTOR = { off: 0, auto: 0.6, more: 1.4, max: 3 } as const;
+
+/** 取当前视图的线稿，并按设置合并重叠的线、去掉碎点 */
+function currentLineArt(): LineArt | null {
   const { illustration } = getState();
   const art = viewer?.exportLineArt({ tangentEdges: illustration.tangentEdges });
-  return art ? lineArtToSvg(art, illustration.lineWidth, exportName()) : null;
+  if (!art) return null;
+  const merge = illustration.lineWidth * SIMPLIFY_FACTOR[illustration.simplify ?? 'auto'];
+  return optimizeLineArt(art, { mergeDistance: merge, minLength: Math.max(0.8, merge * 1.5, illustration.lineWidth * 0.6) });
+}
+
+function buildSvg(): string | null {
+  const art = currentLineArt();
+  return art ? lineArtToSvg(art, getState().illustration.lineWidth, exportName()) : null;
 }
 
 /** 复制矢量线稿（SVG）：支持的浏览器同时放图片和源码，粘贴到 Figma / Illustrator / PPT 都可以 */
@@ -406,7 +425,7 @@ export async function exportPdf(): Promise<void> {
   try {
     let pdf: Blob;
     if (renderMode === 'raster' && (displayMode === 'illustration' || displayMode === 'hiddenLine')) {
-      const art = viewer.exportLineArt({ tangentEdges: illustration.tangentEdges });
+      const art = currentLineArt();
       if (!art) return;
       pdf = lineArtToPdf(art, illustration.lineWidth, exportName());
     } else {
@@ -431,9 +450,69 @@ export function toggleLayout(): void {
 }
 
 /** 四视图的三个辅助视图挂上去；返回的函数用来拆掉 */
-export function attachQuadViews(list: { host: HTMLElement; view: StandardView }[]): () => void {
-  viewer?.setAuxViews(list);
+export function attachQuadViews(hosts: HTMLElement[]): () => void {
+  const views = getState().quadViews;
+  viewer?.setAuxViews(hosts.map((host, i) => ({ host, view: views[i] ?? DEFAULT_QUAD_VIEWS[i] })));
   return () => viewer?.setAuxViews(null);
+}
+
+/** 切换四视图里某一格显示的方向 */
+export function setQuadView(index: number, view: StandardView): void {
+  const views = [...getState().quadViews];
+  views[index] = view;
+  setState({ quadViews: views });
+  viewer?.setAuxViewDirections(views);
+}
+
+export function resetQuadViews(): void {
+  setState({ quadViews: [...DEFAULT_QUAD_VIEWS] });
+  viewer?.setAuxViewDirections(DEFAULT_QUAD_VIEWS);
+}
+
+// ───────────────────────── 视图操作方式 ─────────────────────────
+
+export function setNavPreset(id: string): void {
+  const preset = navPreset(id);
+  setState({ navPreset: preset.id });
+  viewer?.setNavigation(preset.mouse, { invertWheel: getState().invertWheel });
+}
+
+export function setInvertWheel(invert: boolean): void {
+  setState({ invertWheel: invert });
+  viewer?.setNavigation(navPreset(getState().navPreset).mouse, { invertWheel: invert });
+}
+
+const ORBIT_STEP = Math.PI / 12; // 15°
+
+/** 执行一个视图命令（来自当前操作方式的快捷键） */
+export function runViewCommand(cmd: ViewCommand): void {
+  if (!viewer) return;
+  switch (cmd) {
+    case 'fitAll':
+      return viewer.fitAll();
+    case 'fitSelection': {
+      const id = getState().selection;
+      return id === null ? viewer.fitAll() : viewer.fitObject(id);
+    }
+    case 'toggleProjection':
+      return toggleProjection();
+    case 'toggleQuad':
+      return toggleLayout();
+    case 'orbitLeft':
+      return viewer.orbit(ORBIT_STEP, 0, true);
+    case 'orbitRight':
+      return viewer.orbit(-ORBIT_STEP, 0, true);
+    case 'orbitUp':
+      return viewer.orbit(0, ORBIT_STEP, true);
+    case 'orbitDown':
+      return viewer.orbit(0, -ORBIT_STEP, true);
+    case 'zoomIn':
+      return viewer.zoomStep(1);
+    case 'zoomOut':
+      return viewer.zoomStep(-1);
+    default:
+      return viewer.setView(cmd);
+  }
 }
 
 export async function screenshot(): Promise<void> {
@@ -759,6 +838,11 @@ export async function checkForUpdates(silent = false): Promise<void> {
       return;
     }
     setState({ update: { state: 'available', version: info.version, notes: info.notes } });
+    if (getState().autoUpdate) {
+      // 自动更新：先在后台下载，下好后再提示重启，不打断正在看的模型
+      await downloadUpdate(info.version);
+      return;
+    }
     toast('info', 'update.available', { version: info.version }, 20000, { key: 'update.install', run: () => void installUpdate() });
   } catch (err) {
     setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
@@ -766,10 +850,45 @@ export async function checkForUpdates(silent = false): Promise<void> {
   }
 }
 
+async function downloadUpdate(version: string): Promise<void> {
+  const updater = getPlatform().updater;
+  if (!updater) return;
+  setState({ update: { state: 'downloading', version, progress: null } });
+  try {
+    await updater.download((p) => setState({ update: { state: 'downloading', version, progress: p } }));
+    setState({ update: { state: 'ready', version } });
+    toast('success', 'update.ready', { version }, 60000, { key: 'update.restart', run: () => void installUpdate() });
+  } catch (err) {
+    // 后台下载失败不打扰用户，回到「有新版本」，可以在设置里手动更新
+    setState({ update: { state: 'available', version } });
+    console.warn('Update download failed', err);
+  }
+}
+
+/** 运行期间每隔几小时再检查一次（桌面版常常一开就是一整天） */
+export function startUpdateSchedule(): () => void {
+  if (!getPlatform().updater) return () => {};
+  const first = setTimeout(() => void checkForUpdates(true), 4000);
+  const timer = setInterval(() => {
+    const st = getState().update.state;
+    if (st === 'idle' || st === 'none' || st === 'error') void checkForUpdates(true);
+  }, 6 * 3600 * 1000);
+  return () => {
+    clearTimeout(first);
+    clearInterval(timer);
+  };
+}
+
+export function setAutoUpdate(on: boolean): void {
+  setState({ autoUpdate: on });
+  const st = getState().update;
+  if (on && st.state === 'available') void downloadUpdate(st.version);
+}
+
 export async function installUpdate(): Promise<void> {
   const updater = getPlatform().updater;
   const st = getState().update;
-  if (!updater || st.state !== 'available') return;
+  if (!updater || (st.state !== 'available' && st.state !== 'ready')) return;
   const version = st.version;
   setState({ update: { state: 'installing', version, progress: null } });
   try {
@@ -803,6 +922,35 @@ export async function refreshLibraries(): Promise<void> {
 export async function addLibrary(): Promise<string | null> {
   const lib = await getPlatform().libraries.add();
   if (!lib) return null;
+  await refreshLibraries();
+  toast('success', 'lib.added', { name: lib.name });
+  await rescanLibrary(lib.id);
+  return lib.id;
+}
+
+/** 查找本机 KeyShot、SketchUp、Blender 等软件的材质文件夹（只有桌面版能做） */
+export async function detectLibraries(): Promise<void> {
+  const store = getPlatform().libraries;
+  if (!store.detect) {
+    setState({ detectedLibraries: 'web' });
+    return;
+  }
+  setState({ detectedLibraries: 'searching' });
+  try {
+    setState({ detectedLibraries: await store.detect() });
+  } catch (err) {
+    setState({ detectedLibraries: [] });
+    toast('error', 'lib.scanFailed', { detail: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+export async function addDetectedLibrary(path: string, name: string): Promise<string | null> {
+  const store = getPlatform().libraries;
+  const lib = await store.addPath?.(path, name);
+  if (!lib) {
+    toast('info', 'lib.alreadyAdded');
+    return null;
+  }
   await refreshLibraries();
   toast('success', 'lib.added', { name: lib.name });
   await rescanLibrary(lib.id);

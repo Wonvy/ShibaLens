@@ -1,124 +1,210 @@
+<div align="center">
+
+<img src="docs/logo.png" width="120" alt="ShibaLens logo" />
+
 # ShibaLens
 
-作者：[Wonvy](https://github.com/Wonvy)
+**Open STEP, SketchUp, DWG, OBJ, glTF and other 3D / CAD files in seconds — in the browser or as a desktop app.**
 
-多格式 3D 模型预览工具。先做网页版，代码按「核心 / 界面 / 平台」分层，以后可以用 Tauri 打包成跨平台桌面应用。
+**English** · [简体中文](README.zh-CN.md)
 
-所有文件都在浏览器本地解析，不上传服务器。
+[![Latest release](https://img.shields.io/github/v/release/Wonvy/ShibaLens?label=latest&color=ff7a2c)](https://github.com/Wonvy/ShibaLens/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Wonvy/ShibaLens/total?color=2f6bff)](https://github.com/Wonvy/ShibaLens/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20·%20macOS%20·%20Linux%20·%20Web-555)](#download)
+[![License](https://img.shields.io/badge/license-GPL--3.0-1d2433)](#license)
 
-## 功能
+<br />
 
-- **格式**：STEP / IGES / BREP（OpenCASCADE WASM）、SketchUp SKP（OpenSKP）、DXF（dxf-renew）、DWG（LibreDWG WASM）、glTF / GLB、OBJ + MTL、FBX、Collada、3MF、STL、PLY、3DS、AMF、VRML
-- **图纸**：DXF / DWG 按图层分组，支持块引用、标注、圆弧/椭圆/样条、多行文字（含中文）、三维面和多面网格；7 号色跟随主题黑白切换；平面图纸自动正交俯视
-- **测量**：距离（含 ΔX/ΔY/ΔZ）、角度、三点定圆（半径/直径）、点坐标；自动吸附端点、中点、边；零件表面积和体积
-- **材质**：30 种预设材质（金属、塑料、玻璃、车漆、木纹、碳纤维……），拖到模型上即可应用；材质编辑器实时调整；「我的材质」可保存、导入、导出
-- **材质库**：引用本地材质文件夹（KeyShot 资源库、Substance / Poly Haven / ambientCG 贴图包等），不复制文件。能读取 Wavefront `.mtl`（含贴图）、MaterialX `.mtlx`、按命名自动成组的 PBR 贴图（颜色 / 法线 / 粗糙度 / 金属度 / AO……）；KeyShot 的 `.kmp` 材质包只能取出里面的贴图，参数是近似的；KeyShot 原生 `.mtl` 是私有格式，读不了，需要先在 KeyShot 里导出成 OBJ。网页版在 Chrome / Edge 里直接引用文件夹，其他浏览器导入一份副本
-- **渲染**：5 种程序生成的 HDR 环境光，也可导入 HDR / EXR；地面阴影、色调映射、曝光；光线追踪（three-gpu-pathtracer）实时预览和高分辨率出图
-- **显示模式**：着色、着色 + 边线、线框、消隐线、透视（X 光）
-- **爆炸图**：按层级 / 径向 / 沿 X、Y、Z 轴，滑块实时拖动或一键动画
-- **模型树**：搜索、显示 / 隐藏、只显示选中、双击聚焦；点模型里的零件会自动定位到树节点
-- **视图**：7 个标准视图、透视 / 正交投影、上方向切换（Y / Z 轴朝上）、截图
-- **界面**：中文 / 英文，语言包可以导入导出；亮色 / 暗色 / 质感三种主题，也可以跟随系统
-- **最近打开**：网页版把文件缓存在浏览器里（带缩略图），桌面版记住文件路径
-- **触屏**：手机、平板上按钮和列表自动加大，双击聚焦，手指测量有更大的吸附范围
-- **共享**：局域网地址和二维码（欢迎页直接显示，手机扫码打开）；一键开启外网访问（Cloudflare 临时隧道）；可以把当前模型一起分享出去；顶栏显示在线用户的卡通头像（带名字首字母），主机悬停可以看到对方的 IP、设备和正在看的模型，其他人只能看到名字
-- **桌面版**：macOS / Windows / Linux 安装包，双击模型文件直接打开，在线更新
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64-setup.exe"><img src="https://img.shields.io/badge/Windows-Download%20installer-0078D6?style=for-the-badge" alt="Download for Windows" /></a>
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_aarch64.dmg"><img src="https://img.shields.io/badge/macOS-Apple%20silicon-1d2433?style=for-the-badge" alt="Download for macOS (Apple silicon)" /></a>
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_x64.dmg"><img src="https://img.shields.io/badge/macOS-Intel-5b6068?style=for-the-badge" alt="Download for macOS (Intel)" /></a>
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.AppImage"><img src="https://img.shields.io/badge/Linux-AppImage-e95420?style=for-the-badge" alt="Download for Linux" /></a>
 
-## 开发
+</div>
 
-需要 Node.js ≥ 22.12。
+<br />
+
+![ShibaLens: model tree, exploded view and part properties](docs/screenshots/overview-en.jpg)
+
+## Why ShibaLens
+
+- **Opens what you actually get sent.** STEP and IGES from CAD, SketchUp models, AutoCAD drawings, and the usual mesh formats, all in one window.
+- **Nothing is uploaded.** Files are parsed on your own computer, in the browser or the desktop app.
+- **Made for explaining products.** Exploded views, measurements, instruction-manual line art and four-view drawings, exported as PNG, SVG or PDF.
+- **Fits your habits.** Mouse controls from Blender, Rhino, SolidWorks, Fusion 360, SketchUp, Maya, 3ds Max, KeyShot or Onshape; English or Chinese UI; light, dark or "glass" theme.
+
+## Download
+
+| System | Download | Notes |
+|---|---|---|
+| **Windows 10 / 11** | [**Installer (.exe)**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64-setup.exe) · [.msi](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64.msi) | The installer follows your system language (English / 简体中文) |
+| **macOS · Apple silicon** (M1 – M4) | [**ShibaLens_macos_aarch64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_aarch64.dmg) | macOS 11 or later |
+| **macOS · Intel** | [**ShibaLens_macos_x64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_x64.dmg) | macOS 11 or later |
+| **Linux** | [AppImage](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.AppImage) · [.deb](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.deb) · [.rpm](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_x86_64.rpm) | x86-64 |
+
+The links always point to the newest version. Older versions are on the [Releases](https://github.com/Wonvy/ShibaLens/releases) page.
+
+<details>
+<summary><b>Which Mac do I have?</b></summary>
+
+Click the Apple menu → **About This Mac**. If it says **Chip: Apple M…**, download *Apple silicon*. If it says **Processor: Intel**, download *Intel*.
+
+</details>
+
+<details>
+<summary><b>"Cannot be opened" / SmartScreen warning</b></summary>
+
+The installers are not code-signed yet.
+
+- **macOS:** drag ShibaLens into Applications, then **right-click it → Open** the first time.
+- **Windows:** if SmartScreen appears, click **More info → Run anyway**.
+
+</details>
+
+**Automatic updates:** the desktop app checks for new versions in the background, downloads them, and asks you to restart when they're ready. You can turn this off in **Settings → About**.
+
+## Features
+
+### Formats
+
+| Type | Formats |
+|---|---|
+| CAD | STEP / STP, IGES / IGS, BREP (OpenCASCADE) |
+| SketchUp | SKP |
+| Drawings | DWG (LibreDWG), DXF — layers, blocks, dimensions, Chinese text |
+| Meshes | glTF / GLB, OBJ + MTL, FBX, Collada, 3MF, STL, PLY, 3DS, AMF, VRML |
+
+### Illustration view and four views
+
+Clean black-and-white line art for instruction manuals: outlines on curved surfaces, CAD tangent edges, optional soft shading. Switch to four views (front / left / top + 3D, same scale and aligned), then copy the drawing as **SVG** straight into Figma, Illustrator or PowerPoint, or export a vector **PDF**.
+
+![Illustration view with four views](docs/screenshots/illustration-en.png)
+
+### Materials and rendering
+
+30 preset materials (metals, plastics, glass, car paint, wood, carbon fibre…) and a live editor. Link your own material folders: Wavefront `.mtl`, MaterialX, PBR texture sets, and KeyShot `.kmp` packages (textures only). Ray-traced rendering with HDR environments, high-resolution image export.
+
+![Materials panel in the dark theme](docs/screenshots/materials-en.jpg)
+
+### Everything else
+
+- **Explode** by assembly level, radially or along an axis, with a slider or one-click animation
+- **Measure** distances (with ΔX / ΔY / ΔZ), angles, radii and coordinates, snapping to corners, midpoints and edges; part area and volume
+- **View cube**, standard views, perspective / orthographic, Y-up or Z-up
+- **Display modes:** shaded, shaded + edges, wireframe, hidden line, X-ray, illustration
+- **Export:** transparent PNG to the clipboard, SVG line art, PDF, high-resolution renders
+- **Share:** open on your phone by scanning a QR code on the same Wi-Fi, or start a temporary public link in one click; see who's viewing with cartoon avatars
+- **Recent files** with thumbnails; touch-friendly on phones and tablets
+- **Desktop app:** double-click model files to open them; automatic updates
+
+## Navigation
+
+Pick the controls you're used to in **Settings → Navigation**. The scroll wheel always zooms.
+
+| Scheme | Rotate | Pan | Zoom (drag) |
+|---|---|---|---|
+| **Default** | Left or middle drag | Right drag, Shift + drag | Ctrl + middle drag |
+| Blender | Middle | Shift + middle | Ctrl + middle |
+| Rhino | Right | Shift + right, middle | Ctrl + right |
+| SolidWorks | Middle | Ctrl + middle | Shift + middle |
+| Fusion 360 | Shift + middle | Middle | — |
+| SketchUp | Middle | Shift + middle | — |
+| Maya | Alt + left | Alt + middle | Alt + right |
+| 3ds Max | Alt + middle | Middle | Ctrl + middle |
+| KeyShot | Left | Middle, right | — |
+| Onshape | Right | Middle, Ctrl + right | — |
+
+Each scheme also brings its keyboard shortcuts (for example Blender's numpad views or SolidWorks' Ctrl + 1 – 7). The full list is shown in Settings.
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| `Ctrl/⌘ + O` | Open file | `F` | Fit to window |
+| `1` – `6` | Display mode | `Q` | Four views |
+| `E` | Explode panel | `M` | Measure |
+| `P` | Perspective / orthographic | `H` / `I` / `U` | Hide / isolate / show all |
+
+## Run it yourself (web version)
+
+You need Node.js 22.12 or later.
 
 ```bash
 npm install
-npm run dev            # 开发服务器 http://localhost:8080
-npm run build          # 类型检查 + 生产构建，输出到 apps/web/dist
-npm run preview        # 预览生产构建 http://localhost:8081
-npm run samples        # 重新生成内置示例模型
-npm run desktop:dev    # 桌面版开发（需要 Rust）
-npm run desktop:build  # 本机打包桌面版
+npm run dev            # http://localhost:8080 — also reachable from other devices on your network
+npm run build          # type-check and build into apps/web/dist
+npm run preview        # serve the build at http://localhost:8081
+npm run desktop:dev    # desktop app in development (needs Rust)
+npm run desktop:build  # build installers for this computer
 ```
 
-### 端口和外部访问
-
-开发服务器和预览服务器都监听所有网卡，同一网络里的其他设备可以用 `http://<本机 IP>:8080` 访问。要从外网访问，需要在路由器上做端口映射，或者使用内网穿透。
-
-| 环境变量 | 默认值 | 作用 |
+| Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | 8080 | 开发服务器端口 |
-| `PREVIEW_PORT` | 8081 | 预览服务器端口 |
-| `SHIBALENS_ALLOWED_HOSTS` | 空 | 通过域名访问时，允许的域名，逗号分隔，例如 `.example.com` |
+| `PORT` | 8080 | Dev server port |
+| `PREVIEW_PORT` | 8081 | Preview server port |
+| `SHIBALENS_ALLOWED_HOSTS` | — | Extra host names allowed when serving through a domain, comma-separated (e.g. `.example.com`) |
 
-工具栏的二维码按钮会显示局域网地址和二维码，手机扫码即可打开；勾选「同时分享当前打开的模型」后，对方打开链接就直接看到这个模型。
+<details>
+<summary><b>Sharing on your network and the internet</b></summary>
 
-**一键外网访问**：在运行服务的电脑上点「一键开启外网访问」，会启动 Cloudflare 的免费临时隧道，生成一个 `https://*.trycloudflare.com` 链接，关闭后立即失效。需要先安装 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（macOS：`brew install cloudflared`，Windows：`winget install Cloudflare.cloudflared`）。只有从主机本身访问的页面才能开关隧道、上传模型，经隧道或局域网访问的页面不行。
+The toolbar's QR button shows your local address; phones on the same Wi-Fi can scan it. Tick "share the current model" to send the open model along.
 
-通过 IP 访问不需要额外配置。通过域名访问时，必须把域名加进 `SHIBALENS_ALLOWED_HOSTS`，否则会返回 403。这是 Vite 自带的防护（防 DNS 重绑定）。
+**One-click public link:** on the computer running the server, click "Start public access". This starts a free temporary [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) (`https://*.trycloudflare.com`) that stops when you turn it off. Install `cloudflared` first (`brew install cloudflared` or `winget install Cloudflare.cloudflared`). Only the host computer can start the tunnel or upload models, and only the host sees visitors' IP addresses.
 
-> 开放到外网时建议用 `npm run build && npm run preview`。
->
-> - 预览服务器只提供构建产物。
-> - 开发服务器能访问到项目源码。它已经屏蔽了 `.env`、`.git`、`.claude`、`.test-models` 这些路径，但仍然不适合长期暴露在公网上。
+For long-term public use, prefer `npm run build && npm run preview`: the dev server blocks `.env`, `.git`, `.claude` and `.test-models` but still serves source files.
 
-开发模式下，浏览器控制台里可以用 `__shibalens` 调试，例如 `__shibalens.openUrl('/samples/cabin.skp')`。
+</details>
 
-也可以用 `?model=<url>` 直接打开一个模型。
+<details>
+<summary><b>Releasing a new version</b></summary>
 
-## 发布
-
-推送 `v*` 标签就会触发 GitHub Actions，自动构建各平台安装包并发布到 [Releases](https://github.com/Wonvy/ShibaLens/releases)：
+Bump `version` in the root `package.json`, commit, then push a tag. GitHub Actions builds every platform and publishes the release:
 
 ```bash
-# 先把根目录 package.json 的 version 改成新版本号，提交后：
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
-| 工作流 | 触发 | 作用 |
+| Workflow | Trigger | What it does |
 |---|---|---|
-| `ci.yml` | 推送到 main、PR | 类型检查 + 网页构建 |
-| `release.yml` | 推送 `v*` 标签 | 构建 macOS（Apple 芯片 / Intel）、Windows、Linux 安装包并发布 |
-| `pages.yml` | 手动 | 把网页版部署到 GitHub Pages（需要先在仓库 Settings → Pages 里选择「GitHub Actions」） |
+| `ci.yml` | Push to `main`, pull requests | Type-check and build the web app |
+| `release.yml` | `v*` tags | Build installers for macOS (Apple silicon / Intel), Windows and Linux and publish them |
+| `pages.yml` | Manual | Deploy the web version to GitHub Pages (enable *Settings → Pages → GitHub Actions* first) |
 
-### 在线更新
+Update packages must be signed. Add these repository secrets once (**Settings → Secrets and variables → Actions**):
 
-桌面版启动后会检查 `releases/latest/download/latest.json`，发现新版本时提示更新，下载完成后自动重启。更新包需要签名，第一次发布前要在仓库 **Settings → Secrets and variables → Actions** 里添加两个 secret：
-
-| 名称 | 内容 |
+| Name | Content |
 |---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件 `~/.tauri/shibalens.key` 的内容 |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 密码文件 `~/.tauri/shibalens.key.password` 的内容 |
+| `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.tauri/shibalens.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Contents of `~/.tauri/shibalens.key.password` |
 
-对应的公钥已经写在 `apps/desktop/src-tauri/tauri.conf.json` 里。私钥丢了就没法给已安装的版本推送更新，请备份好。
+The public key lives in `apps/desktop/src-tauri/tauri.conf.json`. Keep the private key backed up: without it, installed copies can't receive updates.
 
-## 目录结构
+Installer artwork and icons come from `apps/desktop/branding/*.svg`; regenerate them with `node apps/desktop/branding/build.mjs` (macOS). README screenshots: `node scripts/readme-screenshots.mjs` while `npm run dev` is running.
+
+</details>
+
+<details>
+<summary><b>Project structure</b></summary>
 
 ```
 packages/
-  core/       3D 核心：场景、相机、显示模式、爆炸图、拾取（只依赖 three.js，不依赖 UI 框架）
-  loaders/    格式解析：CAD 和 SKP 在 Web Worker 里解析，网格格式用 three.js 加载器
-  loader-dwg/ DWG 支持（GPL-3.0，单独成包，见下方「许可」）
-  platform/   平台接口：打开 / 保存文件、本地存储（网页实现；桌面端换成 Tauri 实现）
+  core/        3D core: scene, camera, display modes, explode, picking, line art (three.js only, no UI framework)
+  loaders/     Format parsers; CAD and SketchUp parse in Web Workers
+  loader-dwg/  DWG support (GPL-3.0, kept in its own package)
+  platform/    File, storage and library access (browser implementation; Tauri replaces it on desktop)
 apps/
-  web/        React 界面（share-plugin.ts：局域网 / 外网共享的服务端插件）
-  desktop/    Tauri 2 桌面外壳（src-tauri：Rust 入口、权限、图标、打包配置）
-scripts/
-  gen-samples.mjs   生成示例模型
+  web/         React UI (share-plugin.ts: LAN / public sharing server plugin)
+  desktop/     Tauri 2 shell (src-tauri: Rust entry, permissions, icons, installer config)
+scripts/       Sample models and README screenshots
 ```
 
-### 模型约定
+Every parser outputs a three.js object tree tagged with `userData`: `slPart` marks a part (the unit for exploding and selection), `slInternal` marks helper objects, `slNameKey` is a translatable placeholder name, and `slProps` holds extra properties.
 
-不管哪种格式，解析器最终都输出一棵 three.js 对象树，用 `userData` 标记：
+</details>
 
-| 字段 | 含义 |
-|---|---|
-| `slPart` | 零件，是爆炸和选中的最小单位。零件下面不会再有零件 |
-| `slInternal` | 内部辅助对象（例如边线），不进模型树，也不参与拾取 |
-| `slNameKey` | 名字为空时，界面显示的占位名称（i18n key） |
-| `slProps` | 属性面板里显示的附加属性 |
+<details>
+<summary><b>Language packs</b></summary>
 
-## 语言包
-
-语言包就是一个 JSON 文件，内置的中文、英文也是这个格式（`apps/web/src/i18n/locales/`）：
+A language pack is a JSON file; the built-in English and Chinese use the same format (`apps/web/src/i18n/locales/`):
 
 ```json
 {
@@ -130,49 +216,24 @@ scripts/
 }
 ```
 
-在 **设置 → 语言** 里可以导出当前语言或翻译模板，翻译后再导入。
+Export the current language or a template in **Settings → Language**, translate it, and import it back. Missing entries fall back to English; a pack with the same code as a built-in language overrides it.
 
-- 没翻译的条目会显示英文。
-- 导入和内置语言相同 code 的语言包，可以覆盖内置文案。
+</details>
 
-## 主题
+## License
 
-界面和 3D 视口的颜色都在 `apps/web/src/styles.css` 里，用 CSS 变量定义，三套主题分别对应 `:root[data-theme='light' | 'dark' | 'texture']`。视口相关的变量以 `--vp-` 开头。
+ShibaLens is released under **GPL-3.0-or-later** because DWG support uses LibreDWG (GPL-3.0). If you need a build without GPL code, remove the `registerDwg()` call in `apps/web/src/main.tsx` and the `@shibalens/loader-dwg` dependency in `apps/web/package.json`; nothing else depends on it.
 
-## 测试模型
-
-`.test-models/` 用来放本地测试用的真实模型，已在 `.gitignore` 中排除。
-
-## 后续计划
-
-- 桌面版代码签名和 Apple 公证（目前首次打开需要右键 →「打开」）
-- 剖切面
-- 曲面轮廓线（消隐线模式下圆柱等曲面的外轮廓）
-- DXF：填充（HATCH）、线型、线宽
-- 不常用的加载器按需加载，减小首屏体积
-- 超大模型：实例化渲染、IndexedDB 缓存解析结果
-
-## 第三方库许可
-
-| 库 | 许可 | 用途 |
+| Library | License | Used for |
 |---|---|---|
-| three.js | MIT | 渲染 |
-| camera-controls | MIT | 相机控制 |
-| three-mesh-bvh | MIT | 快速拾取 |
-| occt-import-js / OpenCASCADE | LGPL-2.1 | STEP / IGES / BREP 解析，作为独立 .wasm 文件动态加载 |
-| openskp | MIT | SKP 解析（逆向工程实现，与 Trimble 无关） |
-| @linkiez/dxf-renew | MIT | DXF 解析 |
-| @mlightcad/libredwg-web / LibreDWG | GPL-3.0 | DWG 解析（packages/loader-dwg） |
-| three-gpu-pathtracer | MIT | 光线追踪渲染 |
-| React、Zustand、lucide-react | MIT / ISC | 界面 |
+| three.js | MIT | Rendering |
+| camera-controls | MIT | Camera navigation |
+| three-mesh-bvh | MIT | Fast picking |
+| occt-import-js / OpenCASCADE | LGPL-2.1 | STEP / IGES / BREP (loaded as a separate .wasm) |
+| openskp | MIT | SketchUp (independent implementation, not affiliated with Trimble) |
+| @linkiez/dxf-renew | MIT | DXF |
+| @mlightcad/libredwg-web / LibreDWG | GPL-3.0 | DWG (`packages/loader-dwg`) |
+| three-gpu-pathtracer | MIT | Ray-traced rendering |
+| React, Zustand, lucide-react | MIT / ISC | User interface |
 
-### 关于 GPL
-
-DWG 支持依赖 LibreDWG（GPL-3.0）。只要分发的版本里包含 `packages/loader-dwg`，整个应用就需要按 GPL-3.0 发布源码。
-
-需要不含 GPL 代码的版本时：
-
-1. 删掉 `apps/web/src/main.tsx` 里的 `registerDwg()` 调用和对应 import；
-2. 从 `apps/web/package.json` 去掉 `@shibalens/loader-dwg` 依赖。
-
-其余代码不依赖它。
+Made by [Wonvy](https://github.com/Wonvy).

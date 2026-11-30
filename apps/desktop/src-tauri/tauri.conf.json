@@ -31,8 +31,8 @@
     "publisher": "Wonvy",
     "copyright": "© Wonvy",
     "category": "GraphicsAndDesign",
-    "shortDescription": "多格式 3D 模型预览",
-    "longDescription": "ShibaLens 可以预览 STEP、SKP、DWG、DXF、OBJ、glTF 等 3D 和 CAD 文件，支持爆炸图、测量、材质和光线追踪渲染。",
+    "shortDescription": "Multi-format 3D & CAD viewer",
+    "longDescription": "ShibaLens opens STEP, IGES, SketchUp, DWG, DXF, OBJ, glTF, STL and more. Exploded views, measurement, materials, ray-traced rendering, illustration-style line art and SVG / PDF export.",
     "license": "GPL-3.0-or-later",
     "homepage": "https://github.com/Wonvy/ShibaLens",
     "icon": [
@@ -93,15 +93,39 @@
       }
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "background": "installer/dmg-background.png",
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 190
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 190
+        }
+      }
     },
     "windows": {
       "nsis": {
         "languages": [
-          "SimpChinese",
-          "English"
+          "English",
+          "SimpChinese"
         ],
-        "displayLanguageSelector": true
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/nsis-header.bmp",
+        "sidebarImage": "installer/nsis-sidebar.bmp"
+      },
+      "wix": {
+        "language": "en-US",
+        "bannerPath": "installer/wix-banner.bmp",
+        "dialogImagePath": "installer/wix-dialog.bmp"
       }
     }
   },

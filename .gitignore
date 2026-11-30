@@ -8,3 +8,6 @@ apps/desktop/src-tauri/target/
 # 本地测试用模型（不提交）
 .test-models/
 apps/web/public/__test__/
+
+# 安装包图片的预览（由 apps/desktop/branding/build.mjs 生成）
+apps/desktop/branding/preview/

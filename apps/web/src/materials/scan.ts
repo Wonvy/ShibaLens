@@ -19,6 +19,8 @@ export interface ScanStats {
   mtlx: number;
   pbr: number;
   kmp: number;
+  /** SketchUp 材质（.skm） */
+  skm: number;
   /** KeyShot 原生 .mtl（私有格式，没法读） */
   unsupported: number;
 }
@@ -328,6 +330,51 @@ function parseMaterialX(text: string, path: string, lib: string, findFile: (p: s
   return out;
 }
 
+// ───────────────────────── SketchUp 材质（.skm） ─────────────────────────
+
+/**
+ * .skm 是 zip：document.xml 里的 mat:material 元素带 colorRed / colorGreen / colorBlue / alpha 等属性，
+ * 贴图放在 ref/ 下面，doc_thumbnail.png 是缩略图（不用）。格式没有公开文档，按社区整理的结构尽量读。
+ */
+async function readSkm(blob: Blob, lib: string, path: string): Promise<MaterialDef | null> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null;
+  const entries = unzipSync(bytes, { filter: (e) => e.name === 'document.xml' || (IMAGE_EXT.test(e.name) && !/doc_thumbnail/i.test(e.name)) });
+  const xml = entries['document.xml'] ? new TextDecoder().decode(entries['document.xml']) : '';
+  const tag = /<mat:material\b[^>]*>/i.exec(xml)?.[0] ?? '';
+  const attr = (name: string) => {
+    const m = new RegExp(`\\b${name}="([^"]*)"`, 'i').exec(tag);
+    return m ? m[1] : null;
+  };
+  const num = (name: string) => {
+    const v = attr(name);
+    const n = v === null ? NaN : Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const r = num('colorRed');
+  const g = num('colorGreen');
+  const b = num('colorBlue');
+  const color = r !== null && g !== null && b !== null ? toHex(r / 255, g / 255, b / 255) : '#ffffff';
+  const alpha = num('alpha');
+  const image = Object.keys(entries).find((k) => k !== 'document.xml');
+  const name = attr('name') || stem(fileName(path));
+  const info = guess(`${path}/${name}`);
+  if (!image && r === null) return null;
+  return {
+    id: `${lib}:${path}`,
+    name,
+    category: info.category,
+    // 有贴图时颜色交给贴图（SketchUp 的颜色是贴图的平均色）
+    color: image ? '#ffffff' : color,
+    metalness: info.metalness,
+    roughness: info.roughness,
+    transmission: info.transmission,
+    opacity: alpha !== null && alpha < 1 && !info.transmission ? Math.max(0.05, alpha) : undefined,
+    textures: image ? { color: { library: lib, path: `${path}!/${image}` } } : undefined,
+    source: { library: lib, path, format: 'skm', approximate: true },
+  };
+}
+
 // ───────────────────────── 扫描入口 ─────────────────────────
 
 export async function scanLibrary(
@@ -336,7 +383,7 @@ export async function scanLibrary(
   read: (path: string) => Promise<Blob | null>,
   onProgress?: (ratio: number) => void,
 ): Promise<ScanResult> {
-  const stats: ScanStats = { files: files.length, mtl: 0, mtlx: 0, pbr: 0, kmp: 0, unsupported: 0 };
+  const stats: ScanStats = { files: files.length, mtl: 0, mtlx: 0, pbr: 0, kmp: 0, skm: 0, unsupported: 0 };
   const materials: MaterialDef[] = [];
   const pathSet = new Set(files.map((f) => f.path));
   // 按文件名索引：材质文件里常写绝对路径（C:\Users\…\wood.jpg），按文件名找回库里的贴图
@@ -350,7 +397,7 @@ export async function scanLibrary(
     return byBase.get(fileName(p.replace(/\\/g, '/')).toLowerCase()) ?? null;
   };
   const used = new Set<string>();
-  const defs = files.filter((f) => /\.(mtl|mtlx|kmp)$/i.test(f.path));
+  const defs = files.filter((f) => /\.(mtl|mtlx|kmp|skm)$/i.test(f.path));
 
   for (let i = 0; i < defs.length && materials.length < MAX_MATERIALS; i++) {
     const f = defs[i];
@@ -359,6 +406,16 @@ export async function scanLibrary(
     try {
       const blob = await read(f.path);
       if (!blob) continue;
+      if (ext === 'skm') {
+        const def = await readSkm(blob, lib, f.path);
+        if (def) {
+          materials.push(def);
+          stats.skm++;
+        } else {
+          stats.unsupported++;
+        }
+        continue;
+      }
       if (ext === 'kmp') {
         const bytes = new Uint8Array(await blob.arrayBuffer());
         if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {

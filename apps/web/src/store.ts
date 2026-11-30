@@ -1,8 +1,9 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
-import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
+import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type StandardView, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
+import { navPreset, type NavPresetId } from './navigation';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
-import { getPlatform, type MaterialLibrary, type RecentEntry } from '@shibalens/platform';
+import { getPlatform, type MaterialLibrary, type RecentEntry , type DetectedFolder } from '@shibalens/platform';
 import type { ScanResult } from './materials/scan';
 import { createT, detectLanguage, resolveMessages, type LanguagePack, type MessageKey, type MessageParams, type TFunction } from './i18n';
 import { resolveTheme, type ResolvedTheme, type ThemePref } from './theme';
@@ -19,6 +20,9 @@ export interface Toast {
 export type UpdateStatus =
   | { state: 'idle' | 'checking' | 'none' }
   | { state: 'available'; version: string; notes?: string }
+  | { state: 'downloading'; version: string; progress: number | null }
+  /** 已经在后台下载好，重启就能完成更新 */
+  | { state: 'ready'; version: string }
   | { state: 'installing'; version: string; progress: number | null }
   | { state: 'error'; error: string };
 
@@ -44,6 +48,15 @@ export interface AppState {
   illustration: IllustrationSettings;
   /** 单视图 / 四视图（主视图、左视图、俯视图 + 三维） */
   layout: 'single' | 'quad';
+  /** 四视图里三个辅助视图的方向（左上、右上、左下） */
+  quadViews: StandardView[];
+  /** 视图操作方式（照搬哪个软件的鼠标 / 键盘习惯） */
+  navPreset: NavPresetId;
+  invertWheel: boolean;
+  /** 桌面版：发现新版本时自动在后台下载，下好后提示重启 */
+  autoUpdate: boolean;
+  /** 自动查找到的本机材质库；'web' 表示网页版不能自动查找 */
+  detectedLibraries: DetectedFolder[] | 'web' | 'searching' | null;
 
   // 视图
   displayMode: DisplayMode;
@@ -92,6 +105,9 @@ export interface AppState {
   toasts: Toast[];
 }
 
+/** 国标第一角画法：主视图在左上，左视图在右上，俯视图在左下 */
+export const DEFAULT_QUAD_VIEWS: StandardView[] = ['front', 'left', 'top'];
+
 const KEYS = {
   theme: 'shibalens.theme',
   lang: 'shibalens.lang',
@@ -102,6 +118,10 @@ const KEYS = {
   render: 'shibalens.render',
   illustration: 'shibalens.illustration',
   layout: 'shibalens.layout',
+  quadViews: 'shibalens.quadViews',
+  navPreset: 'shibalens.navPreset',
+  invertWheel: 'shibalens.invertWheel',
+  autoUpdate: 'shibalens.autoUpdate',
 } as const;
 
 const storage = getPlatform().storage;
@@ -131,6 +151,14 @@ export const useStore = create<AppState>()(() => ({
   customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
   illustration: { ...DEFAULT_ILLUSTRATION, ...readJson<Partial<IllustrationSettings>>(KEYS.illustration, {}) },
   layout: storage.get(KEYS.layout) === 'quad' ? 'quad' : 'single',
+  quadViews: (() => {
+    const v = readJson<StandardView[]>(KEYS.quadViews, []);
+    return Array.isArray(v) && v.length === 3 ? v : [...DEFAULT_QUAD_VIEWS];
+  })(),
+  navPreset: navPreset(storage.get(KEYS.navPreset) ?? 'default').id,
+  invertWheel: storage.get(KEYS.invertWheel) === '1',
+  autoUpdate: storage.get(KEYS.autoUpdate) !== '0',
+  detectedLibraries: null,
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;
@@ -185,6 +213,10 @@ useStore.subscribe((s, prev) => {
   if (s.renderSettings !== prev.renderSettings) storage.set(KEYS.render, JSON.stringify(s.renderSettings));
   if (s.illustration !== prev.illustration) storage.set(KEYS.illustration, JSON.stringify(s.illustration));
   if (s.layout !== prev.layout) storage.set(KEYS.layout, s.layout);
+  if (s.quadViews !== prev.quadViews) storage.set(KEYS.quadViews, JSON.stringify(s.quadViews));
+  if (s.navPreset !== prev.navPreset) storage.set(KEYS.navPreset, s.navPreset);
+  if (s.invertWheel !== prev.invertWheel) storage.set(KEYS.invertWheel, s.invertWheel ? '1' : '0');
+  if (s.autoUpdate !== prev.autoUpdate) storage.set(KEYS.autoUpdate, s.autoUpdate ? '1' : '0');
 });
 
 export function useT(): TFunction {

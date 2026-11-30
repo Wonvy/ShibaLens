@@ -128,6 +128,15 @@ function rgbForEntity(e: AnyEntity, layer: LayerInfo | undefined): { rgb: RGB; a
   return { rgb: [c[0] / 255, c[1] / 255, c[2] / 255], auto: false };
 }
 
+/** 图层面板里显示的颜色：7 号色（白 / 黑）跟随主题 */
+function layerColor(layer: LayerInfo | undefined): string {
+  const n = Math.abs(layer?.colorNumber ?? 7);
+  if (n === 7 || n === 0 || n === 255) return 'auto';
+  const c = ACI[n] as RGB | undefined;
+  if (!c) return 'auto';
+  return `#${c.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+}
+
 /** 与 dxf-renew 的 applyTransforms 相同的变换顺序，保留 Z */
 function transformPoint(x: number, y: number, z: number, transforms?: Transform[]): [number, number, number] {
   if (!transforms) return [x, y, z];
@@ -323,8 +332,8 @@ export function dxfToDoc(text: string, fileName: string): ModelDoc {
   const names = [...buckets.keys()].sort((a, b) => a.localeCompare(b));
   for (const name of names) {
     const b = buckets.get(name)!;
-    const node: DocNode = { name, meshes: [], lines: [], texts: [], children: [], part: true, props: { '@layer': name } };
     const layer = layers[name];
+    const node: DocNode = { name, meshes: [], lines: [], texts: [], children: [], part: true, props: { '@layer': name }, color: layerColor(layer) };
     if (layer?.frozen || (layer?.colorNumber ?? 0) < 0) node.hidden = true;
     if (b.segments.length) {
       node.lines!.push(lines.length);

@@ -7,6 +7,18 @@ export type DisplayMode =
   | 'xray' //        透视（半透明）
   | 'illustration'; // 说明书（白纸黑线的线稿，曲面也有轮廓线）
 
+/** 视图操作：鼠标拖动做什么 */
+export type NavAction = 'rotate' | 'pan' | 'zoom' | 'none';
+export type NavButton = 'left' | 'middle' | 'right';
+export type NavModifier = 'shift' | 'ctrl' | 'alt';
+
+/** 一条鼠标绑定：按住某个键（可选的修饰键）拖动 → 动作。Ctrl 在 Mac 上也接受 ⌘ */
+export interface NavBinding {
+  button: NavButton;
+  modifier?: NavModifier;
+  action: NavAction;
+}
+
 /** 说明书视图的设置 */
 export interface IllustrationSettings {
   /** 填充：白色 / 浅灰明暗 / 零件原色 */
@@ -15,6 +27,8 @@ export interface IllustrationSettings {
   lineWidth: number;
   /** 画相切边（倒圆角、相切过渡的分界线，只有 STEP / IGES 有） */
   tangentEdges: boolean;
+  /** 导出线稿（SVG / PDF）时的简化程度：合并靠得很近的线、去掉碎点 */
+  simplify: 'off' | 'auto' | 'more' | 'max';
 }
 
 /** 爆炸方式 */
@@ -67,6 +81,8 @@ export interface TreeNode {
   nameKey?: string;
   kind: 'assembly' | 'part';
   visible: boolean;
+  /** 图纸图层的颜色（#rrggbb 或 'auto'） */
+  color?: string;
   children: TreeNode[];
 }
 
@@ -99,7 +115,8 @@ export interface ObjectInfo {
   properties: Record<string, string>;
 }
 
-export type MeasureTool = 'distance' | 'angle' | 'radius' | 'point';
+/** quick = 快速测量（图纸上悬停就显示水平 / 竖直净距，和 AutoCAD 的快速测量一样） */
+export type MeasureTool = 'distance' | 'angle' | 'radius' | 'point' | 'quick';
 
 /** 吸附类型：端点、中点、边上、面上 */
 export type SnapKind = 'vertex' | 'midpoint' | 'edge' | 'face';
@@ -195,7 +212,7 @@ export interface MaterialDef {
   /** 贴图缩放：越大纹理越大（1 = 默认） */
   textureScale?: number;
   /** 来自哪个材质库、哪个文件；approximate 表示参数是推测的（例如 KeyShot 材质包） */
-  source?: { library: string; path: string; format: 'mtl' | 'mtlx' | 'pbr' | 'kmp'; approximate?: boolean };
+  source?: { library: string; path: string; format: 'mtl' | 'mtlx' | 'pbr' | 'kmp' | 'skm'; approximate?: boolean };
 }
 
 export type EnvironmentPreset = 'neutral' | 'studio' | 'outdoor' | 'dark' | 'sunset';

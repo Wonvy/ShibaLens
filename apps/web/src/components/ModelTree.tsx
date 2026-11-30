@@ -1,4 +1,4 @@
-import { Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Eye, EyeOff, ListTree, Search, X } from 'lucide-react';
+import { Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Eye, EyeOff, Layers, ListTree, Search, X } from 'lucide-react';
 import type { TreeNode } from '@shibalens/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { focusObject, select, setVisible, showAll } from '../actions';
@@ -26,6 +26,7 @@ function countParts(n: TreeNode): number {
 
 export function ModelTree() {
   const t = useT();
+  const drawing = useStore((s) => !!s.model?.flat);
   const tree = useStore((s) => s.tree);
   const selection = useStore((s) => s.selection);
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
@@ -108,8 +109,8 @@ export function ModelTree() {
   return (
     <aside className="panel side-panel left">
       <div className="panel-head">
-        <ListTree size={16} />
-        <b>{t('tree.title')}</b>
+        {drawing ? <Layers size={16} /> : <ListTree size={16} />}
+        <b>{drawing ? t('tree.layers') : t('tree.title')}</b>
         <span className="muted">{countParts(tree)}</span>
         <div className="spacer" />
         <IconButton label={t('tree.expandAll')} onClick={expandAll} tipSide="none" className="sm">
@@ -160,7 +161,14 @@ export function ModelTree() {
               >
                 {hasChildren && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
               </button>
-              {node.kind === 'part' ? <Box size={14} className="kind-icon" /> : <Boxes size={14} className="kind-icon" />}
+              {node.color ? (
+                // 图纸图层：显示图层颜色（7 号色跟随主题）
+                <span className={cls('layer-swatch', node.color === 'auto' && 'auto')} style={node.color === 'auto' ? undefined : { background: node.color }} />
+              ) : node.kind === 'part' ? (
+                <Box size={14} className="kind-icon" />
+              ) : (
+                <Boxes size={14} className="kind-icon" />
+              )}
               <span className="tree-label">{label}</span>
               {hasChildren && <span className="tree-count">{node.children.length}</span>}
               <button

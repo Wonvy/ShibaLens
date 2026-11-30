@@ -1,8 +1,10 @@
-import { Download, FolderPlus, KeyRound, Pencil, RefreshCw, RotateCcw, Save, Search, Trash, Upload } from 'lucide-react';
+import { CircleHelp, Download, FolderPlus, KeyRound, Pencil, RefreshCw, RotateCcw, Save, ScanSearch, Search, Trash, Upload } from 'lucide-react';
 import { hasTextures, PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern } from '@shibalens/core';
-import { getPlatform } from '@shibalens/platform';
+import { getPlatform, type DetectedFolder } from '@shibalens/platform';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  addDetectedLibrary,
+  detectLibraries,
   addLibrary,
   applyMaterialToSelection,
   exportMaterials,
@@ -21,7 +23,7 @@ import {
   saveCustomMaterial,
   updateSelectedMaterial,
 } from '../actions';
-import type { TFunction } from '../i18n';
+import type { MessageKey, TFunction } from '../i18n';
 import { useStore, useT } from '../store';
 import { nodeLabel } from './ModelTree';
 import { cls, IconButton, Segmented, SliderField } from './ui';
@@ -253,7 +255,7 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
       ) : null}
       {s && (
         <p className="hint">
-          {t('lib.stats', { count: scan!.materials.length })} · {t('lib.statsDetail', { mtl: s.mtl, mtlx: s.mtlx, pbr: s.pbr, kmp: s.kmp })}
+          {t('lib.stats', { count: scan!.materials.length })} · {t('lib.statsDetail', { mtl: s.mtl, mtlx: s.mtlx, pbr: s.pbr, kmp: s.kmp, skm: s.skm ?? 0 })}
         </p>
       )}
       {s && s.unsupported > 0 && <p className="hint warn">{t('lib.unsupported', { count: s.unsupported })}</p>}
@@ -278,6 +280,68 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
   );
 }
 
+/** 各软件的常见材质文件夹（网页版不能自动查找，给出位置让用户手动选） */
+const COMMON_LOCATIONS: { app: string; mac: string; win: string }[] = [
+  { app: 'KeyShot', mac: '/Library/Application Support/KeyShot …/Materials', win: '文档 Documents\\KeyShot …\\Materials · C:\\Users\\Public\\Documents\\KeyShot …' },
+  { app: 'SketchUp', mac: '/Applications/SketchUp 20xx/SketchUp.app/Contents/Resources/Content/Materials', win: 'C:\\ProgramData\\SketchUp\\SketchUp 20xx\\SketchUp\\Materials' },
+  { app: 'Blender', mac: '~/Documents/Blender/Assets', win: '文档 Documents\\Blender\\Assets' },
+];
+
+const APP_NOTE: Record<string, MessageKey> = {
+  'KeyShot:materials': 'lib.noteKeyShot',
+  'KeyShot:textures': 'lib.noteTextures',
+  'SketchUp:materials': 'lib.noteSketchUp',
+  'Blender:assets': 'lib.noteBlender',
+};
+
+function DetectedLibraries({ detected, t, onAdded }: { detected: DetectedFolder[] | 'web'; t: TFunction; onAdded: (id: string) => void }) {
+  const libraries = useStore((s) => s.libraries);
+  if (detected === 'web') {
+    const mac = /Mac/i.test(navigator.userAgent);
+    return (
+      <div className="lib-detected">
+        <p className="hint">{t('lib.detectWeb')}</p>
+        {COMMON_LOCATIONS.map((l) => (
+          <div key={l.app} className="lib-detected-row">
+            <b>{l.app}</b>
+            <code>{mac ? l.mac : l.win}</code>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (!detected.length) return <p className="hint lib-detected">{t('lib.detectNone')}</p>;
+  return (
+    <div className="lib-detected">
+      {detected.map((f) => {
+        const added = libraries.some((l) => l.path === f.path);
+        const name = `${f.app} · ${t(`lib.kind_${f.kind}`)}`;
+        const note = APP_NOTE[`${f.app}:${f.kind}`];
+        return (
+          <div key={f.path} className="lib-detected-row">
+            <div className="lib-detected-text">
+              <b>{name}</b>
+              <code title={f.path}>{f.path}</code>
+              {note && <span className="muted">{t(note)}</span>}
+            </div>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={added}
+              onClick={async () => {
+                const id = await addDetectedLibrary(f.path, name);
+                if (id) onAdded(id);
+              }}
+            >
+              {added ? t('lib.addedShort') : t('lib.addThis')}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** 右侧面板「材质」标签页 */
 export function MaterialContent() {
   const t = useT();
@@ -299,6 +363,7 @@ export function MaterialContent() {
   const currentThumb = useThumbnail(current);
   const presets = PRESET_MATERIALS.filter((m) => filter === 'all' || m.category === filter);
   const canReference = getPlatform().libraries.canReference;
+  const detected = useStore((s) => s.detectedLibraries);
 
   return (
     <div className="info-body material-body">
@@ -358,6 +423,32 @@ export function MaterialContent() {
             {t('lib.add')}
           </button>
         </div>
+        <div className="lib-tools">
+          <span className="lib-formats" tabIndex={0}>
+            <CircleHelp size={13} />
+            {t('lib.formats')}
+            <span className="panel lib-formats-card" role="tooltip">
+              <b>{t('lib.formatsTitle')}</b>
+              <span className="ok">{t('lib.fmtMtl')}</span>
+              <span className="ok">{t('lib.fmtMtlx')}</span>
+              <span className="ok">{t('lib.fmtPbr')}</span>
+              <span className="ok">{t('lib.fmtSkm')}</span>
+              <span className="part">{t('lib.fmtKmp')}</span>
+              <span className="no">{t('lib.fmtNo')}</span>
+            </span>
+          </span>
+          <button type="button" className="btn ghost sm" onClick={() => void detectLibraries()} disabled={detected === 'searching'}>
+            <ScanSearch size={13} />
+            {detected === 'searching' ? t('lib.detecting') : t('lib.detect')}
+          </button>
+        </div>
+        {detected && detected !== 'searching' && (
+          <DetectedLibraries
+            detected={detected}
+            t={t}
+            onAdded={(id) => setSource(id)}
+          />
+        )}
 
         {source === 'presets' && (
           <>

@@ -96,7 +96,7 @@ export function InfoContent() {
             <Field label={t('info.format')}>{model.format}</Field>
             {stats && (
               <>
-                <Field label={t('info.parts')}>{nf.format(stats.parts)}</Field>
+                <Field label={model.flat ? t('tree.layers') : t('info.parts')}>{nf.format(stats.parts)}</Field>
                 {stats.triangles > 0 && <Field label={t('info.triangles')}>{nf.format(stats.triangles)}</Field>}
                 {stats.segments > 0 && <Field label={t('info.segments')}>{nf.format(stats.segments)}</Field>}
                 <Field label={t('info.size')}>{formatSize(stats.size, model.unit, lang)}</Field>

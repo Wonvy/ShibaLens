@@ -418,6 +418,15 @@ export function extractLineArt(
       const m = mesh.matrixWorld;
       normalMatrix.getNormalMatrix(m);
       const edges = edgeDataOf(mesh.geometry);
+      // STEP / IGES 有 B-rep 算好的折边：折边用它，三角形的边只用来找轮廓线
+      const sharp = mesh.geometry.userData.slSharpEdges as Float32Array | undefined;
+      if (sharp) {
+        for (let i = 0; i < sharp.length; i += 6) {
+          a.set(sharp[i], sharp[i + 1], sharp[i + 2]).applyMatrix4(m);
+          b.set(sharp[i + 3], sharp[i + 4], sharp[i + 5]).applyMatrix4(m);
+          addSegment(a, b, crease);
+        }
+      }
       if (edges) {
         const d = edges.data;
         for (let e = 0; e < edges.count; e++) {
@@ -433,7 +442,7 @@ export function extractLineArt(
             isSilhouette = n1.dot(toCam) * n2.dot(toCam) < 0;
           }
           if (isSilhouette) addSegment(a, b, silhouette);
-          else if (edges.crease[e]) addSegment(a, b, crease);
+          else if (edges.crease[e] && !sharp) addSegment(a, b, crease);
         }
       }
       const t = mesh.geometry.userData.slTangentEdges as Float32Array | undefined;
@@ -483,4 +492,227 @@ export function extractLineArt(
     for (const points of chain(bucket.pieces)) paths.push({ kind: bucket.kind, color: bucket.color, points });
   }
   return paths;
+}
+
+// ───────────────────────── 线稿优化 ─────────────────────────
+
+export interface LineArtOptimizeOptions {
+  /** 两条线靠得比这个距离（CSS 像素）还近就算一条，后画的那条被剪掉；0 = 不合并 */
+  mergeDistance: number;
+  /** 比这个长度（CSS 像素）还短的线段直接丢掉（导出后是一个个小圆点） */
+  minLength: number;
+}
+
+const KIND_PRIORITY: Record<LineKind, number> = { silhouette: 0, crease: 1, line: 2, tangent: 3 };
+
+function polylineLength(p: number[]): number {
+  let len = 0;
+  for (let i = 2; i < p.length; i += 2) len += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]);
+  return len;
+}
+
+/** Douglas–Peucker：在误差 epsilon 内去掉多余的点 */
+function douglasPeucker(points: number[], epsilon: number): number[] {
+  const n = points.length / 2;
+  if (n <= 2 || epsilon <= 0) return points;
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const stack: [number, number][] = [[0, n - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop()!;
+    const ax = points[a * 2], ay = points[a * 2 + 1];
+    const bx = points[b * 2], by = points[b * 2 + 1];
+    const dx = bx - ax, dy = by - ay;
+    const len = Math.hypot(dx, dy) || 1;
+    let worst = -1;
+    let worstD = epsilon;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs((points[i * 2] - ax) * dy - (points[i * 2 + 1] - ay) * dx) / len;
+      if (d > worstD) {
+        worstD = d;
+        worst = i;
+      }
+    }
+    if (worst > 0) {
+      keep[worst] = 1;
+      stack.push([a, worst], [worst, b]);
+    }
+  }
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(points[i * 2], points[i * 2 + 1]);
+  return out;
+}
+
+/**
+ * 让线稿在小尺寸下也干净：
+ * - 重叠 / 几乎重合的线只留一条（外轮廓优先，其次折边、图纸线、相切边；同类里长的优先）
+ * - 去掉极短的碎线（导出后的小圆点）
+ * - 折线去掉多余的点
+ */
+/**
+ * 把端点几乎重合（距离 < tol）的同类同色折线接起来。
+ * 曲面的轮廓线常常被三角面切成很多极短的小段，单独看每段都像「碎点」，接起来才是一条完整的轮廓。
+ */
+function joinPaths(paths: LineArtPath[], tol: number): LineArtPath[] {
+  const groups = new Map<string, LineArtPath[]>();
+  for (const p of paths) {
+    const k = `${p.kind}|${p.color ?? ''}`;
+    let g = groups.get(k);
+    if (!g) groups.set(k, (g = []));
+    g.push(p);
+  }
+  const out: LineArtPath[] = [];
+  const cellKey = (x: number, y: number) => `${Math.floor(x / tol)},${Math.floor(y / tol)}`;
+  for (const group of groups.values()) {
+    const ends = new Map<string, number[]>();
+    const addEnd = (x: number, y: number, i: number) => {
+      const k = cellKey(x, y);
+      const list = ends.get(k);
+      if (list) list.push(i);
+      else ends.set(k, [i]);
+    };
+    group.forEach((p, i) => {
+      addEnd(p.points[0], p.points[1], i);
+      addEnd(p.points[p.points.length - 2], p.points[p.points.length - 1], i);
+    });
+    const used = new Uint8Array(group.length);
+    /** 找一条没用过、某个端点离 (x, y) 不到 tol 的折线，返回按「从这个端点出发」排好方向的点 */
+    const take = (x: number, y: number): number[] | null => {
+      const cx = Math.floor(x / tol);
+      const cy = Math.floor(y / tol);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          for (const i of ends.get(`${cx + dx},${cy + dy}`) ?? []) {
+            if (used[i]) continue;
+            const q = group[i].points;
+            const n = q.length;
+            if (Math.hypot(q[0] - x, q[1] - y) <= tol) {
+              used[i] = 1;
+              return q.slice(2);
+            }
+            if (Math.hypot(q[n - 2] - x, q[n - 1] - y) <= tol) {
+              used[i] = 1;
+              const r: number[] = [];
+              for (let j = n - 4; j >= 0; j -= 2) r.push(q[j], q[j + 1]);
+              return r;
+            }
+          }
+        }
+      }
+      return null;
+    };
+    for (let i = 0; i < group.length; i++) {
+      if (used[i]) continue;
+      used[i] = 1;
+      const line = [...group[i].points];
+      let next: number[] | null;
+      while ((next = take(line[line.length - 2], line[line.length - 1]))) line.push(...next);
+      const head: number[] = [];
+      let hx = line[0];
+      let hy = line[1];
+      while ((next = take(hx, hy))) {
+        // next 是从 (hx, hy) 往外走的点
+        for (let j = 0; j < next.length; j += 2) head.push(next[j], next[j + 1]);
+        hx = head[head.length - 2];
+        hy = head[head.length - 1];
+      }
+      const full: number[] = [];
+      for (let j = head.length - 2; j >= 0; j -= 2) full.push(head[j], head[j + 1]);
+      full.push(...line);
+      out.push({ kind: group[i].kind, color: group[i].color, points: full });
+    }
+  }
+  return out;
+}
+
+export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptimizeOptions): LineArtPath[] {
+  const merge = options.mergeDistance;
+  // 已保留的线段放进空间哈希，查询时算点到线段的真实距离（用网格近似会让平行线时断时续，变成虚线）
+  const bucket = Math.max(merge * 3, 4);
+  const hash = new Map<number, number[]>();
+  const hashKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
+  const addSegment = (ax: number, ay: number, bx: number, by: number) => {
+    const x0 = Math.floor((Math.min(ax, bx) - merge) / bucket);
+    const x1 = Math.floor((Math.max(ax, bx) + merge) / bucket);
+    const y0 = Math.floor((Math.min(ay, by) - merge) / bucket);
+    const y1 = Math.floor((Math.max(ay, by) + merge) / bucket);
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const k = hashKey(cx, cy);
+        let list = hash.get(k);
+        if (!list) hash.set(k, (list = []));
+        list.push(ax, ay, bx, by);
+      }
+    }
+  };
+  const covered = (x: number, y: number) => {
+    if (merge <= 0) return false;
+    const list = hash.get(hashKey(Math.floor(x / bucket), Math.floor(y / bucket)));
+    if (!list) return false;
+    const m2 = merge * merge;
+    for (let i = 0; i < list.length; i += 4) {
+      const ax = list[i], ay = list[i + 1], dx = list[i + 2] - ax, dy = list[i + 3] - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len2)) : 0;
+      const ex = ax + dx * t - x;
+      const ey = ay + dy * t - y;
+      if (ex * ex + ey * ey <= m2) return true;
+    }
+    return false;
+  };
+
+  const order = joinPaths(paths, Math.max(1.25, merge * 0.8))
+    .map((p) => ({ p, len: polylineLength(p.points) }))
+    .sort((a, b) => KIND_PRIORITY[a.p.kind] - KIND_PRIORITY[b.p.kind] || b.len - a.len);
+
+  const out: LineArtPath[] = [];
+  const step = Math.max(merge * 0.5, 0.25);
+  for (const { p } of order) {
+    const pts = p.points;
+    // 沿折线采样，标记每个采样点有没有被已经保留的线盖住
+    const samples: number[] = [];
+    const hidden: boolean[] = [];
+    for (let i = 0; i + 3 < pts.length; i += 2) {
+      const ax = pts[i], ay = pts[i + 1], bx = pts[i + 2], by = pts[i + 3];
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
+      for (let j = i === 0 ? 0 : 1; j <= n; j++) {
+        const x = ax + ((bx - ax) * j) / n;
+        const y = ay + ((by - ay) * j) / n;
+        samples.push(x, y);
+        hidden.push(covered(x, y));
+      }
+    }
+    // 连续没被盖住的采样点组成一段；两端各多留一个点，和盖住它的线接上，不会断开
+    const runs: number[][] = [];
+    let run: number[] | null = null;
+    for (let k = 0; k < hidden.length; k++) {
+      if (!hidden[k]) {
+        if (!run) {
+          run = [];
+          if (k > 0) run.push(samples[(k - 1) * 2], samples[(k - 1) * 2 + 1]);
+        }
+        run.push(samples[k * 2], samples[k * 2 + 1]);
+      } else if (run) {
+        run.push(samples[k * 2], samples[k * 2 + 1]);
+        runs.push(run);
+        run = null;
+      }
+    }
+    if (run) runs.push(run);
+
+    const trimmed = runs.length !== 1 || hidden.some(Boolean);
+    for (const r of runs) {
+      if (r.length < 4) continue;
+      // 只丢掉「孤立」的短线（小圆点）；被剪剩下的短段是在接缝处把线接上的，要留着
+      if (!trimmed && polylineLength(r) < options.minLength) continue;
+      const simple = douglasPeucker(r, Math.min(0.35, Math.max(merge, 0.25) * 0.4));
+      for (let k = 0; k + 3 < simple.length; k += 2) addSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
+      out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
+    }
+  }
+  return out;
+}
+
+export function optimizeLineArt(art: LineArt, options: LineArtOptimizeOptions): LineArt {
+  return { ...art, views: art.views.map((v) => ({ ...v, paths: optimizeLineArtPaths(v.paths, options) })) };
 }

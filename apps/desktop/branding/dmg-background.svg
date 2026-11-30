@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="400" viewBox="0 0 660 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFBF6"/>
+      <stop offset="1" stop-color="#FFEBD8"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFB547"/>
+      <stop offset="1" stop-color="#FF6D3A"/>
+    </linearGradient>
+  </defs>
+  <rect width="660" height="400" fill="url(#bg)"/>
+  <text x="330" y="62" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="20" font-weight="700" fill="#1d2433">Drag ShibaLens to Applications</text>
+  <text x="330" y="88" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="14" font-weight="500" fill="#586274">把 ShibaLens 拖到「应用程序」文件夹</text>
+  <path d="M262 186 C 300 150, 360 150, 398 186" fill="none" stroke="url(#arrow)" stroke-width="5" stroke-linecap="round"/>
+  <path d="M386 168 L401 189 L376 192" fill="none" stroke="#FF6D3A" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="330" y="344" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="12" fill="#8a93a4">First launch: right-click ShibaLens in Applications → Open</text>
+  <text x="330" y="364" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="12" fill="#8a93a4">第一次打开：在「应用程序」里右键 ShibaLens →「打开」</text>
+</svg>

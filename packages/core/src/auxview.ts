@@ -24,7 +24,7 @@ export class AuxView {
 
   constructor(
     readonly host: HTMLElement,
-    readonly view: StandardView,
+    public view: StandardView,
     private readonly handlers: AuxViewHandlers,
   ) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });

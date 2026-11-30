@@ -1,4 +1,4 @@
-import { Check, Download, FileDown, Keyboard, Languages, Palette, Shapes, Trash, Upload, X } from 'lucide-react';
+import { Check, Download, FileDown, Keyboard, Languages, Mouse, Palette, Shapes, Trash, Upload, X } from 'lucide-react';
 import type { MeshQuality } from '@shibalens/loaders';
 import { useEffect, useRef } from 'react';
 import { getPlatform } from '@shibalens/platform';
@@ -9,20 +9,25 @@ import {
   importLanguagePack,
   installUpdate,
   removeLanguagePack,
+  setAutoUpdate,
+  setInvertWheel,
   setLanguage,
+  setNavPreset,
   setQuality,
   setThemePref,
 } from '../actions';
 import { listLanguages, type MessageKey } from '../i18n';
+import { keyLabel, NAV_PRESETS, navPreset, type ViewCommand } from '../navigation';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS } from '../theme';
 import { THEME_ICONS } from './TopBar';
-import { cls, IconButton, Segmented } from './ui';
+import { cls, IconButton, Segmented, Toggle } from './ui';
 
 const SHORTCUTS: [string, MessageKey][] = [
   ['Ctrl / ⌘ + O', 'shortcut.open'],
   ['F', 'shortcut.fit'],
-  ['1 – 5', 'shortcut.modes'],
+  ['1 – 6', 'shortcut.modes'],
+  ['Q', 'shortcut.quad'],
   ['E', 'shortcut.explode'],
   ['M', 'shortcut.measure'],
   ['P', 'shortcut.projection'],
@@ -32,6 +37,29 @@ const SHORTCUTS: [string, MessageKey][] = [
   ['Esc', 'shortcut.deselect'],
 ];
 
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD_LABEL = { shift: 'Shift', ctrl: isMac ? '⌃ / ⌘' : 'Ctrl', alt: isMac ? '⌥' : 'Alt' } as const;
+
+const COMMAND_LABEL: Record<ViewCommand, MessageKey> = {
+  front: 'view.front',
+  back: 'view.back',
+  left: 'view.left',
+  right: 'view.right',
+  top: 'view.top',
+  bottom: 'view.bottom',
+  iso: 'view.iso',
+  fitAll: 'shortcut.fit',
+  fitSelection: 'nav.fitSelection',
+  toggleProjection: 'shortcut.projection',
+  toggleQuad: 'shortcut.quad',
+  orbitLeft: 'nav.orbitLeft',
+  orbitRight: 'nav.orbitRight',
+  orbitUp: 'nav.orbitUp',
+  orbitDown: 'nav.orbitDown',
+  zoomIn: 'nav.zoomIn',
+  zoomOut: 'nav.zoomOut',
+};
+
 export function SettingsDialog() {
   const t = useT();
   const open = useStore((s) => s.settingsOpen);
@@ -40,6 +68,10 @@ export function SettingsDialog() {
   const customPacks = useStore((s) => s.customPacks);
   const quality = useStore((s) => s.quality);
   const update = useStore((s) => s.update);
+  const navId = useStore((s) => s.navPreset);
+  const invertWheel = useStore((s) => s.invertWheel);
+  const autoUpdate = useStore((s) => s.autoUpdate);
+  const preset = navPreset(navId);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const close = () => setState({ settingsOpen: false });
@@ -153,6 +185,46 @@ export function SettingsDialog() {
 
           <section>
             <h3>
+              <Mouse size={16} />
+              {t('settings.navigation')}
+            </h3>
+            <div className="chip-tabs nav-presets">
+              {NAV_PRESETS.map((p) => (
+                <button key={p.id} type="button" className={cls('chip-tab', navId === p.id && 'active')} onClick={() => setNavPreset(p.id)}>
+                  {p.id === 'default' ? t('nav.default') : p.name}
+                </button>
+              ))}
+            </div>
+            <Toggle label={t('nav.invertWheel')} checked={invertWheel} onChange={setInvertWheel} />
+            <dl className="shortcuts">
+              {preset.mouse.map((b) => (
+                <div key={`${b.modifier ?? ''}${b.button}`}>
+                  <dt>
+                    <kbd>{(b.modifier ? `${MOD_LABEL[b.modifier]} + ` : '') + t(`nav.${b.button}`)}</kbd>
+                  </dt>
+                  <dd>{t(`nav.${b.action}` as MessageKey)}</dd>
+                </div>
+              ))}
+              <div>
+                <dt>
+                  <kbd>{t('nav.wheel')}</kbd>
+                </dt>
+                <dd>{t('nav.zoom')}</dd>
+              </div>
+              {preset.keys.map((k) => (
+                <div key={keyLabel(k, '') + k.command}>
+                  <dt>
+                    <kbd>{keyLabel(k, t('nav.numpad'))}</kbd>
+                  </dt>
+                  <dd>{t(COMMAND_LABEL[k.command])}</dd>
+                </div>
+              ))}
+            </dl>
+            <p className="hint">{t('nav.hint')}</p>
+          </section>
+
+          <section>
+            <h3>
               <Keyboard size={16} />
               {t('settings.shortcuts')}
             </h3>
@@ -166,7 +238,6 @@ export function SettingsDialog() {
                 </div>
               ))}
             </dl>
-            <p className="hint">{t('shortcut.mouse')}</p>
           </section>
 
           <section>
@@ -180,6 +251,12 @@ export function SettingsDialog() {
                   <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
                     {t('update.install')} {update.version}
                   </button>
+                ) : update.state === 'ready' ? (
+                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                    {t('update.restart')} {update.version}
+                  </button>
+                ) : update.state === 'downloading' ? (
+                  <span className="muted">{t('update.downloading', { version: update.version, percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%` })}</span>
                 ) : update.state === 'installing' ? (
                   <span className="muted">{t('update.installing', { percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%` })}</span>
                 ) : (
@@ -188,6 +265,7 @@ export function SettingsDialog() {
                   </button>
                 ))}
             </div>
+            {getPlatform().updater && <Toggle label={t('update.auto')} checked={autoUpdate} onChange={setAutoUpdate} />}
             {!getPlatform().updater && <p className="hint">{t('update.webHint')}</p>}
             {update.state === 'none' && <p className="hint">{t('update.none')}</p>}
             <p className="hint">{t('settings.aboutText')}</p>

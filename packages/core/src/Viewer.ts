@@ -6,6 +6,7 @@ import { ExplodeController } from './explode';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
+import { QuickMeasure, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
 import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
 import { OUTLINE_LAYER, OutlinePass, type OutlineOptions } from './outline';
@@ -34,6 +35,8 @@ import type {
   ExplodeMode,
   IllustrationSettings,
   MaterialDef,
+  NavBinding,
+  NavModifier,
   RenderImageOptions,
   RenderMode,
   RenderSettings,
@@ -86,7 +89,7 @@ export const DEFAULT_VIEWER_THEME: ViewerTheme = {
   environmentIntensity: 0.85,
 };
 
-export const DEFAULT_ILLUSTRATION: IllustrationSettings = { fill: 'shaded', lineWidth: 1.5, tangentEdges: true };
+export const DEFAULT_ILLUSTRATION: IllustrationSettings = { fill: 'shaded', lineWidth: 1.5, tangentEdges: true, simplify: 'auto' };
 
 /** 说明书视图：白纸、黑线，不跟随界面主题（看到的就是打印出来的） */
 const PAPER = '#ffffff';
@@ -109,6 +112,16 @@ function createMatcap(): THREE.Texture {
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
+
+/** 默认的视图操作：左键 / 中键旋转，右键平移，Shift + 拖动平移，Ctrl + 中键缩放，滚轮缩放 */
+export const DEFAULT_NAVIGATION: NavBinding[] = [
+  { button: 'left', action: 'rotate' },
+  { button: 'middle', action: 'rotate' },
+  { button: 'right', action: 'pan' },
+  { button: 'left', modifier: 'shift', action: 'pan' },
+  { button: 'middle', modifier: 'shift', action: 'pan' },
+  { button: 'middle', modifier: 'ctrl', action: 'zoom' },
+];
 
 /** 方位角取最短路径（camera-controls 的方位角是累加的，直接转过去可能多绕一圈） */
 function nearestAngle(current: number, target: number): number {
@@ -234,7 +247,14 @@ export class Viewer {
   private auxViews: AuxView[] = [];
   private auxPending = false;
   private auxFitDirty = true;
-  private readonly edgesCache = new Map<THREE.BufferGeometry, THREE.EdgesGeometry>();
+  private navBindings: NavBinding[] = DEFAULT_NAVIGATION;
+  /** 快速测量（图纸）：悬停显示水平 / 竖直净距 */
+  private readonly quick: QuickMeasure;
+  private quickActive = false;
+  private quickDirty = true;
+  private quickPointer: { x: number; y: number } | null = null;
+  private measureFormatter: MeasureFormatter | null = null;
+  private readonly edgesCache = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly tangentCache = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly explode = new ExplodeController();
   private readonly measure: MeasureController;
@@ -300,6 +320,7 @@ export class Viewer {
 
     this.measure = new MeasureController(container);
     this.scene.add(this.measure.group);
+    this.quick = new QuickMeasure(container);
 
     this.controls = new CameraControls(this.perspCam, canvas);
     this.controls.dollyToCursor = true;
@@ -308,6 +329,9 @@ export class Viewer {
     this.controls.addEventListener('update', () => {
       this.needsRender = true;
     });
+    // 在 camera-controls 处理按下之前，按当前的修饰键决定这次拖动做什么
+    container.addEventListener('pointerdown', this.onNavPointerDown, { capture: true });
+    this.applyNavigation();
 
     this.setTheme(DEFAULT_VIEWER_THEME);
 
@@ -357,6 +381,7 @@ export class Viewer {
     this.updateGround();
     this.markSceneDirty();
     this.auxFitDirty = true;
+    this.quick.clear();
     this.setView(flat ? 'top' : 'iso', false);
 
     this.events.emit('model', this.info);
@@ -617,10 +642,20 @@ export class Viewer {
     return x;
   }
 
-  private getEdges(geometry: THREE.BufferGeometry): THREE.EdgesGeometry {
+  /**
+   * 零件的边线。STEP / IGES 用加载时从 B-rep 算好的折边（CAD 模型真正的边）；
+   * 其他格式按相邻三角形的夹角找。
+   */
+  private getEdges(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
     let edges = this.edgesCache.get(geometry);
     if (!edges) {
-      edges = new THREE.EdgesGeometry(geometry, EDGE_THRESHOLD_DEG);
+      const sharp = geometry.userData.slSharpEdges as Float32Array | undefined;
+      if (sharp) {
+        edges = new THREE.BufferGeometry();
+        edges.setAttribute('position', new THREE.BufferAttribute(sharp, 3));
+      } else {
+        edges = new THREE.EdgesGeometry(geometry, EDGE_THRESHOLD_DEG);
+      }
       this.edgesCache.set(geometry, edges);
     }
     return edges;
@@ -683,6 +718,7 @@ export class Viewer {
     }
     this.updateClipping();
     this.pathTracer?.setCamera(this.camera);
+    this.applyNavigation();
     this.needsRender = true;
   }
 
@@ -707,6 +743,44 @@ export class Viewer {
   /** 按角度旋转视图（弧度），和在视口里拖动的效果一样 */
   orbit(azimuth: number, polar: number, animate = false): void {
     void this.controls.rotate(azimuth, polar, animate);
+  }
+
+  /** 设置鼠标操作方式（例如 Blender、Rhino 的习惯）；invertWheel 反转滚轮缩放方向 */
+  setNavigation(bindings: NavBinding[], options: { invertWheel?: boolean } = {}): void {
+    this.navBindings = bindings;
+    this.controls.dollySpeed = options.invertWheel ? -1 : 1;
+    this.applyNavigation();
+  }
+
+  private readonly onNavPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
+    // 中键按下时阻止浏览器的「自动滚动」
+    if (e.button === 1) e.preventDefault();
+    const mods: NavModifier[] = [];
+    if (e.ctrlKey || e.metaKey) mods.push('ctrl');
+    if (e.shiftKey) mods.push('shift');
+    if (e.altKey) mods.push('alt');
+    this.applyNavigation(mods);
+  };
+
+  private applyNavigation(mods: NavModifier[] = []): void {
+    const A = CameraControls.ACTION;
+    const ortho = this.projection === 'orthographic';
+    const toAction = (a: NavBinding['action'] | undefined) =>
+      a === 'rotate' ? A.ROTATE : a === 'pan' ? A.TRUCK : a === 'zoom' ? (ortho ? A.ZOOM : A.DOLLY) : A.NONE;
+    for (const button of ['left', 'middle', 'right'] as const) {
+      // 先找「修饰键 + 这个键」的绑定，没有就用不带修饰键的
+      const exact = mods.map((m) => this.navBindings.find((b) => b.button === button && b.modifier === m)).find(Boolean);
+      const base = this.navBindings.find((b) => b.button === button && !b.modifier);
+      this.controls.mouseButtons[button] = toAction((exact ?? base)?.action) as typeof A.ROTATE;
+    }
+    this.controls.mouseButtons.wheel = ortho ? A.ZOOM : A.DOLLY;
+  }
+
+  /** 键盘缩放一步（>0 放大） */
+  zoomStep(direction: number): void {
+    if (this.projection === 'orthographic') void this.controls.zoom(this.orthoCam.zoom * 0.2 * Math.sign(direction), true);
+    else void this.controls.dolly(this.controls.distance * 0.2 * Math.sign(direction), true);
   }
 
   /** 在 parent 里放一个视图立方体，跟着相机转；点面 / 棱 / 角转到对应方向 */
@@ -786,17 +860,20 @@ export class Viewer {
 
   /** 进入 / 退出测量模式；测量模式下点击模型是取点，不是选中 */
   setMeasureTool(tool: MeasureTool | null): void {
-    this.measure.setTool(tool);
+    this.quickActive = tool === 'quick';
+    this.measure.setTool(tool === 'quick' ? null : tool);
+    if (!this.quickActive) this.quick.clear();
     this.renderer.domElement.style.cursor = tool ? 'crosshair' : '';
     this.events.emit('measurePending', 0);
     this.needsRender = true;
   }
 
   getMeasureTool(): MeasureTool | null {
-    return this.measure.tool;
+    return this.quickActive ? 'quick' : this.measure.tool;
   }
 
   setMeasureFormatter(formatter: MeasureFormatter): void {
+    this.measureFormatter = formatter;
     this.measure.setFormatter(formatter);
     this.needsRender = true;
   }
@@ -1133,6 +1210,7 @@ export class Viewer {
 
   private markSceneDirty(): void {
     this.auxFitDirty = true;
+    this.quickDirty = true;
     if (this.renderMode !== 'pathtrace') return;
     this.ptSceneDirty = true;
     this.ptSceneChangedAt = performance.now();
@@ -1209,6 +1287,7 @@ export class Viewer {
         nameKey: o.userData.slNameKey as string | undefined,
         kind: part ? 'part' : 'assembly',
         visible: o.visible,
+        color: o.userData.slColor as string | undefined,
         children: part ? [] : contentChildren(o).filter((c) => c.children.length > 0 || isRenderableMesh(c) || isLineObject(c)).map(build),
       };
     };
@@ -1523,6 +1602,9 @@ export class Viewer {
       this.needsRender = false;
     }
 
+    // 平移、缩放时快速测量的尺寸跟着走
+    if (moved && this.quickActive && this.quickPointer) this.updateQuick();
+
     if (this.auxPending && !moved && this.auxViews.length) {
       this.auxPending = false;
       for (const v of this.auxViews) this.renderAuxView(v);
@@ -1548,6 +1630,15 @@ export class Viewer {
       });
       this.scene.add(aux.camera);
       return aux;
+    });
+    this.auxFitDirty = true;
+    this.auxPending = true;
+  }
+
+  /** 改变四视图里各辅助视图的方向（不重建画布） */
+  setAuxViewDirections(views: StandardView[]): void {
+    this.auxViews.forEach((v, i) => {
+      if (views[i]) v.view = views[i];
     });
     this.auxFitDirty = true;
     this.auxPending = true;
@@ -1689,6 +1780,10 @@ export class Viewer {
       this.lastTap = { t: now, x: e.clientX, y: e.clientY };
     }
 
+    if (this.quickActive) {
+      this.pinQuick();
+      return;
+    }
     if (this.measure.tool) {
       const snap = this.snapAt(e, touch ? 2.2 : 1);
       if (!snap) return;
@@ -1703,6 +1798,18 @@ export class Viewer {
 
   /** 测量模式下：鼠标移动时显示吸附点（每帧最多算一次） */
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.quickActive) {
+      if (e.buttons !== 0) return;
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.quickPointer = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      if (this.hoverQueued) return;
+      this.hoverQueued = true;
+      requestAnimationFrame(() => {
+        this.hoverQueued = false;
+        this.updateQuick();
+      });
+      return;
+    }
     if (!this.measure.tool || e.buttons !== 0) return;
     this.hoverPointer = { clientX: e.clientX, clientY: e.clientY };
     if (this.hoverQueued) return;
@@ -1717,6 +1824,8 @@ export class Viewer {
 
   private readonly onPointerLeave = (): void => {
     this.hoverPointer = null;
+    this.quickPointer = null;
+    this.quick.clear();
     if (this.measure.tool) {
       this.measure.setHover(null);
       this.needsRender = true;
@@ -1730,6 +1839,70 @@ export class Viewer {
     if (id !== null) this.fitObject(id);
     else this.fitAll();
   };
+
+  // ───────────────────────── 快速测量 ─────────────────────────
+
+  /** 收集当前可见的图纸线段（世界坐标） */
+  private collectQuickSegments(): void {
+    this.quickDirty = false;
+    if (!this.model) return this.quick.setSource(null);
+    const world: number[] = [];
+    const owners: THREE.Object3D[] = [];
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    forEachRenderable(
+      this.model,
+      (o) => {
+        if (!isLineObject(o)) return;
+        const pos = o.geometry.getAttribute('position');
+        if (!pos) return;
+        const segs = (o as THREE.LineSegments).isLineSegments === true;
+        for (let i = 0; i + 1 < pos.count; i += segs ? 2 : 1) {
+          a.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+          b.fromBufferAttribute(pos, i + 1).applyMatrix4(o.matrixWorld);
+          world.push(a.x, a.y, a.z, b.x, b.y, b.z);
+          owners.push(o);
+        }
+      },
+      true,
+    );
+    this.quick.setSource({ world: Float32Array.from(world), owners });
+  }
+
+  private updateQuick(): void {
+    if (!this.quickActive || !this.quickPointer || !this.model) {
+      this.quick.clear();
+      return;
+    }
+    if (this.quickDirty) this.collectQuickSegments();
+    const { width, height } = this.size();
+    this.camera.updateMatrixWorld();
+    const { x, y } = this.quickPointer;
+    const r = this.quick.measure(x, y, this.camera, width, height);
+    this.quick.draw(x, y, r, this.measureFormatter, this.theme.measure);
+  }
+
+  /** 点击：把当前的水平 / 竖直净距固定成正式的距离测量 */
+  private pinQuick(): void {
+    const r = this.quick.lastResult();
+    if (!r) return;
+    const snap = (h: QuickHit): SnapPoint => ({ world: h.world.clone(), kind: 'edge', anchor: { object: h.object, local: h.object.worldToLocal(h.world.clone()) } });
+    let added = false;
+    this.measure.setTool('distance');
+    for (const [p, q] of [
+      [r.left, r.right],
+      [r.up, r.down],
+    ] as const) {
+      if (!p || !q) continue;
+      this.measure.addPoint(snap(p));
+      if (this.measure.addPoint(snap(q))) added = true;
+    }
+    this.measure.setTool(null);
+    if (added) {
+      this.events.emit('measure', this.measure.list());
+      this.needsRender = true;
+    }
+  }
 
   /** 一个屏幕像素在某点处对应的世界长度 */
   private worldPerPixel(at: THREE.Vector3): number {
@@ -1860,12 +2033,14 @@ export class Viewer {
     canvas.removeEventListener('pointermove', this.onPointerMove);
     canvas.removeEventListener('pointerleave', this.onPointerLeave);
     canvas.removeEventListener('dblclick', this.onDoubleClick);
+    this.container.removeEventListener('pointerdown', this.onNavPointerDown, { capture: true });
     this.clearModel();
     this.measure.dispose();
     this.pathTracer?.dispose();
     this.preview?.dispose();
     this.viewCube?.dispose();
     this.outline?.dispose();
+    this.quick.dispose();
     this.setAuxViews(null);
     this.controls.dispose();
     Object.values(this.mats).forEach((m: THREE.Material) => m.dispose());

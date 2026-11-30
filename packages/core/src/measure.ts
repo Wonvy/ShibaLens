@@ -24,7 +24,7 @@ export interface SnapPoint {
   anchor: MeasureAnchor;
 }
 
-const REQUIRED: Record<MeasureTool, number> = { distance: 2, angle: 3, radius: 3, point: 1 };
+const REQUIRED: Record<MeasureTool, number> = { distance: 2, angle: 3, radius: 3, point: 1, quick: 0 };
 
 interface Item {
   data: Measurement;
@@ -232,6 +232,8 @@ export class MeasureController {
       }
       case 'point':
         return { id, tool, points };
+      case 'quick':
+        return null; // 快速测量不直接产生结果，点击时转成距离测量
     }
   }
 
@@ -246,6 +248,8 @@ export class MeasureController {
         return `R ${f.length(m.radius ?? 0)} · Ø ${f.length((m.radius ?? 0) * 2)}`;
       case 'point':
         return f.point(m.points[0]);
+      case 'quick':
+        return '';
     }
   }
 

@@ -37,6 +37,11 @@ export interface DocMesh {
    * 三角网格上这里没有折角，按法线找不出来；只有 STEP / IGES 这种带 B-rep 面信息的格式才有。
    */
   tangentEdges?: Float32Array;
+  /**
+   * 折边（每两个点一段）：CAD 模型里真正有折角的边。有它时用它代替按三角形折角找的边，
+   * 否则曲面三角化的折角会在光滑曲面上画出锯齿状的假边线。
+   */
+  sharpEdges?: Float32Array;
 }
 
 /** 线段集合（每两个点一段），用于 DXF / DWG 图纸 */
@@ -74,6 +79,8 @@ export interface DocNode {
   part?: boolean;
   hidden?: boolean;
   props?: Record<string, string>;
+  /** 图层颜色（#rrggbb）；'auto' 表示 CAD 的 7 号色（亮底黑、暗底白） */
+  color?: string;
 }
 
 export interface ModelDoc {
@@ -195,6 +202,7 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     if (m.groups.length > 1) m.groups.forEach((gr, i) => g.addGroup(gr.start, gr.count, i));
     if (m.tangentEdges?.length) g.userData.slTangentEdges = m.tangentEdges;
+    if (m.sharpEdges) g.userData.slSharpEdges = m.sharpEdges;
     g.computeBoundingBox();
     g.computeBoundingSphere();
     return g;
@@ -221,6 +229,7 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     if (n.part) o.userData.slPart = true;
     if (n.nameKey) o.userData.slNameKey = n.nameKey;
     if (n.props && Object.keys(n.props).length) o.userData.slProps = n.props;
+    if (n.color) o.userData.slColor = n.color;
   };
 
   const build = (n: DocNode): THREE.Object3D => {

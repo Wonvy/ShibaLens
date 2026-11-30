@@ -25,9 +25,21 @@ export interface LibraryFile {
   size: number;
 }
 
+/** 在本机找到的其他软件的材质 / 贴图文件夹 */
+export interface DetectedFolder {
+  /** 软件名，例如 KeyShot、SketchUp、Blender */
+  app: string;
+  kind: 'materials' | 'textures' | 'assets';
+  path: string;
+}
+
 export interface LibraryStore {
   /** 能否直接引用文件夹（不复制文件） */
   readonly canReference: boolean;
+  /** 自动查找本机软件的材质库（只有桌面版能做） */
+  detect?(): Promise<DetectedFolder[]>;
+  /** 按路径直接添加（桌面版，配合 detect 使用） */
+  addPath?(path: string, name?: string): Promise<MaterialLibrary | null>;
   list(): Promise<MaterialLibrary[]>;
   /** 选择一个文件夹加入材质库；用户取消时返回 null */
   add(): Promise<MaterialLibrary | null>;
@@ -44,7 +56,7 @@ export interface LibraryStore {
 }
 
 /** 材质库里我们关心的文件：材质定义 + 浏览器能解码的贴图 */
-export const LIBRARY_EXTENSIONS = ['mtl', 'mtlx', 'kmp', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'];
+export const LIBRARY_EXTENSIONS = ['mtl', 'mtlx', 'kmp', 'skm', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'];
 const MAX_FILES = 20_000;
 const MAX_COPY_BYTES = 600 * 1024 * 1024;
 
@@ -117,6 +129,7 @@ function pickFolderAsFiles(): Promise<File[]> {
 
 export interface DesktopLibraryAccess {
   pickFolder(): Promise<string | null>;
+  detect?(): Promise<DetectedFolder[]>;
   walk(root: string): Promise<LibraryFile[]>;
   readFile(absolutePath: string): Promise<Uint8Array>;
 }
@@ -131,6 +144,16 @@ export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore
 
   const store: LibraryStore = {
     canReference,
+    detect: desktop?.detect,
+    addPath: desktop
+      ? async (path, name) => {
+          const existing = (await getAll<StoredLibrary>(STORES.libraries)).find((l) => l.path === path);
+          if (existing) return null;
+          const lib: StoredLibrary = { id: newId(), name: name ?? path.split(/[\\/]/).filter(Boolean).pop() ?? path, kind: 'reference', path, addedAt: Date.now() };
+          await putOne(STORES.libraries, lib);
+          return lib;
+        }
+      : undefined,
 
     async list() {
       try {

@@ -2,7 +2,8 @@
  * 桌面端（Tauri）的平台实现：原生打开/保存对话框、按路径读文件、文件关联、在线更新。
  * 只在 Tauri 里动态加载，网页版不会打包进首屏。
  */
-import { createLibraryStore, createRecentStore, isLibraryFile, safeLocalStorage, type LibraryFile, type Platform } from '@shibalens/platform';
+import { createLibraryStore, createRecentStore, isLibraryFile, safeLocalStorage, type DetectedFolder, type LibraryFile, type Platform } from '@shibalens/platform';
+import { documentDir, homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
@@ -35,6 +36,79 @@ async function walkFolder(root: string): Promise<LibraryFile[]> {
   return out;
 }
 
+/**
+ * 常见软件的材质 / 贴图文件夹（* 匹配版本号，例如 SketchUp 2024、KeyShot 11、KeyShot Studio）。
+ * 每一段都按不区分大小写匹配，不同版本的目录名大小写不一样。
+ */
+function materialFolderPatterns(home: string, docs: string): { app: string; kind: DetectedFolder['kind']; pattern: string }[] {
+  const ua = navigator.userAgent;
+  if (/Windows/i.test(ua)) {
+    return [
+      { app: 'KeyShot', kind: 'materials', pattern: `${docs}\\KeyShot*\\Materials` },
+      { app: 'KeyShot', kind: 'textures', pattern: `${docs}\\KeyShot*\\Textures` },
+      { app: 'KeyShot', kind: 'materials', pattern: 'C:\\Users\\Public\\Documents\\KeyShot*\\Materials' },
+      { app: 'KeyShot', kind: 'textures', pattern: 'C:\\Users\\Public\\Documents\\KeyShot*\\Textures' },
+      { app: 'SketchUp', kind: 'materials', pattern: 'C:\\ProgramData\\SketchUp\\SketchUp*\\SketchUp\\Materials' },
+      { app: 'SketchUp', kind: 'materials', pattern: `${home}\\AppData\\Roaming\\SketchUp\\SketchUp*\\SketchUp\\Materials` },
+      { app: 'Blender', kind: 'assets', pattern: `${docs}\\Blender\\Assets` },
+      { app: 'Blender', kind: 'assets', pattern: 'C:\\Program Files\\Blender Foundation\\Blender*\\*\\datafiles\\assets' },
+    ];
+  }
+  if (/Mac/i.test(ua)) {
+    return [
+      { app: 'KeyShot', kind: 'materials', pattern: '/Library/Application Support/KeyShot*/Materials' },
+      { app: 'KeyShot', kind: 'textures', pattern: '/Library/Application Support/KeyShot*/Textures' },
+      { app: 'KeyShot', kind: 'materials', pattern: `${home}/Library/Application Support/KeyShot*/Materials` },
+      { app: 'KeyShot', kind: 'textures', pattern: `${home}/Library/Application Support/KeyShot*/Textures` },
+      { app: 'KeyShot', kind: 'materials', pattern: `${docs}/KeyShot*/Materials` },
+      { app: 'SketchUp', kind: 'materials', pattern: '/Applications/SketchUp*/SketchUp.app/Contents/Resources/Content/Materials' },
+      { app: 'SketchUp', kind: 'materials', pattern: `${home}/Library/Application Support/SketchUp*/SketchUp/Materials` },
+      { app: 'Blender', kind: 'assets', pattern: `${docs}/Blender/Assets` },
+      { app: 'Blender', kind: 'assets', pattern: '/Applications/Blender*.app/Contents/Resources/*/datafiles/assets' },
+    ];
+  }
+  return [{ app: 'Blender', kind: 'assets', pattern: `${docs}/Blender/Assets` }];
+}
+
+/** 展开带 * 的路径：逐级列目录，按段匹配（不区分大小写） */
+async function expandPattern(pattern: string): Promise<string[]> {
+  const sep = pattern.includes('\\') ? '\\' : '/';
+  const parts = pattern.split(sep);
+  let current = [parts[0] === '' ? sep : `${parts[0]}${sep}`];
+  for (const part of parts.slice(1)) {
+    if (!part) continue;
+    const re = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i');
+    const next: string[] = [];
+    for (const dir of current) {
+      let entries: Awaited<ReturnType<typeof readDir>>;
+      try {
+        entries = await readDir(dir);
+      } catch {
+        continue;
+      }
+      for (const e of entries) if (e.isDirectory && re.test(e.name)) next.push(dir.endsWith(sep) ? `${dir}${e.name}` : `${dir}${sep}${e.name}`);
+    }
+    current = next.slice(0, 20);
+    if (!current.length) break;
+  }
+  return current;
+}
+
+async function detectMaterialFolders(): Promise<DetectedFolder[]> {
+  const strip = (p: string) => p.replace(/[\\/]+$/, '');
+  const [home, docs] = await Promise.all([homeDir().then(strip), documentDir().then(strip)]);
+  const found: DetectedFolder[] = [];
+  const seen = new Set<string>();
+  for (const c of materialFolderPatterns(home, docs)) {
+    for (const path of await expandPattern(c.pattern)) {
+      if (seen.has(path.toLowerCase())) continue;
+      seen.add(path.toLowerCase());
+      found.push({ app: c.app, kind: c.kind, path });
+    }
+  }
+  return found;
+}
+
 export function createTauriPlatform(): Platform {
   /** 从磁盘读进来的文件记住路径，「最近打开」只存路径不存内容 */
   const paths = new WeakMap<File, string>();
@@ -49,6 +123,18 @@ export function createTauriPlatform(): Platform {
     );
 
   let pending: Update | null = null;
+  let downloaded = false;
+  const progress = (onProgress?: (ratio: number | null) => void) => {
+    let total = 0;
+    let received = 0;
+    return (ev: Parameters<NonNullable<Parameters<Update['download']>[0]>>[0]) => {
+      if (ev.event === 'Started') total = ev.data.contentLength ?? 0;
+      else if (ev.event === 'Progress') {
+        received += ev.data.chunkLength;
+        onProgress?.(total ? received / total : null);
+      }
+    };
+  };
 
   return {
     kind: 'desktop',
@@ -80,25 +166,26 @@ export function createTauriPlatform(): Platform {
       },
       walk: walkFolder,
       readFile: (p) => readFile(p),
+      detect: detectMaterialFolders,
     }),
 
     updater: {
       async check() {
         pending = await check();
+        downloaded = false;
         return pending ? { version: pending.version, notes: pending.body, date: pending.date } : null;
       },
+      async download(onProgress) {
+        const update = pending ?? (pending = await check());
+        if (!update || downloaded) return;
+        await update.download(progress(onProgress));
+        downloaded = true;
+      },
       async install(onProgress) {
-        const update = pending ?? (await check());
+        const update = pending ?? (pending = await check());
         if (!update) return;
-        let total = 0;
-        let received = 0;
-        await update.downloadAndInstall((ev) => {
-          if (ev.event === 'Started') total = ev.data.contentLength ?? 0;
-          else if (ev.event === 'Progress') {
-            received += ev.data.chunkLength;
-            onProgress?.(total ? received / total : null);
-          }
-        });
+        if (downloaded) await update.install();
+        else await update.downloadAndInstall(progress(onProgress));
         await relaunch();
       },
     },
