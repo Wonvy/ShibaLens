@@ -83,12 +83,16 @@ type PermissionHandle = FileSystemDirectoryHandle & {
 async function walkHandle(dir: FileSystemDirectoryHandle): Promise<{ path: string; handle: FileSystemFileHandle }[]> {
   const out: { path: string; handle: FileSystemFileHandle }[] = [];
   const visit = async (d: FileSystemDirectoryHandle, prefix: string) => {
-    for await (const entry of (d as PermissionHandle).values()) {
-      if (out.length >= MAX_FILES) return;
-      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === 'directory') await visit(entry as FileSystemDirectoryHandle, path);
-      else if (isLibraryFile(entry.name)) out.push({ path, handle: entry as FileSystemFileHandle });
+    try {
+      for await (const entry of (d as PermissionHandle).values()) {
+        if (out.length >= MAX_FILES) return;
+        if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.kind === 'directory') await visit(entry as FileSystemDirectoryHandle, path);
+        else if (isLibraryFile(entry.name)) out.push({ path, handle: entry as FileSystemFileHandle });
+      }
+    } catch {
+      /* 没有权限或无法读取的子文件夹跳过 */
     }
   };
   await visit(dir, '');
@@ -134,9 +138,25 @@ export interface DesktopLibraryAccess {
   readFile(absolutePath: string): Promise<Uint8Array>;
 }
 
+const DESKTOP_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  mtl: 'text/plain',
+  mtlx: 'application/xml',
+  kmp: 'application/zip',
+  skm: 'application/zip',
+};
+
 export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore {
-  const fsAccess = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+  const fsAccess = typeof window !== 'undefined' && window.isSecureContext && 'showDirectoryPicker' in window;
   const canReference = !!desktop || fsAccess;
+  /** 目录句柄内存缓存（某些环境里 IndexedDB 无法存储句柄） */
+  const dirHandleCache = new Map<string, FileSystemDirectoryHandle>();
   /** 文件句柄缓存：同一次会话里不用每次都从根目录找 */
   const handleCache = new Map<string, Map<string, FileSystemFileHandle>>();
 
@@ -174,37 +194,48 @@ export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore
       }
       if (fsAccess) {
         try {
-          const picker = (window as unknown as { showDirectoryPicker: (o: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
-          const handle = await picker({ id: 'shibalens-materials', mode: 'read' });
+          const win = window as unknown as { showDirectoryPicker: (o: object) => Promise<FileSystemDirectoryHandle> };
+          const handle = await win.showDirectoryPicker({ id: 'shibalens-materials', mode: 'read' });
           const lib: StoredLibrary = { id: newId(), name: handle.name, kind: 'reference', addedAt: Date.now(), handle };
-          await putOne(STORES.libraries, lib);
+          dirHandleCache.set(lib.id, handle);
+          try {
+            await putOne(STORES.libraries, lib);
+          } catch {
+            const { handle: _h, ...meta } = lib;
+            await putOne(STORES.libraries, meta);
+          }
           const { handle: _h, ...meta } = lib;
           return meta;
-        } catch {
-          return null; // 用户取消
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return null; // 用户取消
+          // 受限环境（iframe / WebView / 策略限制）调用 showDirectoryPicker 失败时，降级为导入副本
         }
       }
       // 只能导入副本
-      const files = (await pickFolderAsFiles()).filter((f) => isLibraryFile(f.name)).slice(0, MAX_FILES);
-      if (!files.length) return null;
+      const raw = await pickFolderAsFiles();
+      if (!raw.length) return null;
+      const rootName = (raw[0] as File & { webkitRelativePath?: string }).webkitRelativePath?.split('/')[0] || 'Materials';
+      const files = raw.filter((f) => isLibraryFile(f.name)).slice(0, MAX_FILES);
       const id = newId();
-      const rootName = (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath?.split('/')[0] || 'Materials';
       let bytes = 0;
-      const db = await openDb();
-      const tx = db.transaction(STORES.libraryFiles, 'readwrite');
-      for (const f of files) {
-        if (bytes + f.size > MAX_COPY_BYTES) break;
-        bytes += f.size;
-        const rel = ((f as File & { webkitRelativePath?: string }).webkitRelativePath ?? f.name).split('/').slice(1).join('/') || f.name;
-        tx.objectStore(STORES.libraryFiles).put({ id: `${id}|${rel}`, file: f });
+      if (files.length) {
+        const db = await openDb();
+        const tx = db.transaction(STORES.libraryFiles, 'readwrite');
+        for (const f of files) {
+          if (bytes + f.size > MAX_COPY_BYTES) break;
+          bytes += f.size;
+          const rel = ((f as File & { webkitRelativePath?: string }).webkitRelativePath ?? f.name).split('/').slice(1).join('/') || f.name;
+          tx.objectStore(STORES.libraryFiles).put({ id: `${id}|${rel}`, file: f });
+        }
+        await done(tx);
       }
-      await done(tx);
       const lib: StoredLibrary = { id, name: rootName, kind: 'copy', addedAt: Date.now(), bytes };
       await putOne(STORES.libraries, lib);
       return lib;
     },
 
     async remove(id) {
+      dirHandleCache.delete(id);
       handleCache.delete(id);
       const db = await openDb();
       // 引用的库只删记录，不碰原文件夹；副本把复制的文件一起删掉
@@ -225,15 +256,17 @@ export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore
       const lib = await get(id);
       if (!lib) return false;
       if (lib.kind === 'copy' || lib.path) return true;
-      const h = lib.handle as PermissionHandle | undefined;
+      const h = (lib.handle ?? dirHandleCache.get(id)) as PermissionHandle | undefined;
       if (!h?.queryPermission) return !!h;
       return (await h.queryPermission({ mode: 'read' })) === 'granted';
     },
 
     async requestAccess(id) {
       const lib = await get(id);
-      const h = lib?.handle as PermissionHandle | undefined;
-      if (!h) return !!lib;
+      if (!lib) return false;
+      if (lib.kind === 'copy' || lib.path) return true;
+      const h = (lib.handle ?? dirHandleCache.get(id)) as PermissionHandle | undefined;
+      if (!h) return false;
       if (!h.requestPermission) return true;
       return (await h.requestPermission({ mode: 'read' })) === 'granted';
     },
@@ -242,11 +275,11 @@ export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore
       const lib = await get(id);
       if (!lib) return [];
       if (lib.path && desktop) return desktop.walk(lib.path);
-      if (lib.handle) {
-        const entries = await walkHandle(lib.handle);
+      const handle = lib.handle ?? dirHandleCache.get(id);
+      if (handle) {
+        const entries = await walkHandle(handle);
         handleCache.set(id, new Map(entries.map((e) => [e.path, e.handle])));
-        const sized = await Promise.all(entries.map(async (e) => ({ path: e.path, size: (await e.handle.getFile()).size })));
-        return sized;
+        return entries.map((e) => ({ path: e.path, size: 0 }));
       }
       const db = await openDb();
       const all = await request(db.transaction(STORES.libraryFiles, 'readonly').objectStore(STORES.libraryFiles).getAll() as IDBRequest<{ id: string; file: File }[]>);
@@ -260,10 +293,12 @@ export function createLibraryStore(desktop?: DesktopLibraryAccess): LibraryStore
         if (lib.path && desktop) {
           const sep = lib.path.includes('\\') ? '\\' : '/';
           const data = await desktop.readFile(`${lib.path.replace(/[\\/]+$/, '')}${sep}${path.split('/').join(sep)}`);
-          return new Blob([data as Uint8Array<ArrayBuffer>]);
+          const ext = path.split('.').pop()?.toLowerCase() ?? '';
+          return new Blob([data as Uint8Array<ArrayBuffer>], { type: DESKTOP_MIME[ext] ?? '' });
         }
-        if (lib.handle) {
-          const fh = handleCache.get(id)?.get(path) ?? (await resolveHandle(lib.handle, path));
+        const handle = lib.handle ?? dirHandleCache.get(id);
+        if (handle) {
+          const fh = handleCache.get(id)?.get(path) ?? (await resolveHandle(handle, path));
           return fh ? await fh.getFile() : null;
         }
         const row = await getOne<{ file: File }>(STORES.libraryFiles, `${id}|${path}`);

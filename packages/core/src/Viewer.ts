@@ -7,7 +7,7 @@ import { analyzeParts, type PartFrame } from './parts';
 import { PartThumbnails } from './partpreview';
 import { TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
-import { applyLibraryTextures, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
+import { applyLibraryTextures, clearLibraryTextureCache, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
 import { QuickMeasure, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
@@ -1233,10 +1233,21 @@ export class Viewer {
     return def;
   }
 
+  /** 读取已缓存的材质球缩略图（同步，不触发渲染） */
+  peekMaterialThumbnail(def: MaterialDef): string | null {
+    return this.preview?.peek(def) ?? null;
+  }
+
   /** 材质球缩略图（data URL）；带材质库贴图的会先加载贴图 */
   materialThumbnail(def: MaterialDef): Promise<string> {
     this.preview ??= new MaterialPreview();
     return this.preview.thumbnailAsync(def, this.textureResolver);
+  }
+
+  /** 清理材质库贴图和缩略图缓存（重新授权或重扫后用） */
+  clearMaterialCaches(libraryId?: string): void {
+    clearLibraryTextureCache(libraryId);
+    this.preview?.clearCache(libraryId);
   }
 
   // ───────────────────────── 环境与渲染 ─────────────────────────

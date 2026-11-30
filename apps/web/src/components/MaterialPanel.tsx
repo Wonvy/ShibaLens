@@ -1,5 +1,5 @@
-import { CircleHelp, Download, FolderPlus, KeyRound, Pencil, RefreshCw, RotateCcw, Save, ScanSearch, Search, Trash, Upload } from 'lucide-react';
-import { hasTextures, PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern } from '@shibalens/core';
+import { Bookmark, ChevronDown, CircleHelp, Download, Folder, FolderPlus, KeyRound, Palette, Pencil, RefreshCw, RotateCcw, Save, ScanSearch, Search, Trash, Upload, X } from 'lucide-react';
+import { hasTextures, PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern, type TreeNode } from '@shibalens/core';
 import { getPlatform, type DetectedFolder } from '@shibalens/platform';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -9,11 +9,10 @@ import {
   applyMaterialToSelection,
   exportMaterials,
   getSelectedMaterial,
-  getViewer,
   grantLibraryAccess,
   importMaterials,
   MATERIAL_MIME,
-  materialThumbnail,
+  peekMaterialThumbnail,
   refreshLibraries,
   removeCustomMaterial,
   removeLibrary,
@@ -23,10 +22,11 @@ import {
   saveCustomMaterial,
   updateSelectedMaterial,
 } from '../actions';
+import { nextPaint, renderThumbnailQueued } from '../materials/thumbQueue';
 import type { MessageKey, TFunction } from '../i18n';
-import { useStore, useT } from '../store';
+import { setState, useStore, useT } from '../store';
 import { nodeLabel } from './ModelTree';
-import { cls, IconButton, Segmented, SliderField } from './ui';
+import { cls, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented, SliderField } from './ui';
 
 type Filter = 'all' | Exclude<MaterialCategory, 'custom' | 'library'>;
 const FILTERS: Filter[] = ['all', 'metal', 'plastic', 'glass', 'paint', 'other'];
@@ -40,26 +40,43 @@ export function materialName(def: MaterialDef, t: TFunction): string {
   return def.name || (def.nameKey ? t(def.nameKey as never) : def.id);
 }
 
+function findTreeNode(node: TreeNode | null, id: number): TreeNode | null {
+  if (!node) return null;
+  if (node.id === id) return node;
+  for (const c of node.children) {
+    const hit = findTreeNode(c, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function useThumbnail(def: MaterialDef | null): string {
-  const [thumb, setThumb] = useState('');
+  const [thumb, setThumb] = useState(() => (def ? peekMaterialThumbnail(def) ?? '' : ''));
   useEffect(() => {
-    if (!def) return;
-    let alive = true;
-    // 缩略图渲染有一点开销，放到下一帧再做
-    const id = requestAnimationFrame(() => {
-      void materialThumbnail(def).then((url) => alive && setThumb(url));
+    if (!def) {
+      setThumb('');
+      return;
+    }
+    const cached = peekMaterialThumbnail(def);
+    if (cached) {
+      setThumb(cached);
+      return;
+    }
+    setThumb('');
+    const controller = new AbortController();
+    void nextPaint().then(() => {
+      if (controller.signal.aborted) return;
+      return renderThumbnailQueued(def, controller.signal).then((url) => {
+        if (!controller.signal.aborted && url) setThumb(url);
+      });
     });
-    return () => {
-      alive = false;
-      cancelAnimationFrame(id);
-    };
+    return () => controller.abort();
   }, [def]);
   return thumb;
 }
 
-function MaterialTile({ def, t, active, onRemove, onRename }: { def: MaterialDef; t: TFunction; active: boolean; onRemove?: () => void; onRename?: () => void }) {
+function MaterialTile({ def, thumb, loading, t, active, onRemove, onRename }: { def: MaterialDef; thumb: string; loading?: boolean; t: TFunction; active: boolean; onRemove?: () => void; onRename?: () => void }) {
   const name = materialName(def, t);
-  const thumb = useThumbnail(def);
   return (
     <div
       className={cls('mat-tile', active && 'active')}
@@ -71,7 +88,7 @@ function MaterialTile({ def, t, active, onRemove, onRename }: { def: MaterialDef
       }}
       onClick={() => applyMaterialToSelection(def)}
     >
-      <span className="mat-thumb">{thumb && <img src={thumb} alt="" draggable={false} />}</span>
+      <span className={cls('mat-thumb', !thumb && loading && 'loading')}>{thumb && <img src={thumb} alt="" draggable={false} />}</span>
       <span className="mat-name">{name}</span>
       {def.source?.approximate && <span className="mat-flag">{t('lib.approximate')}</span>}
       {(onRemove || onRename) && (
@@ -182,16 +199,66 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
   );
 }
 
-function MaterialGrid({ list, t, activeId, onRemove, onRename }: { list: MaterialDef[]; t: TFunction; activeId?: string; onRemove?: (m: MaterialDef) => void; onRename?: (m: MaterialDef) => void }) {
+function MaterialGrid({ list, t, activeId, canLoad = true, onRemove, onRename }: { list: MaterialDef[]; t: TFunction; activeId?: string; canLoad?: boolean; onRemove?: (m: MaterialDef) => void; onRename?: (m: MaterialDef) => void }) {
   const [limit, setLimit] = useState(PAGE);
   useEffect(() => setLimit(PAGE), [list]);
+  const visible = useMemo(() => list.slice(0, limit), [list, limit]);
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+
+  useEffect(() => {
+    const initial: Record<string, string> = {};
+    const missing: MaterialDef[] = [];
+    for (const m of visible) {
+      const hit = peekMaterialThumbnail(m);
+      if (hit) initial[m.id] = hit;
+      else missing.push(m);
+    }
+    setThumbs(initial);
+    if (!canLoad || !missing.length) {
+      setProgress(null);
+      return;
+    }
+    const total = visible.length;
+    let doneCount = total - missing.length;
+    setProgress({ done: doneCount, total });
+    const controller = new AbortController();
+    void (async () => {
+      await nextPaint();
+      for (const m of missing) {
+        if (controller.signal.aborted) return;
+        const url = await renderThumbnailQueued(m, controller.signal);
+        if (controller.signal.aborted) return;
+        doneCount++;
+        setThumbs((prev) => (url ? { ...prev, [m.id]: url } : prev));
+        setProgress(doneCount < total ? { done: doneCount, total } : null);
+      }
+      if (!controller.signal.aborted) setProgress(null);
+    })();
+    return () => controller.abort();
+  }, [visible, canLoad]);
+
+  const pct = progress ? Math.round((progress.done / Math.max(progress.total, 1)) * 100) : 100;
+
   return (
     <>
+      {progress && (
+        <div className="mat-loading-bar">
+          <div className="render-progress">
+            <div className="progress">
+              <div style={{ width: `${pct}%` }} />
+            </div>
+            <span>{t('material.loadingThumbs', { done: progress.done, total: progress.total, percent: pct })}</span>
+          </div>
+        </div>
+      )}
       <div className="mat-grid">
-        {list.slice(0, limit).map((m) => (
+        {visible.map((m) => (
           <MaterialTile
             key={m.id}
             def={m}
+            thumb={thumbs[m.id] ?? peekMaterialThumbnail(m) ?? ''}
+            loading={canLoad}
             t={t}
             active={activeId === m.id}
             onRemove={onRemove ? () => onRemove(m) : undefined}
@@ -224,11 +291,10 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
   const s = scan?.stats;
   return (
     <>
-      <div className="lib-head">
-        <div className="lib-title">
-          <b title={lib.path ?? lib.name}>{lib.name}</b>
-          <span className="badge subtle">{lib.kind === 'copy' ? t('lib.kindCopy') : t('lib.kindReference')}</span>
-        </div>
+      <div className="lib-meta-bar">
+        <span className="badge subtle">{lib.kind === 'copy' ? t('lib.kindCopy') : t('lib.kindReference')}</span>
+        {s && <span className="muted lib-meta-count">{t('lib.stats', { count: scan!.materials.length })}</span>}
+        <div className="spacer" />
         <IconButton label={t('lib.rescan')} tipSide="none" className="sm" disabled={scanning !== undefined || !access} onClick={() => void rescanLibrary(id)}>
           <RefreshCw size={14} />
         </IconButton>
@@ -255,7 +321,7 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
       ) : null}
       {s && (
         <p className="hint">
-          {t('lib.stats', { count: scan!.materials.length })} · {t('lib.statsDetail', { mtl: s.mtl, mtlx: s.mtlx, pbr: s.pbr, kmp: s.kmp, skm: s.skm ?? 0 })}
+          {t('lib.statsDetail', { mtl: s.mtl, mtlx: s.mtlx, pbr: s.pbr, kmp: s.kmp, skm: s.skm ?? 0 })}
         </p>
       )}
       {s && s.unsupported > 0 && <p className="hint warn">{t('lib.unsupported', { count: s.unsupported })}</p>}
@@ -272,7 +338,7 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
               </button>
             ))}
           </div>
-          <MaterialGrid list={list} t={t} activeId={activeId} />
+          <MaterialGrid list={list} t={t} activeId={activeId} canLoad={!!access} />
         </>
       )}
       {scan && scan.materials.length === 0 && scanning === undefined && <p className="hint">{t('lib.empty')}</p>}
@@ -296,11 +362,19 @@ const APP_NOTE: Record<string, MessageKey> = {
 
 function DetectedLibraries({ detected, t, onAdded }: { detected: DetectedFolder[] | 'web'; t: TFunction; onAdded: (id: string) => void }) {
   const libraries = useStore((s) => s.libraries);
+  const dismiss = (
+    <IconButton label={t('common.close')} tipSide="none" className="sm" onClick={() => setState({ detectedLibraries: null })}>
+      <X size={13} />
+    </IconButton>
+  );
   if (detected === 'web') {
     const mac = /Mac/i.test(navigator.userAgent);
     return (
       <div className="lib-detected">
-        <p className="hint">{t('lib.detectWeb')}</p>
+        <div className="lib-detected-head">
+          <p className="hint">{t('lib.detectWeb')}</p>
+          {dismiss}
+        </div>
         {COMMON_LOCATIONS.map((l) => (
           <div key={l.app} className="lib-detected-row">
             <b>{l.app}</b>
@@ -310,9 +384,22 @@ function DetectedLibraries({ detected, t, onAdded }: { detected: DetectedFolder[
       </div>
     );
   }
-  if (!detected.length) return <p className="hint lib-detected">{t('lib.detectNone')}</p>;
+  if (!detected.length) {
+    return (
+      <div className="lib-detected">
+        <div className="lib-detected-head">
+          <p className="hint">{t('lib.detectNone')}</p>
+          {dismiss}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="lib-detected">
+      <div className="lib-detected-head">
+        <span className="muted">{t('lib.sourceLocal')}</span>
+        {dismiss}
+      </div>
       {detected.map((f) => {
         const added = libraries.some((l) => l.path === f.path);
         const name = `${f.app} · ${t(`lib.kind_${f.kind}`)}`;
@@ -346,9 +433,12 @@ function DetectedLibraries({ detected, t, onAdded }: { detected: DetectedFolder[
 export function MaterialContent() {
   const t = useT();
   const selection = useStore((s) => s.selection);
+  const tree = useStore((s) => s.tree);
   const materialVersion = useStore((s) => s.materialVersion);
   const custom = useStore((s) => s.customMaterials);
   const libraries = useStore((s) => s.libraries);
+  const libraryAccess = useStore((s) => s.libraryAccess);
+  const libraryScans = useStore((s) => s.libraryScans);
   const [source, setSource] = useState<Source>('presets');
   const [filter, setFilter] = useState<Filter>('all');
 
@@ -358,12 +448,24 @@ export function MaterialContent() {
     if (source !== 'presets' && source !== 'mine' && !libraries.some((l) => l.id === source)) setSource('presets');
   }, [libraries, source]);
 
-  const target = useMemo(() => (selection !== null ? getViewer()?.getObjectInfo(selection) ?? null : null), [selection]);
+  const target = useMemo(() => (selection !== null ? findTreeNode(tree, selection) : null), [tree, selection]);
   const current = useMemo(() => getSelectedMaterial(), [selection, materialVersion]);
   const currentThumb = useThumbnail(current);
-  const presets = PRESET_MATERIALS.filter((m) => filter === 'all' || m.category === filter);
+  const presets = useMemo(() => PRESET_MATERIALS.filter((m) => filter === 'all' || m.category === filter), [filter]);
   const canReference = getPlatform().libraries.canReference;
   const detected = useStore((s) => s.detectedLibraries);
+
+  const activeLib = source !== 'presets' && source !== 'mine' ? libraries.find((l) => l.id === source) : undefined;
+  const SourceIcon = source === 'presets' ? Palette : source === 'mine' ? Bookmark : Folder;
+  const sourceLabel = source === 'presets' ? t('lib.presets') : source === 'mine' ? t('lib.mine') : activeLib?.name ?? '';
+  const sourceCount =
+    source === 'presets'
+      ? PRESET_MATERIALS.length
+      : source === 'mine'
+        ? custom.length
+        : activeLib
+          ? libraryScans[activeLib.id]?.materials.length
+          : undefined;
 
   return (
     <div className="info-body material-body">
@@ -396,34 +498,7 @@ export function MaterialContent() {
       <section>
         <div className="section-head">
           <span>{t('material.library')}</span>
-        </div>
-        <div className="lib-tabs">
-          <button type="button" className={cls('lib-tab', source === 'presets' && 'active')} onClick={() => setSource('presets')}>
-            {t('lib.presets')}
-          </button>
-          <button type="button" className={cls('lib-tab', source === 'mine' && 'active')} onClick={() => setSource('mine')}>
-            {t('lib.mine')}
-            {custom.length > 0 && <span className="tab-count">{custom.length}</span>}
-          </button>
-          {libraries.map((l) => (
-            <button key={l.id} type="button" className={cls('lib-tab', source === l.id && 'active')} onClick={() => setSource(l.id)} title={l.path ?? l.name}>
-              {l.name}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="lib-tab add"
-            title={canReference ? t('lib.addHint') : t('lib.addHintCopy')}
-            onClick={async () => {
-              const id = await addLibrary();
-              if (id) setSource(id);
-            }}
-          >
-            <FolderPlus size={13} />
-            {t('lib.add')}
-          </button>
-        </div>
-        <div className="lib-tools">
+          <div className="spacer" />
           <span className="lib-formats" tabIndex={0}>
             <CircleHelp size={13} />
             {t('lib.formats')}
@@ -437,11 +512,102 @@ export function MaterialContent() {
               <span className="no">{t('lib.fmtNo')}</span>
             </span>
           </span>
-          <button type="button" className="btn ghost sm" onClick={() => void detectLibraries()} disabled={detected === 'searching'}>
-            <ScanSearch size={13} />
-            {detected === 'searching' ? t('lib.detecting') : t('lib.detect')}
-          </button>
         </div>
+
+        <div className="lib-source-row">
+          <Menu
+            className="lib-source-anchor"
+            menuClassName="lib-source-menu"
+            align="start"
+            trigger={({ open, toggle }) => (
+              <button type="button" className={cls('lib-source-trigger', open && 'open')} onClick={toggle}>
+                <SourceIcon size={14} />
+                <span className="lib-source-name">{sourceLabel}</span>
+                {sourceCount !== undefined && <span className="tab-count">{sourceCount}</span>}
+                <ChevronDown size={14} className={cls('lib-source-chevron', open && 'open')} />
+              </button>
+            )}
+          >
+            {(close) => (
+              <>
+                <MenuLabel>{t('lib.sourceBuiltin')}</MenuLabel>
+                <MenuItem
+                  icon={<Palette size={14} />}
+                  label={t('lib.presets')}
+                  hint={String(PRESET_MATERIALS.length)}
+                  checked={source === 'presets'}
+                  onClick={() => {
+                    setSource('presets');
+                    close();
+                  }}
+                />
+                <MenuItem
+                  icon={<Bookmark size={14} />}
+                  label={t('lib.mine')}
+                  hint={custom.length ? String(custom.length) : undefined}
+                  checked={source === 'mine'}
+                  onClick={() => {
+                    setSource('mine');
+                    close();
+                  }}
+                />
+                {libraries.length > 0 && (
+                  <>
+                    <MenuSeparator />
+                    <MenuLabel>{t('lib.sourceLocal')}</MenuLabel>
+                    {libraries.map((l) => {
+                      const cnt = libraryScans[l.id]?.materials.length;
+                      const locked = libraryAccess[l.id] === false;
+                      return (
+                        <MenuItem
+                          key={l.id}
+                          icon={locked ? <KeyRound size={14} /> : <Folder size={14} />}
+                          label={l.name}
+                          hint={cnt !== undefined ? String(cnt) : undefined}
+                          checked={source === l.id}
+                          onClick={() => {
+                            setSource(l.id);
+                            close();
+                          }}
+                        />
+                      );
+                    })}
+                  </>
+                )}
+                <MenuSeparator />
+                <MenuItem
+                  icon={<FolderPlus size={14} />}
+                  label={t('lib.add')}
+                  onClick={async () => {
+                    close();
+                    const id = await addLibrary();
+                    if (id) setSource(id);
+                  }}
+                />
+                <MenuItem
+                  icon={<ScanSearch size={14} />}
+                  label={detected === 'searching' ? t('lib.detecting') : t('lib.detect')}
+                  onClick={() => {
+                    close();
+                    if (detected !== 'searching') void detectLibraries();
+                  }}
+                />
+              </>
+            )}
+          </Menu>
+          <IconButton
+            label={t('lib.add')}
+            tipSide="none"
+            className="sm lib-source-add"
+            onClick={async () => {
+              const id = await addLibrary();
+              if (id) setSource(id);
+            }}
+          >
+            <FolderPlus size={14} />
+          </IconButton>
+        </div>
+
         {detected && detected !== 'searching' && (
           <DetectedLibraries
             detected={detected}

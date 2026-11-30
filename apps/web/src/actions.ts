@@ -12,7 +12,7 @@ import { buildStaticPage, PLAYER_URL } from './export/page';
 import { lineArtToSvg } from './export/svg';
 import { formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
-import { readLibraryTexture, scanLibrary } from './materials/scan';
+import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { reportModel } from './presence';
 import { getShare } from './share';
@@ -842,6 +842,10 @@ function materialLabel(def: MaterialDef): string {
   return def.name || (def.nameKey ? getT()(def.nameKey as never) : def.id);
 }
 
+export function peekMaterialThumbnail(def: MaterialDef): string | null {
+  return viewer?.peekMaterialThumbnail(def) ?? null;
+}
+
 export function materialThumbnail(def: MaterialDef): Promise<string> {
   return viewer?.materialThumbnail(def) ?? Promise.resolve('');
 }
@@ -1154,12 +1158,17 @@ export async function refreshLibraries(): Promise<void> {
 }
 
 export async function addLibrary(): Promise<string | null> {
-  const lib = await getPlatform().libraries.add();
-  if (!lib) return null;
-  await refreshLibraries();
-  toast('success', 'lib.added', { name: lib.name });
-  await rescanLibrary(lib.id);
-  return lib.id;
+  try {
+    const lib = await getPlatform().libraries.add();
+    if (!lib) return null;
+    await refreshLibraries();
+    toast('success', 'lib.added', { name: lib.name });
+    void rescanLibrary(lib.id);
+    return lib.id;
+  } catch (err) {
+    toast('error', 'lib.addFailed', { detail: errorDetail(err) });
+    return null;
+  }
 }
 
 /** 查找本机 KeyShot、SketchUp、Blender 等软件的材质文件夹（只有桌面版能做） */
@@ -1174,26 +1183,33 @@ export async function detectLibraries(): Promise<void> {
     setState({ detectedLibraries: await store.detect() });
   } catch (err) {
     setState({ detectedLibraries: [] });
-    toast('error', 'lib.scanFailed', { detail: err instanceof Error ? err.message : String(err) });
+    toast('error', 'lib.scanFailed', { detail: errorDetail(err) });
   }
 }
 
 export async function addDetectedLibrary(path: string, name: string): Promise<string | null> {
   const store = getPlatform().libraries;
-  const lib = await store.addPath?.(path, name);
-  if (!lib) {
-    toast('info', 'lib.alreadyAdded');
+  try {
+    const lib = await store.addPath?.(path, name);
+    if (!lib) {
+      toast('info', 'lib.alreadyAdded');
+      return null;
+    }
+    await refreshLibraries();
+    toast('success', 'lib.added', { name: lib.name });
+    void rescanLibrary(lib.id);
+    return lib.id;
+  } catch (err) {
+    toast('error', 'lib.addFailed', { detail: errorDetail(err) });
     return null;
   }
-  await refreshLibraries();
-  toast('success', 'lib.added', { name: lib.name });
-  await rescanLibrary(lib.id);
-  return lib.id;
 }
 
 export async function rescanLibrary(id: string): Promise<void> {
   const store = getPlatform().libraries;
   if (getState().libraryScanning[id] !== undefined) return;
+  clearArchiveCache(id);
+  viewer?.clearMaterialCaches(id);
   setState((s) => ({ libraryScanning: { ...s.libraryScanning, [id]: 0 } }));
   try {
     const files = await store.files(id);
@@ -1203,7 +1219,7 @@ export async function rescanLibrary(id: string): Promise<void> {
     await store.setCache(id, result);
     setState((s) => ({ libraryScans: { ...s.libraryScans, [id]: result } }));
   } catch (err) {
-    toast('error', 'lib.scanFailed', { detail: err instanceof Error ? err.message : String(err) });
+    toast('error', 'lib.scanFailed', { detail: errorDetail(err) });
   } finally {
     setState((s) => {
       const next = { ...s.libraryScanning };
@@ -1216,11 +1232,17 @@ export async function rescanLibrary(id: string): Promise<void> {
 /** 网页版刷新后重新授权读取文件夹（必须由点击触发） */
 export async function grantLibraryAccess(id: string): Promise<void> {
   const ok = await getPlatform().libraries.requestAccess(id);
+  if (ok) {
+    clearArchiveCache(id);
+    viewer?.clearMaterialCaches(id);
+  }
   setState((s) => ({ libraryAccess: { ...s.libraryAccess, [id]: ok } }));
   if (ok && !getState().libraryScans[id]) await rescanLibrary(id);
 }
 
 export async function removeLibrary(id: string): Promise<void> {
+  clearArchiveCache(id);
+  viewer?.clearMaterialCaches(id);
   await getPlatform().libraries.remove(id);
   setState((s) => {
     const scans = { ...s.libraryScans };

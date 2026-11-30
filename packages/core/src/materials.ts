@@ -233,7 +233,14 @@ export function createPhysicalMaterial(def: MaterialDef, modelSize: number): THR
 }
 
 export function updatePhysicalMaterial(material: THREE.MeshPhysicalMaterial, def: MaterialDef, modelSize: number): void {
-  material.setValues(paramsOf(def, modelSize));
+  const params = paramsOf(def, modelSize);
+  if (hasTextures(def)) {
+    delete params.map;
+    delete params.roughnessMap;
+    delete params.bumpMap;
+    if (material.alphaMap) delete params.transparent;
+  }
+  material.setValues(params);
   material.needsUpdate = true;
 }
 
@@ -251,6 +258,49 @@ const SLOT_COLOR_SPACE: Record<MaterialTextureSlot, THREE.ColorSpace> = {
   opacity: THREE.NoColorSpace,
 };
 
+async function decodeImageToTexture(blob: Blob, slot: MaterialTextureSlot): Promise<THREE.Texture | null> {
+  const finish = (tex: THREE.Texture) => {
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = SLOT_COLOR_SPACE[slot];
+    tex.anisotropy = 8;
+    tex.needsUpdate = true;
+    return tex;
+  };
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+      const tex = new THREE.Texture(bitmap);
+      tex.flipY = false;
+      return finish(tex);
+    } catch {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        const tex = new THREE.Texture(bitmap);
+        tex.flipY = true;
+        return finish(tex);
+      } catch {
+        /* 继续尝试 HTMLImageElement 解码 */
+      }
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('image decode failed'));
+      el.src = url;
+    });
+    const tex = new THREE.Texture(img);
+    tex.flipY = true;
+    return finish(tex);
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function loadTexture(ref: MaterialTextureRef, slot: MaterialTextureSlot, resolve: TextureResolver): Promise<THREE.Texture | null> {
   const key = `${ref.library}|${ref.path}|${SLOT_COLOR_SPACE[slot]}`;
   let p = textureCache.get(key);
@@ -258,22 +308,30 @@ function loadTexture(ref: MaterialTextureRef, slot: MaterialTextureSlot, resolve
     p = (async () => {
       try {
         const blob = await resolve(ref);
-        if (!blob) return null;
-        const bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
-        const tex = new THREE.Texture(bitmap);
-        tex.flipY = false;
-        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-        tex.colorSpace = SLOT_COLOR_SPACE[slot];
-        tex.anisotropy = 8;
-        tex.needsUpdate = true;
+        if (!blob) {
+          textureCache.delete(key);
+          return null;
+        }
+        const tex = await decodeImageToTexture(blob, slot);
+        if (!tex) textureCache.delete(key);
         return tex;
       } catch {
+        textureCache.delete(key);
         return null;
       }
     })();
     textureCache.set(key, p);
   }
   return p;
+}
+
+export function clearLibraryTextureCache(libraryId?: string): void {
+  const prefix = libraryId ? `${libraryId}|` : null;
+  for (const [key, promise] of Array.from(textureCache.entries())) {
+    if (prefix && !key.startsWith(prefix)) continue;
+    textureCache.delete(key);
+    void promise.then((tex) => tex?.dispose());
+  }
 }
 
 export function hasTextures(def: MaterialDef): boolean {
@@ -290,6 +348,11 @@ export async function applyLibraryTextures(material: THREE.MeshPhysicalMaterial,
   const loaded = await Promise.all(entries.map(async ([slot, ref]) => [slot, ref ? await loadTexture(ref, slot, resolve) : null] as const));
   let any = false;
   const r = repeat / Math.max(def.textureScale ?? 1, 0.01);
+  const assign = (slot: 'map' | 'normalMap' | 'roughnessMap' | 'metalnessMap' | 'aoMap' | 'alphaMap' | 'emissiveMap', tex: THREE.Texture) => {
+    const prev = material[slot];
+    if (prev && prev !== tex) prev.dispose();
+    material[slot] = tex;
+  };
   for (const [slot, base] of loaded) {
     if (!base) continue;
     const tex = base.clone();
@@ -298,26 +361,26 @@ export async function applyLibraryTextures(material: THREE.MeshPhysicalMaterial,
     any = true;
     switch (slot) {
       case 'color':
-        material.map = tex;
+        assign('map', tex);
         break;
       case 'normal':
-        material.normalMap = tex;
+        assign('normalMap', tex);
         break;
       case 'roughness':
-        material.roughnessMap = tex;
+        assign('roughnessMap', tex);
         break;
       case 'metalness':
-        material.metalnessMap = tex;
+        assign('metalnessMap', tex);
         break;
       case 'ao':
-        material.aoMap = tex;
+        assign('aoMap', tex);
         break;
       case 'opacity':
-        material.alphaMap = tex;
+        assign('alphaMap', tex);
         material.transparent = true;
         break;
       case 'emissive':
-        material.emissiveMap = tex;
+        assign('emissiveMap', tex);
         if (material.emissiveIntensity === 0) {
           material.emissive.set('#ffffff');
           material.emissiveIntensity = 1;

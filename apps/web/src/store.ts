@@ -58,6 +58,8 @@ export interface AppState {
   autoUpdate: boolean;
   /** 自动查找到的本机材质库；'web' 表示网页版不能自动查找 */
   detectedLibraries: DetectedFolder[] | 'web' | 'searching' | null;
+  /** 欢迎页隐藏的示例模型文件名 */
+  hiddenSamples: string[];
 
   // 视图
   displayMode: DisplayMode;
@@ -144,6 +146,7 @@ const KEYS = {
   autoUpdate: 'shibalens.autoUpdate',
   tileStack: 'shibalens.tileStack',
   tileLabels: 'shibalens.tileLabels',
+  hiddenSamples: 'shibalens.hiddenSamples',
 } as const;
 
 const storage = getPlatform().storage;
@@ -181,6 +184,7 @@ export const useStore = create<AppState>()(() => ({
   invertWheel: storage.get(KEYS.invertWheel) === '1',
   autoUpdate: storage.get(KEYS.autoUpdate) !== '0',
   detectedLibraries: null,
+  hiddenSamples: readJson<string[]>(KEYS.hiddenSamples, []),
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;
@@ -251,6 +255,7 @@ useStore.subscribe((s, prev) => {
   if (s.autoUpdate !== prev.autoUpdate) storage.set(KEYS.autoUpdate, s.autoUpdate ? '1' : '0');
   if (s.tileStack !== prev.tileStack) storage.set(KEYS.tileStack, s.tileStack ? '1' : '0');
   if (s.tileLabels !== prev.tileLabels) storage.set(KEYS.tileLabels, s.tileLabels ? '1' : '0');
+  if (s.hiddenSamples !== prev.hiddenSamples) storage.set(KEYS.hiddenSamples, JSON.stringify(s.hiddenSamples));
 });
 
 export function useT(): TFunction {

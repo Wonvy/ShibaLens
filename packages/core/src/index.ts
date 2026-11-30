@@ -2,7 +2,7 @@ export { Viewer, DEFAULT_VIEWER_THEME, DEFAULT_RENDER_SETTINGS, DEFAULT_ILLUSTRA
 export type { ViewCube, ViewCubeColors, ViewCubeLabels } from './viewcube';
 export { optimizeLineArt } from './lineart';
 export type { LineArt, LineArtOptimizeOptions, LineArtPath, LineArtView, LineKind } from './lineart';
-export { PRESET_MATERIALS, hasTextures } from './materials';
+export { PRESET_MATERIALS, clearLibraryTextureCache, hasTextures } from './materials';
 export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';
 export { normalizeModel, isPart, isInternal } from './model';

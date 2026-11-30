@@ -44,10 +44,14 @@ export function Menu({
   trigger,
   children,
   align = 'start',
+  className,
+  menuClassName,
 }: {
   trigger: (props: { open: boolean; toggle: () => void }) => ReactNode;
   children: (close: () => void) => ReactNode;
   align?: 'start' | 'end' | 'center';
+  className?: string;
+  menuClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -69,10 +73,10 @@ export function Menu({
   }, [open]);
 
   return (
-    <div className={cls('menu-anchor', open && 'open')} ref={ref}>
+    <div className={cls('menu-anchor', open && 'open', className)} ref={ref}>
       {trigger({ open, toggle: () => setOpen((o) => !o) })}
       {open && (
-        <div className={cls('panel menu', `align-${align}`)} role="menu">
+        <div className={cls('panel menu', `align-${align}`, menuClassName)} role="menu">
           {children(() => setOpen(false))}
         </div>
       )}
