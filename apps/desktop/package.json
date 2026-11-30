@@ -1,6 +1,6 @@
 {
   "name": "@shibalens/desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "ShibaLens 桌面版（Tauri 2）：复用 apps/web 的构建产物",
   "scripts": {
