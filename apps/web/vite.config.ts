@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { sharePlugin } from './share-plugin';
+import { sharePlugin } from './share-plugin.ts';
 
 /**
  * 端口和访问控制都可以用环境变量覆盖：
