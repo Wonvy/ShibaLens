@@ -1,10 +1,12 @@
-import { FolderOpen, ShieldCheck } from 'lucide-react';
+import { FolderOpen, ShieldCheck, Smartphone } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { FORMATS } from '@shibalens/loaders';
-import { openUrl, pickAndOpen } from '../actions';
+import { fetchShareInfo, openUrl, pickAndOpen, type ShareInfo } from '../actions';
 import type { MessageKey } from '../i18n';
-import { useT } from '../store';
+import { setState, useT } from '../store';
 import { Logo } from './icons';
 import { RecentGrid } from './Recent';
+import { QrImage } from './ShareDialog';
 
 const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.cabin', file: 'cabin.skp', format: 'SKP' },
@@ -13,6 +15,33 @@ const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.bracket', file: 'bracket.stl', format: 'STL' },
   { key: 'sample.plate', file: 'plate.dxf', format: 'DXF' },
 ];
+
+/** 在运行服务的电脑上打开时，欢迎页直接给出局域网二维码，手机一扫就能打开 */
+function PhoneQr() {
+  const t = useT();
+  const [info, setInfo] = useState<ShareInfo | null>(null);
+  useEffect(() => {
+    void fetchShareInfo().then(setInfo);
+  }, []);
+  const url = info?.isHost ? info.lan[0] : undefined;
+  if (!url) return null;
+  return (
+    <div className="empty-section phone-qr">
+      <QrImage text={url} size={124} />
+      <div className="phone-qr-text">
+        <div className="section-label with-icon">
+          <Smartphone size={14} />
+          {t('empty.phoneTitle')}
+        </div>
+        <p className="hint">{t('empty.phoneHint')}</p>
+        <code>{url}</code>
+        <button type="button" className="link-btn" onClick={() => setState({ shareOpen: true })}>
+          {t('empty.moreShare')}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function EmptyState() {
   const t = useT();
@@ -32,6 +61,8 @@ export function EmptyState() {
         </button>
 
         <RecentGrid />
+
+        <PhoneQr />
 
         <div className="empty-section">
           <div className="section-label">{t('empty.samples')}</div>

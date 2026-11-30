@@ -1,3 +1,5 @@
+import { done, openDb, request, STORES } from './db';
+
 /**
  * 最近打开的文件。
  *
@@ -30,41 +32,11 @@ export interface RecentStore {
   clear(): Promise<void>;
 }
 
-const DB_NAME = 'shibalens';
-const DB_VERSION = 1;
-const META = 'recent';
-const BLOBS = 'recentFiles';
+const META = STORES.recent;
+const BLOBS = STORES.recentFiles;
 const MAX_ENTRIES = 12;
 const MAX_ENTRY_BYTES = 150 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 400 * 1024 * 1024;
-
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: 'id' });
-      if (!db.objectStoreNames.contains(BLOBS)) db.createObjectStore(BLOBS, { keyPath: 'id' });
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function done(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
-  });
-}
-
-function request<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
 
 /** 同一组文件（名字 + 大小 + 修改时间）算同一条记录 */
 function signature(files: File[], paths?: (string | undefined)[]): string {
@@ -82,8 +54,7 @@ export interface RecentStoreOptions {
 }
 
 export function createRecentStore(options: RecentStoreOptions = {}): RecentStore {
-  let dbPromise: Promise<IDBDatabase> | null = null;
-  const db = () => (dbPromise ??= openDb());
+  const db = openDb;
 
   const all = async (): Promise<RecentEntry[]> => {
     const d = await db();

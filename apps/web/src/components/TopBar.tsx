@@ -20,6 +20,7 @@ import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS, type ThemePref } from '../theme';
 import { DisplayModeIcon, ExplodeIcon, Logo } from './icons';
+import { PresenceBar } from './PresenceBar';
 import { RecentMenu } from './Recent';
 import { IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented } from './ui';
 
@@ -177,6 +178,7 @@ export function TopBar() {
             <div className="divider-v" />
           </>
         )}
+        <PresenceBar />
         {getPlatform().kind === 'web' && (
           <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
             <QrCode size={18} />

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { MaterialDef, MaterialPattern } from './types';
+import type { MaterialDef, MaterialPattern, MaterialTextureRef, MaterialTextureSlot, TextureResolver } from './types';
 
 /**
  * 材质库：预设材质 + 由 MaterialDef 生成 MeshPhysicalMaterial。
@@ -235,4 +235,96 @@ export function createPhysicalMaterial(def: MaterialDef, modelSize: number): THR
 export function updatePhysicalMaterial(material: THREE.MeshPhysicalMaterial, def: MaterialDef, modelSize: number): void {
   material.setValues(paramsOf(def, modelSize));
   material.needsUpdate = true;
+}
+
+// ───────────────────────── 材质库贴图 ─────────────────────────
+
+const textureCache = new Map<string, Promise<THREE.Texture | null>>();
+
+const SLOT_COLOR_SPACE: Record<MaterialTextureSlot, THREE.ColorSpace> = {
+  color: THREE.SRGBColorSpace,
+  emissive: THREE.SRGBColorSpace,
+  normal: THREE.NoColorSpace,
+  roughness: THREE.NoColorSpace,
+  metalness: THREE.NoColorSpace,
+  ao: THREE.NoColorSpace,
+  opacity: THREE.NoColorSpace,
+};
+
+function loadTexture(ref: MaterialTextureRef, slot: MaterialTextureSlot, resolve: TextureResolver): Promise<THREE.Texture | null> {
+  const key = `${ref.library}|${ref.path}|${SLOT_COLOR_SPACE[slot]}`;
+  let p = textureCache.get(key);
+  if (!p) {
+    p = (async () => {
+      try {
+        const blob = await resolve(ref);
+        if (!blob) return null;
+        const bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+        const tex = new THREE.Texture(bitmap);
+        tex.flipY = false;
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = SLOT_COLOR_SPACE[slot];
+        tex.anisotropy = 8;
+        tex.needsUpdate = true;
+        return tex;
+      } catch {
+        return null;
+      }
+    })();
+    textureCache.set(key, p);
+  }
+  return p;
+}
+
+export function hasTextures(def: MaterialDef): boolean {
+  return !!def.textures && Object.values(def.textures).some(Boolean);
+}
+
+/**
+ * 给材质挂上材质库里的贴图（异步）。每个材质用贴图的副本，这样各自的缩放互不影响。
+ * @returns 是否挂上了至少一张贴图
+ */
+export async function applyLibraryTextures(material: THREE.MeshPhysicalMaterial, def: MaterialDef, resolve: TextureResolver, repeat = 1): Promise<boolean> {
+  if (!def.textures) return false;
+  const entries = Object.entries(def.textures) as [MaterialTextureSlot, MaterialTextureRef | undefined][];
+  const loaded = await Promise.all(entries.map(async ([slot, ref]) => [slot, ref ? await loadTexture(ref, slot, resolve) : null] as const));
+  let any = false;
+  const r = repeat / Math.max(def.textureScale ?? 1, 0.01);
+  for (const [slot, base] of loaded) {
+    if (!base) continue;
+    const tex = base.clone();
+    tex.repeat.set(r, r);
+    tex.needsUpdate = true;
+    any = true;
+    switch (slot) {
+      case 'color':
+        material.map = tex;
+        break;
+      case 'normal':
+        material.normalMap = tex;
+        break;
+      case 'roughness':
+        material.roughnessMap = tex;
+        break;
+      case 'metalness':
+        material.metalnessMap = tex;
+        break;
+      case 'ao':
+        material.aoMap = tex;
+        break;
+      case 'opacity':
+        material.alphaMap = tex;
+        material.transparent = true;
+        break;
+      case 'emissive':
+        material.emissiveMap = tex;
+        if (material.emissiveIntensity === 0) {
+          material.emissive.set('#ffffff');
+          material.emissiveIntensity = 1;
+        }
+        break;
+    }
+  }
+  if (any) material.needsUpdate = true;
+  return any;
 }

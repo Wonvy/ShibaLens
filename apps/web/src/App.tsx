@@ -5,12 +5,13 @@ import {
   checkForUpdates,
   DISPLAY_MODES,
   escape,
-  MATERIAL_MIME,
+  fetchShareInfo,
   fitAll,
   hideSelected,
+  isolateSelected,
+  MATERIAL_MIME,
   previewMaterialTarget,
   refreshRecent,
-  isolateSelected,
   mountViewer,
   openFiles,
   openUrl,
@@ -30,7 +31,8 @@ import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Ove
 import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
-import { getState, useStore } from './store';
+import { reportModel, startPresence } from './presence';
+import { getState, setState, useStore } from './store';
 import { onSystemThemeChange } from './theme';
 
 function isTyping(target: EventTarget | null): boolean {
@@ -121,6 +123,26 @@ export function App() {
 
   useEffect(() => mountViewer(viewportRef.current!), []);
   useEffect(() => void refreshRecent(), []);
+
+  // 在线访客：页面由 ShibaLens 服务提供时（局域网 / 外网）连接在线列表，并告诉主机自己在看哪个模型
+  useEffect(() => {
+    let stop: (() => void) | null = null;
+    let unsub: (() => void) | null = null;
+    let cancelled = false;
+    void fetchShareInfo().then((info) => {
+      if (!info || cancelled) return;
+      stop = startPresence((list) => setState({ presence: list }));
+      reportModel(getState().model?.name ?? null);
+      unsub = useStore.subscribe((s, prev) => {
+        if (s.model !== prev.model) reportModel(s.model?.name ?? null);
+      });
+    });
+    return () => {
+      cancelled = true;
+      stop?.();
+      unsub?.();
+    };
+  }, []);
 
   // 桌面版：双击关联文件、拖到程序图标上打开
   useEffect(() => getPlatform().onOpenFiles?.((files) => void openFiles(files)), []);

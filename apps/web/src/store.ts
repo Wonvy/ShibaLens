@@ -2,7 +2,8 @@ import { create } from 'zustand';
 import { useMemo } from 'react';
 import { DEFAULT_RENDER_SETTINGS, type DisplayMode, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
-import { getPlatform, type RecentEntry } from '@shibalens/platform';
+import { getPlatform, type MaterialLibrary, type RecentEntry } from '@shibalens/platform';
+import type { ScanResult } from './materials/scan';
 import { createT, detectLanguage, resolveMessages, type LanguagePack, type MessageKey, type MessageParams, type TFunction } from './i18n';
 import { resolveTheme, type ResolvedTheme, type ThemePref } from './theme';
 
@@ -70,6 +71,16 @@ export interface AppState {
 
   recent: RecentEntry[];
   update: UpdateStatus;
+  /** 引用的材质库 */
+  libraries: MaterialLibrary[];
+  /** 每个材质库的扫描结果 */
+  libraryScans: Record<string, ScanResult | undefined>;
+  /** 每个材质库能否读取（网页版刷新后需要重新授权） */
+  libraryAccess: Record<string, boolean>;
+  /** 正在扫描的材质库和进度 */
+  libraryScanning: Record<string, number | undefined>;
+  /** 在线访客（只有页面由 ShibaLens 服务提供时才有） */
+  presence: import('./presence').PresenceClient[];
 
   // 其他界面状态
   settingsOpen: boolean;
@@ -141,6 +152,11 @@ export const useStore = create<AppState>()(() => ({
 
   recent: [],
   update: { state: 'idle' },
+  presence: [],
+  libraries: [],
+  libraryScans: {},
+  libraryAccess: {},
+  libraryScanning: {},
 
   settingsOpen: false,
   shareOpen: false,

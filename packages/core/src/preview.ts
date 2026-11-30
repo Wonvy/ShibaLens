@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { createEnvironment } from './environments';
-import { createPhysicalMaterial } from './materials';
-import type { MaterialDef } from './types';
+import { applyLibraryTextures, createPhysicalMaterial, hasTextures } from './materials';
+import type { MaterialDef, TextureResolver } from './types';
 
 /**
  * 材质缩略图：用一个独立的小渲染器，在摄影棚光下渲染一个球，输出 data URL。
@@ -39,23 +39,41 @@ export class MaterialPreview {
     this.scene.add(back);
   }
 
+  /** 带材质库贴图的材质：先加载贴图再渲染 */
+  async thumbnailAsync(def: MaterialDef, resolve: TextureResolver | null): Promise<string> {
+    if (!hasTextures(def) || !resolve) return this.thumbnail(def);
+    const key = JSON.stringify({ ...def, id: '', name: '', nameKey: '' });
+    const hit = this.cache.get(key);
+    if (hit) return hit;
+    const material = createPhysicalMaterial(def, 2);
+    await applyLibraryTextures(material, def, resolve, 2);
+    const clones = [material.map, material.normalMap, material.roughnessMap, material.metalnessMap, material.aoMap, material.alphaMap, material.emissiveMap];
+    const url = this.render(key, material);
+    for (const t of clones) t?.dispose();
+    return url;
+  }
+
   thumbnail(def: MaterialDef): string {
     const key = JSON.stringify({ ...def, id: '', name: '', nameKey: '' });
     const hit = this.cache.get(key);
     if (hit) return hit;
+    return this.render(key, createPhysicalMaterial(def, 2), true);
+  }
+
+  private render(key: string, material: THREE.MeshPhysicalMaterial, patternRepeat = false): string {
     if (!this.renderer) {
       this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
       this.renderer.setPixelRatio(1);
       this.renderer.setSize(this.size, this.size, false);
       this.renderer.toneMapping = THREE.NeutralToneMapping;
     }
-    const material = createPhysicalMaterial(def, 2);
-    // 球没有 UV 投影问题，直接用自带 UV；放大一点重复次数，纹理看得更清楚
-    for (const t of [material.map, material.roughnessMap, material.bumpMap]) t?.repeat.set(2, 1);
+    // 程序纹理是共享的：临时放大重复次数，渲染完恢复
+    const shared = patternRepeat ? [material.map, material.roughnessMap, material.bumpMap] : [];
+    for (const t of shared) t?.repeat.set(2, 1);
     this.sphere.material = material;
     this.renderer.render(this.scene, this.camera);
     const url = this.renderer.domElement.toDataURL('image/png');
-    for (const t of [material.map, material.roughnessMap, material.bumpMap]) t?.repeat.set(1, 1);
+    for (const t of shared) t?.repeat.set(1, 1);
     material.dispose();
     this.cache.set(key, url);
     return url;

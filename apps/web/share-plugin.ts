@@ -5,7 +5,10 @@
  * - POST /__shibalens/share/tunnel    {"on": true|false} 开关 cloudflared 临时隧道（trycloudflare.com，免注册）
  * - POST /__shibalens/share/model     上传当前模型（主机本人才能上传），返回可以直接打开它的路径
  * - GET  /__shibalens/shared/<id>/<文件名>   取回上传的模型文件
+ * - GET  /__shibalens/presence?id=&name=  在线列表（SSE 长连接）：谁连着、从哪里连的
+ * - POST /__shibalens/presence/update     {"id","name","model"} 更新自己的名字 / 正在看的模型
  *
+ * 在线列表里的 IP、设备、正在看的模型只发给主机本人；访客之间只能看到名字和头像。
  * 只有从本机直接访问（不经过隧道）的请求才能开关隧道、上传模型。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -29,6 +32,22 @@ interface SharedModel {
   createdAt: number;
 }
 
+interface PresenceClient {
+  id: string;
+  name: string;
+  via: 'host' | 'lan' | 'public';
+  ip: string;
+  userAgent: string;
+  connectedAt: number;
+  model?: string;
+}
+
+interface PresenceConnection {
+  client: PresenceClient;
+  res: ServerResponse;
+  isHost: boolean;
+}
+
 const MAX_SHARED_BYTES = 500 * 1024 * 1024;
 const MAX_SHARED_MODELS = 4;
 
@@ -49,6 +68,21 @@ function isHost(req: IncomingMessage): boolean {
   if (forwarded || host.endsWith('.trycloudflare.com')) return false;
   const addr = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
   return addr === '127.0.0.1' || addr === '::1' || lanAddresses().includes(addr);
+}
+
+/** 访客的真实 IP：经隧道进来的看 Cloudflare 头，其余看连接地址 */
+function clientIp(req: IncomingMessage): string {
+  const cf = req.headers['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf) return cf;
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd) return fwd.split(',')[0].trim();
+  return (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+}
+
+function viaOf(req: IncomingMessage): PresenceClient['via'] {
+  if (isHost(req)) return 'host';
+  const tunneled = req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || String(req.headers.host ?? '').endsWith('.trycloudflare.com');
+  return tunneled ? 'public' : 'lan';
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -79,6 +113,31 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 export function sharePlugin(): Plugin {
   const tunnel: Tunnel = { state: 'off' };
   const shared = new Map<string, SharedModel>();
+  const connections = new Set<PresenceConnection>();
+
+  /** 同一个访客开多个标签页只算一个 */
+  const presenceList = (): PresenceClient[] => {
+    const byId = new Map<string, PresenceClient>();
+    for (const c of connections) {
+      const prev = byId.get(c.client.id);
+      if (!prev || c.client.connectedAt < prev.connectedAt) byId.set(c.client.id, c.client);
+    }
+    return [...byId.values()].sort((a, b) => (a.via === 'host' ? -1 : b.via === 'host' ? 1 : a.connectedAt - b.connectedAt));
+  };
+
+  const broadcastPresence = () => {
+    const full = presenceList();
+    // 主机看到全部细节；访客只看到名字、头像和接入方式
+    const limited = full.map(({ id, name, via, connectedAt }) => ({ id, name, via, connectedAt }));
+    const fullMsg = `event: presence\ndata: ${JSON.stringify(full)}\n\n`;
+    const limitedMsg = `event: presence\ndata: ${JSON.stringify(limited)}\n\n`;
+    for (const c of connections) c.res.write(c.isHost ? fullMsg : limitedMsg);
+  };
+
+  const heartbeat = setInterval(() => {
+    for (const c of connections) c.res.write(': ping\n\n');
+  }, 20_000);
+  heartbeat.unref?.();
 
   const stopTunnel = () => {
     tunnel.process?.kill();
@@ -129,13 +188,56 @@ export function sharePlugin(): Plugin {
       return typeof addr === 'object' && addr ? addr.port : 0;
     };
 
-    server.httpServer?.on('close', stopTunnel);
+    server.httpServer?.on('close', () => {
+      stopTunnel();
+      for (const c of connections) c.res.end();
+      connections.clear();
+    });
     process.once('exit', stopTunnel);
 
     server.middlewares.use(async (req, res, next) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
       const path = url.pathname;
       if (!path.startsWith('/__shibalens/')) return next();
+
+      if (path === '/__shibalens/presence' && req.method === 'GET') {
+        const id = (url.searchParams.get('id') ?? '').slice(0, 64) || randomBytes(6).toString('hex');
+        const name = (url.searchParams.get('name') ?? '').slice(0, 40) || '访客';
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        res.write('retry: 3000\n\n');
+        const conn: PresenceConnection = {
+          isHost: isHost(req),
+          res,
+          client: { id, name, via: viaOf(req), ip: clientIp(req), userAgent: String(req.headers['user-agent'] ?? '').slice(0, 300), connectedAt: Date.now() },
+        };
+        connections.add(conn);
+        broadcastPresence();
+        req.on('close', () => {
+          connections.delete(conn);
+          broadcastPresence();
+        });
+        return;
+      }
+
+      if (path === '/__shibalens/presence/update' && req.method === 'POST') {
+        try {
+          const body = JSON.parse((await readBody(req, 4096)).toString() || '{}') as { id?: string; name?: string; model?: string | null };
+          for (const c of connections) {
+            if (c.client.id !== body.id) continue;
+            if (typeof body.name === 'string' && body.name.trim()) c.client.name = body.name.trim().slice(0, 40);
+            if (body.model !== undefined) c.client.model = body.model ? String(body.model).slice(0, 120) : undefined;
+          }
+          broadcastPresence();
+          return json(res, 200, { ok: true });
+        } catch {
+          return json(res, 400, { error: 'bad request' });
+        }
+      }
 
       if (path === '/__shibalens/share' && req.method === 'GET') {
         const port = portOf();

@@ -5,16 +5,20 @@ import { copyText, fetchShareInfo, setTunnel, shareCurrentModel, type ShareInfo 
 import { setState, toast, useStore, useT } from '../store';
 import { cls, IconButton, Toggle } from './ui';
 
-function QrImage({ text }: { text: string }) {
+export function QrImage({ text, size = 196 }: { text: string; size?: number }) {
   const [src, setSrc] = useState('');
   useEffect(() => {
     let alive = true;
-    QRCode.toDataURL(text, { margin: 1, width: 196, errorCorrectionLevel: 'M' }).then((url) => alive && setSrc(url), () => setSrc(''));
+    QRCode.toDataURL(text, { margin: 1, width: size * 2, errorCorrectionLevel: 'M' }).then((url) => alive && setSrc(url), () => setSrc(''));
     return () => {
       alive = false;
     };
-  }, [text]);
-  return <div className="qr">{src && <img src={src} alt="QR code" width={196} height={196} />}</div>;
+  }, [text, size]);
+  return (
+    <div className="qr" style={{ width: size, height: size }}>
+      {src && <img src={src} alt="QR code" width={size - 16} height={size - 16} />}
+    </div>
+  );
 }
 
 function LinkRow({ url }: { url: string }) {

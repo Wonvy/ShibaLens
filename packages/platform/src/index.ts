@@ -4,10 +4,13 @@
  * UI 和核心只通过这个接口做文件读写、本地存储、最近文件和更新，
  * 网页端用浏览器 API 实现；桌面端（Tauri）在启动时用 setPlatform() 换成自己的实现，上层代码不用改。
  */
+import { createLibraryStore, type LibraryStore } from './libraries';
 import { createRecentStore, type RecentStore } from './recent';
 
 export { createRecentStore } from './recent';
 export type { RecentEntry, RecentStore, RecentStoreOptions } from './recent';
+export { createLibraryStore, isLibraryFile, LIBRARY_EXTENSIONS } from './libraries';
+export type { DesktopLibraryAccess, LibraryFile, LibraryStore, MaterialLibrary } from './libraries';
 
 export interface PickFilesOptions {
   /** 例如 ['.step', '.skp']，为空表示不限 */
@@ -40,6 +43,8 @@ export interface Platform {
   saveFile(fileName: string, data: Blob): Promise<void>;
   readonly storage: KeyValueStorage;
   readonly recent: RecentStore;
+  /** 本地材质库（引用文件夹） */
+  readonly libraries: LibraryStore;
   readonly updater?: Updater;
   /** 应用外部要求打开的文件（桌面端的文件关联、拖到程序图标上） */
   onOpenFiles?(handler: (files: File[]) => void): () => void;
@@ -117,6 +122,7 @@ export const webPlatform: Platform = {
 
   storage: safeLocalStorage,
   recent: createRecentStore(),
+  libraries: createLibraryStore(),
 };
 
 let current: Platform = webPlatform;

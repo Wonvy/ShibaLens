@@ -4,7 +4,7 @@ import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-
 import { Emitter } from './emitter';
 import { ExplodeController } from './explode';
 import { createEnvironment, loadEnvironmentFile } from './environments';
-import { createPhysicalMaterial, ensureBoxUVs, updatePhysicalMaterial } from './materials';
+import { applyLibraryTextures, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
 import { MaterialPreview } from './preview';
 import {
@@ -32,6 +32,7 @@ import type {
   RenderImageOptions,
   RenderMode,
   RenderSettings,
+  TextureResolver,
   MeasureFormatter,
   MeasureTool,
   Measurement,
@@ -161,6 +162,7 @@ export class Viewer {
   private readonly groundMatteMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
   private readonly shadowLight = new THREE.DirectionalLight(0xffffff, 0);
   private preview: MaterialPreview | null = null;
+  private textureResolver: TextureResolver | null = null;
   private pathTracer: PathTracer | null = null;
   private renderMode: RenderMode = 'raster';
   private ptSceneDirty = false;
@@ -655,18 +657,38 @@ export class Viewer {
     return this.radius * 2;
   }
 
+  /** 材质库贴图的读取方式（网页 / 桌面版不同，由 UI 提供） */
+  setTextureResolver(resolver: TextureResolver | null): void {
+    this.textureResolver = resolver;
+  }
+
+  /** 异步挂上材质库贴图，挂好后重新渲染 */
+  private attachTextures(material: THREE.MeshPhysicalMaterial, def: MaterialDef): void {
+    if (!hasTextures(def) || !this.textureResolver) return;
+    void applyLibraryTextures(material, def, this.textureResolver).then((ok) => {
+      if (!ok) return;
+      this.ptMaterialsDirty = true;
+      this.needsRender = true;
+    });
+  }
+
+  private needsUVs(def: MaterialDef): boolean {
+    return (!!def.pattern && def.pattern !== 'none') || hasTextures(def);
+  }
+
   /** 给对象（零件或组件下的所有网格）指定材质；同一次指定共用一个材质实例 */
   assignMaterial(id: number, def: MaterialDef): void {
     const target = this.getObject(id);
     if (!target) return;
     const material = createPhysicalMaterial(def, this.modelSize());
+    this.attachTextures(material, def);
     forEachMesh(target, (mesh) => {
       if (!('slImported' in mesh.userData)) mesh.userData.slImported = mesh.userData.slOrig;
       // 几何体按面分了组（例如 STEP 的分色面）时，用同一个材质填满材质数组，光线追踪按组取材质
       const groups = mesh.geometry.groups.length;
       mesh.userData.slOrig = groups > 1 ? Array.from({ length: groups }, () => material) : material;
       mesh.userData.slMaterialDef = def;
-      if (def.pattern && def.pattern !== 'none') ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
+      if (this.needsUVs(def)) ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
     });
     this.refreshMaterials();
     this.markSceneDirty();
@@ -684,12 +706,13 @@ export class Viewer {
       if (mesh.userData.slMaterialDef && (m as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
         touched.add(m as THREE.MeshPhysicalMaterial);
         mesh.userData.slMaterialDef = def;
-        if (def.pattern && def.pattern !== 'none') ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
+        if (this.needsUVs(def)) ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
       }
     });
     if (!touched.size) return this.assignMaterial(id, def);
     for (const m of touched) {
       updatePhysicalMaterial(m, def, this.modelSize());
+      this.attachTextures(m, def);
       this.xrayCache.get(m)?.dispose();
       this.xrayCache.delete(m);
     }
@@ -723,10 +746,10 @@ export class Viewer {
     return def;
   }
 
-  /** 材质球缩略图（data URL） */
-  materialThumbnail(def: MaterialDef): string {
+  /** 材质球缩略图（data URL）；带材质库贴图的会先加载贴图 */
+  materialThumbnail(def: MaterialDef): Promise<string> {
     this.preview ??= new MaterialPreview();
-    return this.preview.thumbnail(def);
+    return this.preview.thumbnailAsync(def, this.textureResolver);
   }
 
   // ───────────────────────── 环境与渲染 ─────────────────────────

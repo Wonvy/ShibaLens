@@ -7,3 +7,4 @@ apps/desktop/src-tauri/target/
 
 # 本地测试用模型（不提交）
 .test-models/
+apps/web/public/__test__/

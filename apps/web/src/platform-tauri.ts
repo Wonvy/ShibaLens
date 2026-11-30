@@ -2,15 +2,38 @@
  * 桌面端（Tauri）的平台实现：原生打开/保存对话框、按路径读文件、文件关联、在线更新。
  * 只在 Tauri 里动态加载，网页版不会打包进首屏。
  */
-import { createRecentStore, safeLocalStorage, type Platform } from '@shibalens/platform';
+import { createLibraryStore, createRecentStore, isLibraryFile, safeLocalStorage, type LibraryFile, type Platform } from '@shibalens/platform';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { readFile, writeFile } from '@tauri-apps/plugin-fs';
+import { readDir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+
+/** 递归列出材质文件夹里的材质定义和贴图 */
+async function walkFolder(root: string): Promise<LibraryFile[]> {
+  const sep = root.includes('\\') ? '\\' : '/';
+  const out: LibraryFile[] = [];
+  const visit = async (dir: string, prefix: string) => {
+    if (out.length >= 20_000) return;
+    let entries: Awaited<ReturnType<typeof readDir>>;
+    try {
+      entries = await readDir(dir);
+    } catch {
+      return; // 没有权限的子文件夹跳过
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isDirectory) await visit(`${dir}${sep}${e.name}`, rel);
+      else if (e.isFile && isLibraryFile(e.name)) out.push({ path: rel, size: 0 });
+    }
+  };
+  await visit(root.replace(/[\\/]+$/, ''), '');
+  return out;
+}
 
 export function createTauriPlatform(): Platform {
   /** 从磁盘读进来的文件记住路径，「最近打开」只存路径不存内容 */
@@ -50,6 +73,14 @@ export function createTauriPlatform(): Platform {
 
     storage: safeLocalStorage,
     recent: createRecentStore({ pathOf: (f) => paths.get(f), readPaths }),
+    libraries: createLibraryStore({
+      async pickFolder() {
+        const dir = await open({ directory: true, multiple: false });
+        return typeof dir === 'string' ? dir : null;
+      },
+      walk: walkFolder,
+      readFile: (p) => readFile(p),
+    }),
 
     updater: {
       async check() {

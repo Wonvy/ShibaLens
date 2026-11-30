@@ -137,7 +137,20 @@ export interface ViewerEventMap {
 
 // ───────────────────────── 材质与渲染 ─────────────────────────
 
-export type MaterialCategory = 'metal' | 'plastic' | 'glass' | 'paint' | 'other' | 'custom';
+export type MaterialCategory = 'metal' | 'plastic' | 'glass' | 'paint' | 'other' | 'custom' | 'library';
+
+/** 指向材质库里的一张贴图（不保存图片本身，用到时再读） */
+export interface MaterialTextureRef {
+  /** 材质库 id */
+  library: string;
+  /** 库内相对路径；压缩包内的文件写成「包路径!/包内路径」 */
+  path: string;
+}
+
+export type MaterialTextureSlot = 'color' | 'normal' | 'roughness' | 'metalness' | 'ao' | 'opacity' | 'emissive';
+
+/** 读取贴图：由 UI 提供（网页 / 桌面版读取文件的方式不同） */
+export type TextureResolver = (ref: MaterialTextureRef) => Promise<Blob | null>;
 export type MaterialPattern = 'none' | 'brushed' | 'wood' | 'carbon';
 
 /** 可序列化的材质定义（材质库、导入导出都用它） */
@@ -166,6 +179,12 @@ export interface MaterialDef {
   emissive?: string;
   emissiveIntensity?: number;
   pattern?: MaterialPattern;
+  /** 引用的贴图（来自材质库） */
+  textures?: Partial<Record<MaterialTextureSlot, MaterialTextureRef>>;
+  /** 贴图缩放：越大纹理越大（1 = 默认） */
+  textureScale?: number;
+  /** 来自哪个材质库、哪个文件；approximate 表示参数是推测的（例如 KeyShot 材质包） */
+  source?: { library: string; path: string; format: 'mtl' | 'mtlx' | 'pbr' | 'kmp'; approximate?: boolean };
 }
 
 export type EnvironmentPreset = 'neutral' | 'studio' | 'outdoor' | 'dark' | 'sunset';

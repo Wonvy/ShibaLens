@@ -1,15 +1,22 @@
-import { Download, RotateCcw, Save, Trash, Upload } from 'lucide-react';
-import { PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern } from '@shibalens/core';
+import { Download, FolderPlus, KeyRound, Pencil, RefreshCw, RotateCcw, Save, Search, Trash, Upload } from 'lucide-react';
+import { hasTextures, PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern } from '@shibalens/core';
+import { getPlatform } from '@shibalens/platform';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  addLibrary,
   applyMaterialToSelection,
   exportMaterials,
   getSelectedMaterial,
   getViewer,
+  grantLibraryAccess,
   importMaterials,
   MATERIAL_MIME,
   materialThumbnail,
+  refreshLibraries,
   removeCustomMaterial,
+  removeLibrary,
+  renameCustomMaterial,
+  rescanLibrary,
   resetSelectedMaterial,
   saveCustomMaterial,
   updateSelectedMaterial,
@@ -19,22 +26,38 @@ import { useStore, useT } from '../store';
 import { nodeLabel } from './ModelTree';
 import { cls, IconButton, Segmented, SliderField } from './ui';
 
-type Filter = 'all' | MaterialCategory;
-const FILTERS: Filter[] = ['all', 'metal', 'plastic', 'glass', 'paint', 'other', 'custom'];
+type Filter = 'all' | Exclude<MaterialCategory, 'custom' | 'library'>;
+const FILTERS: Filter[] = ['all', 'metal', 'plastic', 'glass', 'paint', 'other'];
 const PATTERNS: MaterialPattern[] = ['none', 'brushed', 'wood', 'carbon'];
+const PAGE = 120;
+
+/** 材质库选择：预设 / 我的材质 / 引用的文件夹 */
+type Source = 'presets' | 'mine' | string;
 
 export function materialName(def: MaterialDef, t: TFunction): string {
   return def.name || (def.nameKey ? t(def.nameKey as never) : def.id);
 }
 
-function MaterialTile({ def, t, active, onRemove }: { def: MaterialDef; t: TFunction; active: boolean; onRemove?: () => void }) {
-  const name = materialName(def, t);
-  // 缩略图渲染有一点开销，交给浏览器空闲时再做
+function useThumbnail(def: MaterialDef | null): string {
   const [thumb, setThumb] = useState('');
   useEffect(() => {
-    const id = requestAnimationFrame(() => setThumb(materialThumbnail(def)));
-    return () => cancelAnimationFrame(id);
+    if (!def) return;
+    let alive = true;
+    // 缩略图渲染有一点开销，放到下一帧再做
+    const id = requestAnimationFrame(() => {
+      void materialThumbnail(def).then((url) => alive && setThumb(url));
+    });
+    return () => {
+      alive = false;
+      cancelAnimationFrame(id);
+    };
   }, [def]);
+  return thumb;
+}
+
+function MaterialTile({ def, t, active, onRemove, onRename }: { def: MaterialDef; t: TFunction; active: boolean; onRemove?: () => void; onRename?: () => void }) {
+  const name = materialName(def, t);
+  const thumb = useThumbnail(def);
   return (
     <div
       className={cls('mat-tile', active && 'active')}
@@ -48,18 +71,35 @@ function MaterialTile({ def, t, active, onRemove }: { def: MaterialDef; t: TFunc
     >
       <span className="mat-thumb">{thumb && <img src={thumb} alt="" draggable={false} />}</span>
       <span className="mat-name">{name}</span>
-      {onRemove && (
-        <button
-          type="button"
-          className="mat-remove"
-          aria-label={t('material.remove')}
-          onClick={(e) => {
-            e.stopPropagation();
-            onRemove();
-          }}
-        >
-          <Trash size={12} />
-        </button>
+      {def.source?.approximate && <span className="mat-flag">{t('lib.approximate')}</span>}
+      {(onRemove || onRename) && (
+        <span className="mat-actions">
+          {onRename && (
+            <button
+              type="button"
+              aria-label={t('lib.rename')}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRename();
+              }}
+            >
+              <Pencil size={11} />
+            </button>
+          )}
+          {onRemove && (
+            <button
+              type="button"
+              className="danger"
+              aria-label={t('material.remove')}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove();
+              }}
+            >
+              <Trash size={11} />
+            </button>
+          )}
+        </span>
       )}
     </div>
   );
@@ -77,6 +117,7 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
   const pct = (v: number) => `${Math.round(v * 100)}%`;
   return (
     <div className="mat-editor">
+      {def.source?.approximate && <p className="hint warn">{t('lib.approximateHint')}</p>}
       <label className="color-field">
         <span className="slider-label">{t('material.color')}</span>
         <input type="color" value={draft.color} onChange={(e) => set({ color: e.target.value })} />
@@ -105,15 +146,22 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
           style={{ ['--fill' as string]: `${((draft.emissive ? draft.emissiveIntensity ?? 1 : 0) / 10) * 100}%` }}
         />
       </div>
-      <div className="setting-row">
-        <span className="slider-label">{t('material.pattern')}</span>
-        <Segmented
-          size="sm"
-          value={draft.pattern ?? 'none'}
-          onChange={(p) => set({ pattern: p })}
-          options={PATTERNS.map((p) => ({ value: p, label: t(`pattern.${p}`) }))}
+      {hasTextures(draft) ? (
+        <SliderField
+          label={t('lib.textureScale')}
+          value={draft.textureScale ?? 1}
+          min={0.1}
+          max={8}
+          step={0.05}
+          format={(v) => `${v.toFixed(2)}×`}
+          onChange={(v) => set({ textureScale: v })}
         />
-      </div>
+      ) : (
+        <div className="setting-row">
+          <span className="slider-label">{t('material.pattern')}</span>
+          <Segmented size="sm" value={draft.pattern ?? 'none'} onChange={(p) => set({ pattern: p })} options={PATTERNS.map((p) => ({ value: p, label: t(`pattern.${p}`) }))} />
+        </div>
+      )}
       <div className="save-row">
         <input className="text-input" value={name} placeholder={t('material.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         <button
@@ -132,17 +180,125 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
   );
 }
 
+function MaterialGrid({ list, t, activeId, onRemove, onRename }: { list: MaterialDef[]; t: TFunction; activeId?: string; onRemove?: (m: MaterialDef) => void; onRename?: (m: MaterialDef) => void }) {
+  const [limit, setLimit] = useState(PAGE);
+  useEffect(() => setLimit(PAGE), [list]);
+  return (
+    <>
+      <div className="mat-grid">
+        {list.slice(0, limit).map((m) => (
+          <MaterialTile
+            key={m.id}
+            def={m}
+            t={t}
+            active={activeId === m.id}
+            onRemove={onRemove ? () => onRemove(m) : undefined}
+            onRename={onRename ? () => onRename(m) : undefined}
+          />
+        ))}
+      </div>
+      {list.length > limit && (
+        <button type="button" className="btn ghost sm show-more" onClick={() => setLimit((l) => l + PAGE)}>
+          {t('lib.showMore', { count: list.length - limit })}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** 一个引用的材质文件夹 */
+function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?: string }) {
+  const lib = useStore((s) => s.libraries.find((l) => l.id === id));
+  const scan = useStore((s) => s.libraryScans[id]);
+  const access = useStore((s) => s.libraryAccess[id]);
+  const scanning = useStore((s) => s.libraryScanning[id]);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Filter>('all');
+  const list = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (scan?.materials ?? []).filter((m) => (filter === 'all' || m.category === filter) && (!q || (m.name ?? '').toLowerCase().includes(q) || (m.source?.path ?? '').toLowerCase().includes(q)));
+  }, [scan, query, filter]);
+  if (!lib) return null;
+  const s = scan?.stats;
+  return (
+    <>
+      <div className="lib-head">
+        <div className="lib-title">
+          <b title={lib.path ?? lib.name}>{lib.name}</b>
+          <span className="badge subtle">{lib.kind === 'copy' ? t('lib.kindCopy') : t('lib.kindReference')}</span>
+        </div>
+        <IconButton label={t('lib.rescan')} tipSide="none" className="sm" disabled={scanning !== undefined || !access} onClick={() => void rescanLibrary(id)}>
+          <RefreshCw size={14} />
+        </IconButton>
+        <IconButton label={`${t('lib.remove')}（${t('lib.removeHint')}）`} tipSide="none" className="sm" onClick={() => void removeLibrary(id)}>
+          <Trash size={14} />
+        </IconButton>
+      </div>
+      {lib.path && <p className="hint path-hint">{lib.path}</p>}
+      {!access ? (
+        <div className="lib-grant">
+          <p className="hint">{t('lib.grantHint')}</p>
+          <button type="button" className="btn primary sm" onClick={() => void grantLibraryAccess(id)}>
+            <KeyRound size={13} />
+            {t('lib.grant')}
+          </button>
+        </div>
+      ) : scanning !== undefined ? (
+        <div className="render-progress">
+          <div className="progress">
+            <div style={{ width: `${Math.round(scanning * 100)}%` }} />
+          </div>
+          <span>{t('lib.scanning', { percent: Math.round(scanning * 100) })}</span>
+        </div>
+      ) : null}
+      {s && (
+        <p className="hint">
+          {t('lib.stats', { count: scan!.materials.length })} · {t('lib.statsDetail', { mtl: s.mtl, mtlx: s.mtlx, pbr: s.pbr, kmp: s.kmp })}
+        </p>
+      )}
+      {s && s.unsupported > 0 && <p className="hint warn">{t('lib.unsupported', { count: s.unsupported })}</p>}
+      {scan && scan.materials.length > 0 && (
+        <>
+          <div className="search lib-search">
+            <Search size={14} />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('lib.search')} spellCheck={false} />
+          </div>
+          <div className="chip-tabs">
+            {FILTERS.map((f) => (
+              <button key={f} type="button" className={cls('chip-tab', filter === f && 'active')} onClick={() => setFilter(f)}>
+                {t(`cat.${f}`)}
+              </button>
+            ))}
+          </div>
+          <MaterialGrid list={list} t={t} activeId={activeId} />
+        </>
+      )}
+      {scan && scan.materials.length === 0 && scanning === undefined && <p className="hint">{t('lib.empty')}</p>}
+    </>
+  );
+}
+
 /** 右侧面板「材质」标签页 */
 export function MaterialContent() {
   const t = useT();
   const selection = useStore((s) => s.selection);
   const materialVersion = useStore((s) => s.materialVersion);
   const custom = useStore((s) => s.customMaterials);
+  const libraries = useStore((s) => s.libraries);
+  const [source, setSource] = useState<Source>('presets');
   const [filter, setFilter] = useState<Filter>('all');
+
+  useEffect(() => void refreshLibraries(), []);
+  // 选中的材质库被移除后回到预设
+  useEffect(() => {
+    if (source !== 'presets' && source !== 'mine' && !libraries.some((l) => l.id === source)) setSource('presets');
+  }, [libraries, source]);
 
   const target = useMemo(() => (selection !== null ? getViewer()?.getObjectInfo(selection) ?? null : null), [selection]);
   const current = useMemo(() => getSelectedMaterial(), [selection, materialVersion]);
-  const list = filter === 'custom' ? custom : PRESET_MATERIALS.filter((m) => filter === 'all' || m.category === filter);
+  const currentThumb = useThumbnail(current);
+  const presets = PRESET_MATERIALS.filter((m) => filter === 'all' || m.category === filter);
+  const canReference = getPlatform().libraries.canReference;
 
   return (
     <div className="info-body material-body">
@@ -159,7 +315,7 @@ export function MaterialContent() {
               )}
             </div>
             <div className="current-mat">
-              {current ? <img src={materialThumbnail(current)} alt="" /> : <span className="mat-thumb empty" />}
+              {current && currentThumb ? <img src={currentThumb} alt="" /> : <span className="mat-thumb empty" />}
               <div>
                 <div className="selection-name">{nodeLabel(target, t)}</div>
                 <div className="muted">{current ? materialName(current, t) : t('material.original')}</div>
@@ -176,34 +332,78 @@ export function MaterialContent() {
         <div className="section-head">
           <span>{t('material.library')}</span>
         </div>
-        <div className="chip-tabs">
-          {FILTERS.map((f) => (
-            <button key={f} type="button" className={cls('chip-tab', filter === f && 'active')} onClick={() => setFilter(f)}>
-              {t(`cat.${f}`)}
+        <div className="lib-tabs">
+          <button type="button" className={cls('lib-tab', source === 'presets' && 'active')} onClick={() => setSource('presets')}>
+            {t('lib.presets')}
+          </button>
+          <button type="button" className={cls('lib-tab', source === 'mine' && 'active')} onClick={() => setSource('mine')}>
+            {t('lib.mine')}
+            {custom.length > 0 && <span className="tab-count">{custom.length}</span>}
+          </button>
+          {libraries.map((l) => (
+            <button key={l.id} type="button" className={cls('lib-tab', source === l.id && 'active')} onClick={() => setSource(l.id)} title={l.path ?? l.name}>
+              {l.name}
             </button>
           ))}
+          <button
+            type="button"
+            className="lib-tab add"
+            title={canReference ? t('lib.addHint') : t('lib.addHintCopy')}
+            onClick={async () => {
+              const id = await addLibrary();
+              if (id) setSource(id);
+            }}
+          >
+            <FolderPlus size={13} />
+            {t('lib.add')}
+          </button>
         </div>
-        {list.length ? (
-          <div className="mat-grid">
-            {list.map((m) => (
-              <MaterialTile key={m.id} def={m} t={t} active={current?.id === m.id} onRemove={filter === 'custom' ? () => removeCustomMaterial(m.id) : undefined} />
-            ))}
-          </div>
-        ) : (
-          <p className="hint">{t('material.emptyCustom')}</p>
+
+        {source === 'presets' && (
+          <>
+            <div className="chip-tabs">
+              {FILTERS.map((f) => (
+                <button key={f} type="button" className={cls('chip-tab', filter === f && 'active')} onClick={() => setFilter(f)}>
+                  {t(`cat.${f}`)}
+                </button>
+              ))}
+            </div>
+            <MaterialGrid list={presets} t={t} activeId={current?.id} />
+          </>
         )}
-        {filter === 'custom' && (
-          <div className="button-row">
-            <button type="button" className="btn sm" onClick={() => void importMaterials()}>
-              <Upload size={13} />
-              {t('material.import')}
-            </button>
-            <button type="button" className="btn sm" disabled={!custom.length} onClick={() => void exportMaterials()}>
-              <Download size={13} />
-              {t('material.export')}
-            </button>
-          </div>
+
+        {source === 'mine' && (
+          <>
+            {custom.length ? (
+              <MaterialGrid
+                list={custom}
+                t={t}
+                activeId={current?.id}
+                onRemove={(m) => removeCustomMaterial(m.id)}
+                onRename={(m) => {
+                  const name = window.prompt(t('lib.rename'), m.name ?? '');
+                  if (name !== null) renameCustomMaterial(m.id, name);
+                }}
+              />
+            ) : (
+              <p className="hint">{t('material.emptyCustom')}</p>
+            )}
+            <div className="button-row">
+              <button type="button" className="btn sm" onClick={() => void importMaterials()}>
+                <Upload size={13} />
+                {t('material.import')}
+              </button>
+              <button type="button" className="btn sm" disabled={!custom.length} onClick={() => void exportMaterials()}>
+                <Download size={13} />
+                {t('material.export')}
+              </button>
+            </div>
+          </>
         )}
+
+        {source !== 'presets' && source !== 'mine' && <LibraryView id={source} t={t} activeId={current?.id} />}
+
+        {source === 'presets' && <p className="hint">{canReference ? t('lib.addHint') : t('lib.addHintCopy')}</p>}
       </section>
     </div>
   );

@@ -6,6 +6,7 @@ import { Viewer, type DisplayMode, type ExplodeMode, type MaterialDef, type Meas
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import { measureFormatter } from './format';
+import { readLibraryTexture, scanLibrary } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { getState, getT, setState, toast, useStore } from './store';
 import { applyTheme, readViewerTheme, resolveTheme, type ThemePref } from './theme';
@@ -30,6 +31,8 @@ export function mountViewer(container: HTMLElement): () => void {
   v.setProjection(s.projection);
   v.setExplodeMode(s.explodeMode);
   v.setRenderSettings(s.renderSettings);
+  // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
+  v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
 
   const updateFormatter = () => {
     const st = getState();
@@ -386,8 +389,8 @@ function materialLabel(def: MaterialDef): string {
   return def.name || (def.nameKey ? getT()(def.nameKey as never) : def.id);
 }
 
-export function materialThumbnail(def: MaterialDef): string {
-  return viewer?.materialThumbnail(def) ?? '';
+export function materialThumbnail(def: MaterialDef): Promise<string> {
+  return viewer?.materialThumbnail(def) ?? Promise.resolve('');
 }
 
 export function getSelectedMaterial(): MaterialDef | null {
@@ -631,4 +634,76 @@ export async function installUpdate(): Promise<void> {
     setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
     toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
   }
+}
+
+export function renameCustomMaterial(id: string, name: string): void {
+  setState((s) => ({ customMaterials: s.customMaterials.map((m) => (m.id === id ? { ...m, name: name.trim() || m.name } : m)) }));
+}
+
+// ───────────────────────── 材质库（引用本地材质文件夹） ─────────────────────────
+
+/** 读取材质库列表、访问权限，以及上次的扫描结果 */
+export async function refreshLibraries(): Promise<void> {
+  const store = getPlatform().libraries;
+  const libraries = await store.list();
+  const access: Record<string, boolean> = {};
+  const scans = { ...getState().libraryScans };
+  for (const lib of libraries) {
+    access[lib.id] = await store.hasAccess(lib.id);
+    scans[lib.id] ??= (await store.getCache<import('./materials/scan').ScanResult>(lib.id)) ?? undefined;
+  }
+  setState({ libraries, libraryAccess: access, libraryScans: scans });
+}
+
+export async function addLibrary(): Promise<string | null> {
+  const lib = await getPlatform().libraries.add();
+  if (!lib) return null;
+  await refreshLibraries();
+  toast('success', 'lib.added', { name: lib.name });
+  await rescanLibrary(lib.id);
+  return lib.id;
+}
+
+export async function rescanLibrary(id: string): Promise<void> {
+  const store = getPlatform().libraries;
+  if (getState().libraryScanning[id] !== undefined) return;
+  setState((s) => ({ libraryScanning: { ...s.libraryScanning, [id]: 0 } }));
+  try {
+    const files = await store.files(id);
+    const result = await scanLibrary(id, files, (path) => store.read(id, path), (r) =>
+      setState((s) => ({ libraryScanning: { ...s.libraryScanning, [id]: r } })),
+    );
+    await store.setCache(id, result);
+    setState((s) => ({ libraryScans: { ...s.libraryScans, [id]: result } }));
+  } catch (err) {
+    toast('error', 'lib.scanFailed', { detail: err instanceof Error ? err.message : String(err) });
+  } finally {
+    setState((s) => {
+      const next = { ...s.libraryScanning };
+      delete next[id];
+      return { libraryScanning: next };
+    });
+  }
+}
+
+/** 网页版刷新后重新授权读取文件夹（必须由点击触发） */
+export async function grantLibraryAccess(id: string): Promise<void> {
+  const ok = await getPlatform().libraries.requestAccess(id);
+  setState((s) => ({ libraryAccess: { ...s.libraryAccess, [id]: ok } }));
+  if (ok && !getState().libraryScans[id]) await rescanLibrary(id);
+}
+
+export async function removeLibrary(id: string): Promise<void> {
+  await getPlatform().libraries.remove(id);
+  setState((s) => {
+    const scans = { ...s.libraryScans };
+    delete scans[id];
+    return { libraryScans: scans };
+  });
+  await refreshLibraries();
+}
+
+export async function renameLibrary(id: string, name: string): Promise<void> {
+  await getPlatform().libraries.rename(id, name);
+  await refreshLibraries();
 }
