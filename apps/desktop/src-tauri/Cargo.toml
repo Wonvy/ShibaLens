@@ -26,6 +26,14 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio = { version = "1", features = ["net", "sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 local-ip-address = "0.6"
+# 第一次开启外网访问时自动下载 cloudflared（和在线更新插件用同一套 HTTP / TLS，不增加依赖）
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+flate2 = "1"
+tar = "0.4"
 
 [profile.release]
 codegen-units = 1

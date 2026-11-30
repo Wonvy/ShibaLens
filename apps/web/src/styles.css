@@ -3667,3 +3667,42 @@ body {
   background: var(--via);
   color: #fff;
 }
+
+/* 第一次开启外网访问：自动安装 cloudflared 的进度 */
+.tunnel-install .hint {
+  margin: 0 0 8px;
+}
+
+.tunnel-install-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tunnel-starting {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.tunnel-starting .hint {
+  margin: 0;
+}
+
+/* cloudflared 报告的问题：原样显示，方便判断网络原因 */
+.tunnel-detail {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--input-bg);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}

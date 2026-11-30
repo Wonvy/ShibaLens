@@ -376,11 +376,11 @@
     "share.lanHint": "手机、平板连上同一个 Wi-Fi，扫码或输入地址就能打开。",
     "share.noLan": "没有检测到局域网地址，请确认这台电脑连上了网络",
     "share.public": "外网访问",
-    "share.publicHint": "通过 Cloudflare 免费临时隧道生成一个公网链接，任何人拿到链接都能打开；关闭后链接立即失效。",
+    "share.publicHint": "通过 Cloudflare 免费临时隧道生成一个公网链接，任何人拿到链接都能打开；关闭后链接立即失效。第一次使用会自动下载安装 Cloudflare 官方的 cloudflared 组件。",
     "share.start": "一键开启外网访问",
     "share.stop": "关闭外网访问",
     "share.starting": "正在开启，通常需要 5～15 秒…",
-    "share.missing": "这台电脑没有安装 cloudflared。安装后重试：{cmd}",
+    "share.missing": "这个系统没有现成的 cloudflared 安装包，请手动安装后重试：{cmd}",
     "share.error": "开启失败：{detail}",
     "share.hostOnly": "外网访问只能在运行 ShibaLens 的那台电脑上开启。",
     "share.copy": "复制链接",
@@ -560,5 +560,10 @@
     "access.regenerate": "换一个密码（已经进来的人不受影响）",
     "presence.activeNow": "{name} 正在操作",
     "sync.driving": "{name} 正在操作"
+  ,
+    "common.cancel": "取消",
+    "share.installing": "第一次使用，正在下载安装外网组件 cloudflared（约 {size} MB）…"
+  ,
+    "share.timeout": "90 秒内没能连上 Cloudflare，可能是当前网络拦截了隧道连接（常见于公司网络或部分宽带）。可以换个网络，例如手机热点，再点一次开启。下面是 cloudflared 最后报告的问题："
   }
 }

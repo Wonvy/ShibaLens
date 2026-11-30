@@ -3534,9 +3534,14 @@ name = "shibalens"
 version = "0.1.4"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "local-ip-address",
+ "reqwest",
+ "rustls",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

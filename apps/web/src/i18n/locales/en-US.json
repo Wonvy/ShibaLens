@@ -376,11 +376,11 @@
     "share.lanHint": "Phones and tablets on the same Wi-Fi can scan the code or type the address.",
     "share.noLan": "No local network address found — check that this computer is connected",
     "share.public": "Internet access",
-    "share.publicHint": "Creates a public link through a free temporary Cloudflare tunnel. Anyone with the link can open it; it stops working as soon as you turn it off.",
+    "share.publicHint": "Creates a public link through a free temporary Cloudflare tunnel. Anyone with the link can open it; it stops working as soon as you turn it off. The first time, Cloudflare's official cloudflared component is downloaded and installed automatically.",
     "share.start": "Enable internet access",
     "share.stop": "Turn off",
     "share.starting": "Starting — usually takes 5–15 seconds…",
-    "share.missing": "cloudflared is not installed on this computer. Install it and try again: {cmd}",
+    "share.missing": "There's no ready-made cloudflared for this system. Install it yourself and try again: {cmd}",
     "share.error": "Failed to start: {detail}",
     "share.hostOnly": "Internet access can only be turned on from the computer running ShibaLens.",
     "share.copy": "Copy link",
@@ -560,5 +560,10 @@
     "access.regenerate": "New code (people already in stay connected)",
     "presence.activeNow": "{name} is using the view",
     "sync.driving": "{name} is using the view"
+  ,
+    "common.cancel": "Cancel",
+    "share.installing": "First time: downloading and installing cloudflared (about {size} MB)…"
+  ,
+    "share.timeout": "Couldn't reach Cloudflare within 90 seconds. The network may be blocking the tunnel (common on office networks). Try another network, such as a phone hotspot, and turn it on again. Last problem cloudflared reported:"
   }
 }

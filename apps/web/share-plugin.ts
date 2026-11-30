@@ -13,25 +13,122 @@
  * - POST /__shibalens/auth                {"code"} 访客输入 6 位访问密码，通过后发一个 Cookie
  * - POST /__shibalens/share/access        {"required","regenerate"} 主机开关访问密码、换一个密码
  *
+ * 外网访问用 cloudflared：电脑上没装时，第一次开启自动从 GitHub 官方发布页下载固定版本（校验 SHA256），
+ * 放在 ~/.shibalens/bin（桌面版的内置服务也是同样的做法，见 src-tauri/src/share.rs）。
+ *
  * 访问密码默认开启：每次服务启动随机生成 6 位数字。没通过的访客拿不到在线列表、画面同步和共享的模型；
  * 连续输错 5 次锁定 1 分钟。主机本人不需要密码。
  *
  * 在线列表里的 IP、设备、正在看的模型只发给主机本人；访客之间只能看到名字和头像。
  * 只有从本机直接访问（不经过隧道）的请求才能开关隧道、上传模型。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
+import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { networkInterfaces } from 'node:os';
+import { promisify } from 'node:util';
 import type { Plugin, PreviewServer, ViteDevServer } from 'vite';
 
-type TunnelState = 'off' | 'starting' | 'on' | 'error' | 'missing';
+type TunnelState = 'off' | 'installing' | 'starting' | 'on' | 'error' | 'missing';
 
 interface Tunnel {
   state: TunnelState;
   url?: string;
   error?: string;
   process?: ChildProcess;
+  /** 自动安装 cloudflared 时的下载进度（字节） */
+  received?: number;
+  total?: number;
+  /** cloudflared 最近一条警告 / 错误（启动时显示在面板上，失败时帮助判断原因） */
+  detail?: string;
+  /** 每次开启 / 关闭加一，旧的安装、旧进程的输出不再影响状态 */
+  generation: number;
+}
+
+/** 固定版本的 cloudflared（和 src-tauri/src/share.rs 里的表一致；升级时两边一起改） */
+const CLOUDFLARED_VERSION = '2026.11.2';
+const CLOUDFLARED_DOWNLOADS: Record<string, { asset: string; sha256: string; size: number }> = {
+  'darwin-arm64': { asset: 'cloudflared-darwin-arm64.tgz', sha256: 'f6d58eeec91ad1ec5fd1f7e4a587303772929b2625be5d24068033851c36ff55', size: 19_889_939 },
+  'darwin-x64': { asset: 'cloudflared-darwin-amd64.tgz', sha256: '6153d9ec629174882a3adbff2f7dc5a24b4f3bdd7ccc38eaa84fba26eb890311', size: 21_885_875 },
+  'win32-x64': { asset: 'cloudflared-windows-amd64.exe', sha256: '555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113', size: 55_470_800 },
+  'linux-x64': { asset: 'cloudflared-linux-amd64', sha256: '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf', size: 40_334_417 },
+};
+const BIN_DIR = join(homedir(), '.shibalens', 'bin');
+const INSTALLED = join(BIN_DIR, `cloudflared-${CLOUDFLARED_VERSION}${process.platform === 'win32' ? '.exe' : ''}`);
+const EXTRA_PATH = ['/usr/local/bin', '/opt/homebrew/bin'];
+/** 这么久还没连上 Cloudflare 就算失败（网络拦截时 cloudflared 会一直重试，不会自己退出） */
+const TUNNEL_TIMEOUT_MS = 90_000;
+
+/** cloudflared 日志里的警告 / 错误（去掉时间和级别），其他行返回 null */
+function logProblem(line: string): string | null {
+  const m = /^\S+\s+(ERR|WRN)\s+(.+)$/.exec(line.trim());
+  return m ? m[2].slice(0, 240) : null;
+}
+
+/** 在 PATH（加上 Homebrew 的位置）里找可执行文件 */
+function findOnPath(name: string): string | null {
+  const dirs = [...(process.env.PATH ?? '').split(delimiter), ...(process.platform === 'win32' ? [] : EXTRA_PATH)];
+  const names = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
+  for (const dir of dirs) {
+    for (const n of names) {
+      const p = join(dir, n);
+      try {
+        accessSync(p, fsConstants.X_OK);
+        return p;
+      } catch {
+        /* 下一个 */
+      }
+    }
+  }
+  return null;
+}
+
+/** 下载、校验、安装 cloudflared；onProgress 返回 false 表示取消 */
+async function installCloudflared(onProgress: (received: number, total: number) => boolean): Promise<string> {
+  const d = CLOUDFLARED_DOWNLOADS[`${process.platform}-${process.arch}`];
+  if (!d) throw new Error('no prebuilt cloudflared for this platform');
+  const res = await fetch(`https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${d.asset}`);
+  if (!res.ok || !res.body) throw new Error(`download failed (${res.status})`);
+  const total = Number(res.headers.get('content-length')) || d.size;
+  const hash = createHash('sha256');
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let last = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    hash.update(chunk);
+    chunks.push(chunk);
+    received += chunk.length;
+    if (received - last >= 256 * 1024 || received === total) {
+      last = received;
+      if (!onProgress(received, total)) throw new Error('cancelled');
+    }
+  }
+  const digest = hash.digest('hex');
+  if (digest !== d.sha256) throw new Error(`checksum mismatch (${digest})`);
+  await mkdir(BIN_DIR, { recursive: true });
+  const data = Buffer.concat(chunks);
+  const part = `${INSTALLED}.part`;
+  if (d.asset.endsWith('.tgz')) {
+    // macOS 的发布包是 .tgz，里面只有一个 cloudflared；用系统自带的 tar 解开
+    const work = join(tmpdir(), `shibalens-cloudflared-${randomBytes(4).toString('hex')}`);
+    await mkdir(work, { recursive: true });
+    try {
+      await writeFile(join(work, d.asset), data);
+      await promisify(execFile)('tar', ['-xzf', join(work, d.asset), '-C', work, 'cloudflared']);
+      await rename(join(work, 'cloudflared'), part);
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  } else {
+    await writeFile(part, data);
+  }
+  await chmod(part, 0o755);
+  await rename(part, INSTALLED);
+  return INSTALLED;
 }
 
 interface SharedModel {
@@ -136,7 +233,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 }
 
 export function sharePlugin(): Plugin {
-  const tunnel: Tunnel = { state: 'off' };
+  const tunnel: Tunnel = { state: 'off', generation: 0 };
   const shared = new Map<string, SharedModel>();
   const connections = new Set<PresenceConnection>();
   /** 画面同步：开关和合并后的最新状态（后加入的人用它对齐） */
@@ -179,36 +276,59 @@ export function sharePlugin(): Plugin {
   heartbeat.unref?.();
 
   const stopTunnel = () => {
+    tunnel.generation++;
     tunnel.process?.kill();
     tunnel.process = undefined;
     tunnel.state = 'off';
     tunnel.url = undefined;
     tunnel.error = undefined;
+    tunnel.received = tunnel.total = undefined;
+    tunnel.detail = undefined;
   };
 
-  const startTunnel = (port: number) => {
-    if (tunnel.process) return;
+  /** 用指定的 cloudflared 开一条临时隧道 */
+  const spawnTunnel = (bin: string, port: number) => {
+    const generation = ++tunnel.generation;
     tunnel.state = 'starting';
     tunnel.url = undefined;
     tunnel.error = undefined;
-    const bin = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
-    const child = spawn(bin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], {
+    tunnel.received = tunnel.total = undefined;
+    tunnel.detail = undefined;
+    // 用 http2（TCP）连 Cloudflare：默认的 QUIC 走 UDP，在国内和很多公司网络里会被拦截或限速
+    const child = spawn(bin, ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/usr/local/bin:/opt/homebrew/bin` },
+      env: { ...process.env, PATH: `${process.env.PATH ?? ''}${delimiter}${EXTRA_PATH.join(delimiter)}` },
     });
     tunnel.process = child;
     const onOutput = (chunk: Buffer) => {
+      if (tunnel.generation !== generation) return;
       const text = chunk.toString();
       const url = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text)?.[0];
-      if (url && !tunnel.url) tunnel.url = url;
+      if (url && !tunnel.url && !url.startsWith('https://api.')) tunnel.url = url;
       // 地址出现后，还要等连接注册到 Cloudflare 边缘节点才真正能访问
-      if (tunnel.url && /Registered tunnel connection|Connection [a-z0-9-]+ registered/i.test(text)) tunnel.state = 'on';
+      if (tunnel.url && /Registered tunnel connection|Connection [a-z0-9-]+ registered/i.test(text)) {
+        tunnel.state = 'on';
+        tunnel.detail = undefined;
+      }
+      if (tunnel.state === 'starting') {
+        for (const line of text.split(/\r?\n/)) tunnel.detail = logProblem(line) ?? tunnel.detail;
+      }
     };
+    // 超时还没连上：结束 cloudflared，提示可能是网络问题
+    setTimeout(() => {
+      if (tunnel.generation !== generation || tunnel.state !== 'starting') return;
+      tunnel.generation++;
+      child.kill();
+      tunnel.process = undefined;
+      tunnel.state = 'error';
+      tunnel.error = 'timeout';
+    }, TUNNEL_TIMEOUT_MS).unref?.();
     child.stdout?.on('data', onOutput);
     child.stderr?.on('data', onOutput);
     child.on('error', (err: NodeJS.ErrnoException) => {
+      if (tunnel.process !== child) return;
       tunnel.process = undefined;
-      tunnel.state = err.code === 'ENOENT' ? 'missing' : 'error';
+      tunnel.state = 'error';
       tunnel.error = err.message;
     });
     child.on('exit', (code) => {
@@ -219,6 +339,38 @@ export function sharePlugin(): Plugin {
         tunnel.error = `cloudflared exited (${code})`;
       }
     });
+  };
+
+  /** 先用自动安装过的，其次用电脑上装好的，都没有就自动下载安装 */
+  const startTunnel = (port: number) => {
+    if (tunnel.process || tunnel.state === 'installing') return;
+    const bin = existsSync(INSTALLED) ? INSTALLED : findOnPath('cloudflared');
+    if (bin) return spawnTunnel(bin, port);
+    const d = CLOUDFLARED_DOWNLOADS[`${process.platform}-${process.arch}`];
+    if (!d) {
+      tunnel.state = 'missing';
+      return;
+    }
+    const generation = ++tunnel.generation;
+    tunnel.state = 'installing';
+    tunnel.url = tunnel.error = undefined;
+    tunnel.received = 0;
+    tunnel.total = d.size;
+    installCloudflared((received, total) => {
+      if (tunnel.generation !== generation) return false;
+      tunnel.received = received;
+      tunnel.total = total;
+      return true;
+    }).then(
+      (installed) => {
+        if (tunnel.generation === generation) spawnTunnel(installed, port);
+      },
+      (err: unknown) => {
+        if (tunnel.generation !== generation) return;
+        tunnel.state = 'error';
+        tunnel.error = err instanceof Error ? err.message : String(err);
+      },
+    );
   };
 
   const setup = (server: ViteDevServer | PreviewServer, mode: 'dev' | 'preview') => {
@@ -371,7 +523,7 @@ export function sharePlugin(): Plugin {
           port,
           lan: lanAddresses().map((ip) => `http://${ip}:${port}/`),
           isHost: isHost(req),
-          tunnel: { state: tunnel.state, url: tunnel.url, error: tunnel.error },
+          tunnel: { state: tunnel.state, url: tunnel.url, error: tunnel.error, received: tunnel.received, total: tunnel.total, detail: tunnel.detail },
         });
       }
 

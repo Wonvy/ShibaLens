@@ -41,6 +41,9 @@ function LinkRow({ url }: { url: string }) {
   );
 }
 
+/** 外网隧道正在安装或启动：对话框每秒刷新一次状态 */
+const busyTunnel = (info: ShareInfo | null | undefined) => info?.tunnel.state === 'starting' || info?.tunnel.state === 'installing';
+
 /** 局域网 / 外网访问 */
 export function ShareDialog() {
   const t = useT();
@@ -65,7 +68,7 @@ export function ShareDialog() {
       const next = await fetchShareInfo();
       if (!alive) return;
       setInfo(next);
-      if (next?.tunnel.state === 'starting') timer.current = window.setTimeout(poll, 1000);
+      if (busyTunnel(next)) timer.current = window.setTimeout(poll, 1000);
     };
     void poll();
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close();
@@ -103,12 +106,12 @@ export function ShareDialog() {
     await setTunnel(on);
     const next = await fetchShareInfo();
     setInfo(next);
-    if (next?.tunnel.state === 'starting') {
+    if (busyTunnel(next)) {
       clearTimeout(timer.current);
       const poll = async () => {
         const n = await fetchShareInfo();
         setInfo(n);
-        if (n?.tunnel.state === 'starting') timer.current = window.setTimeout(poll, 1000);
+        if (busyTunnel(n)) timer.current = window.setTimeout(poll, 1000);
       };
       timer.current = window.setTimeout(poll, 1000);
     }
@@ -284,11 +287,36 @@ export function ShareDialog() {
                       )}
                     </div>
                   </div>
+                ) : tunnel?.state === 'installing' ? (
+                  <div className="tunnel-install">
+                    <p className="hint with-spinner">
+                      <span className="spinner small" />
+                      {t('share.installing', { size: Math.round((tunnel.total ?? 0) / 1048576) })}
+                    </p>
+                    <div className="progress">
+                      <div style={{ width: `${tunnel.total ? Math.round(((tunnel.received ?? 0) / tunnel.total) * 100) : 0}%` }} />
+                    </div>
+                    <div className="tunnel-install-foot">
+                      <span>
+                        {((tunnel.received ?? 0) / 1048576).toFixed(1)} / {((tunnel.total ?? 0) / 1048576).toFixed(1)} MB
+                      </span>
+                      <button type="button" className="btn ghost sm" onClick={() => void toggleTunnel(false)}>
+                        {t('common.cancel')}
+                      </button>
+                    </div>
+                  </div>
                 ) : tunnel?.state === 'starting' ? (
-                  <p className="hint with-spinner">
-                    <span className="spinner small" />
-                    {t('share.starting')}
-                  </p>
+                  <div className="tunnel-starting">
+                    <p className="hint with-spinner">
+                      <span className="spinner small" />
+                      {t('share.starting')}
+                    </p>
+                    {/* cloudflared 的警告 / 错误实时显示出来，连不上时能看到原因 */}
+                    {tunnel.detail && <code className="tunnel-detail">{tunnel.detail}</code>}
+                    <button type="button" className="btn ghost sm" onClick={() => void toggleTunnel(false)}>
+                      {t('common.cancel')}
+                    </button>
+                  </div>
                 ) : info.isHost ? (
                   <button type="button" className="btn primary" onClick={() => void toggleTunnel(true)}>
                     <Globe size={15} />
@@ -298,7 +326,12 @@ export function ShareDialog() {
                   <p className="hint">{t('share.hostOnly')}</p>
                 )}
                 {tunnel?.state === 'missing' && <p className="hint warn">{t('share.missing', { cmd: installCmd })}</p>}
-                {tunnel?.state === 'error' && <p className="hint warn">{t('share.error', { detail: tunnel.error ?? '' })}</p>}
+                {tunnel?.state === 'error' && (
+                  <>
+                    <p className="hint warn">{tunnel.error === 'timeout' ? t('share.timeout') : t('share.error', { detail: tunnel.error ?? '' })}</p>
+                    {tunnel.detail && <code className="tunnel-detail">{tunnel.detail}</code>}
+                  </>
+                )}
                 <p className="hint">{t('share.publicHint')}</p>
                 {info.mode === 'dev' && info.isHost && <p className="hint warn">{t('share.devWarning')}</p>}
               </section>

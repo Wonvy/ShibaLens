@@ -41,7 +41,8 @@ export interface Updater {
 
 // ───────────────────────── 共享（局域网 / 外网 / 画面同步） ─────────────────────────
 
-export type TunnelState = 'off' | 'starting' | 'on' | 'error' | 'missing';
+/** installing：第一次开启外网访问，正在自动下载安装 cloudflared */
+export type TunnelState = 'off' | 'installing' | 'starting' | 'on' | 'error' | 'missing';
 
 export interface ShareInfo {
   /** dev / preview：网页版的开发、预览服务器；desktop：桌面版内置的共享服务 */
@@ -53,7 +54,11 @@ export interface ShareInfo {
   lan: string[];
   /** 当前页面是不是主机本人（只有主机能开关外网、上传模型、开关画面同步） */
   isHost: boolean;
-  tunnel: { state: TunnelState; url?: string; error?: string };
+  /**
+   * received / total：自动安装 cloudflared 的下载进度（字节）；
+   * detail：cloudflared 最近一条警告 / 错误；error 为 'timeout' 表示一直连不上 Cloudflare
+   */
+  tunnel: { state: TunnelState; url?: string; error?: string; received?: number; total?: number; detail?: string };
   /** 画面同步是否开启 */
   sync: boolean;
   /**

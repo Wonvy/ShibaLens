@@ -16,11 +16,16 @@
 //! 主机（桌面窗口本身）不走 HTTP，用 Tauri 命令和事件（share-presence / share-sync / share-sync-state）。
 //! 服务和 cloudflared 隧道都属于这个进程：关闭 ShibaLens，共享就结束了。
 //!
+//! 外网访问用 Cloudflare 的 cloudflared（Apache-2.0）。不打包进安装包（大多数人用不到，单个文件 20～55 MB）：
+//! 第一次点「开启外网访问」时从 GitHub 官方发布页下载固定版本，校验 SHA256 后放到程序的数据目录；
+//! 电脑上已经装了 cloudflared 的直接用。
+//!
 //! 访问密码默认开启：每次开启共享随机生成 6 位数字，停止共享后作废。没通过的访客拿不到在线列表、
 //! 画面同步和共享的模型；同一个 IP 连续输错 5 次锁定 1 分钟。
 
 use std::{
     collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
+    path::{Path as FsPath, PathBuf},
     convert::Infallible,
     hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Read},
@@ -41,9 +46,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, oneshot};
 
 /// 优先用固定端口（二维码、收藏的地址下次还能用），都被占用时让系统分配
@@ -52,6 +58,8 @@ const MAX_SHARED_MODELS: usize = 4;
 const COOKIE: &str = "shibalens_share";
 const MAX_FAILURES: u32 = 5;
 const LOCK_MS: u64 = 60_000;
+/// 这么久还没连上 Cloudflare 就算失败（网络拦截时 cloudflared 会一直重试，不会自己退出）
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 enum Push {
@@ -92,10 +100,16 @@ impl Client {
 }
 
 struct Tunnel {
+    /// off / installing / starting / on / error / missing
     state: &'static str,
     url: Option<String>,
     error: Option<String>,
     child: Option<Child>,
+    /// 自动安装 cloudflared 时的下载进度（字节）
+    received: u64,
+    total: u64,
+    /// cloudflared 最近一条警告 / 错误（启动时显示在面板上，失败时帮助判断原因）
+    detail: Option<String>,
     /// 每次启动 / 停止加一，旧进程的输出不再影响状态
     generation: u64,
 }
@@ -235,7 +249,7 @@ impl Share {
             inner: Mutex::new(Inner {
                 port: 0,
                 shutdown: None,
-                tunnel: Tunnel { state: "off", url: None, error: None, child: None, generation: 0 },
+                tunnel: Tunnel { state: "off", url: None, error: None, child: None, received: 0, total: 0, detail: None, generation: 0 },
                 shared: VecDeque::new(),
                 clients: HashMap::new(),
                 next_conn: 0,
@@ -320,7 +334,10 @@ impl Share {
             "port": inner.port,
             "lan": lan,
             "isHost": is_host,
-            "tunnel": { "state": inner.tunnel.state, "url": inner.tunnel.url, "error": inner.tunnel.error },
+            "tunnel": {
+                "state": inner.tunnel.state, "url": inner.tunnel.url, "error": inner.tunnel.error,
+                "received": inner.tunnel.received, "total": inner.tunnel.total, "detail": inner.tunnel.detail,
+            },
             "sync": inner.sync_enabled,
             "access": access,
         })
@@ -337,17 +354,50 @@ impl Share {
         inner.tunnel.state = "off";
         inner.tunnel.url = None;
         inner.tunnel.error = None;
+        inner.tunnel.received = 0;
+        inner.tunnel.total = 0;
+        inner.tunnel.detail = None;
     }
 
-    fn start_tunnel(self: &Arc<Self>) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.port == 0 || inner.tunnel.child.is_some() {
+    /// 开启外网访问：先用下载过的 cloudflared，其次用电脑上装好的，都没有就自动安装
+    fn start_tunnel(self: &Arc<Self>, bin_dir: Option<PathBuf>) {
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.port == 0 || inner.tunnel.child.is_some() || inner.tunnel.state == "installing" {
+                return;
+            }
+        }
+        let installed = bin_dir.as_ref().map(|d| d.join(cloudflared::FILE_NAME)).filter(|p| p.is_file());
+        if let Some(path) = installed {
+            self.spawn_tunnel(path.as_os_str());
             return;
+        }
+        let system = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+        if self.spawn_tunnel(system.as_ref()) {
+            return;
+        }
+        match (bin_dir, cloudflared::DOWNLOAD) {
+            (Some(dir), Some(download)) => self.install_and_start(dir, download),
+            _ => {
+                // 没有现成安装包的平台（例如 ARM 的 Linux）：提示手动安装
+                let mut inner = self.inner.lock().unwrap();
+                inner.tunnel.state = "missing";
+            }
+        }
+    }
+
+    /// 启动 cloudflared；程序不存在时返回 false（状态不变，调用方决定要不要自动安装）
+    fn spawn_tunnel(self: &Arc<Self>, program: &std::ffi::OsStr) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.port == 0 {
+            return true;
         }
         inner.tunnel.generation += 1;
         let generation = inner.tunnel.generation;
-        let mut cmd = Command::new(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" });
-        cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{}", inner.port)])
+        let mut cmd = Command::new(program);
+        // 用 http2（TCP）连 Cloudflare：默认的 QUIC 走 UDP，在国内和很多公司网络里会被拦截或限速，
+        // cloudflared 会一直重试、迟迟连不上
+        cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", &format!("http://127.0.0.1:{}", inner.port)])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -369,34 +419,99 @@ impl Share {
                 .into_iter()
                 .flatten()
                 .collect();
-                inner.tunnel = Tunnel { state: "starting", url: None, error: None, child: Some(child), generation };
+                inner.tunnel = Tunnel { state: "starting", url: None, error: None, child: Some(child), received: 0, total: 0, detail: None, generation };
                 drop(inner);
                 for out in outputs {
                     self.watch_tunnel(generation, out);
                 }
+                self.tunnel_timeout(generation);
+                true
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
-                inner.tunnel.state = if e.kind() == std::io::ErrorKind::NotFound { "missing" } else { "error" };
+                inner.tunnel.state = "error";
                 inner.tunnel.error = Some(e.to_string());
+                true
             }
         }
+    }
+
+    /// 下载、校验、安装 cloudflared，装好后接着开启外网访问。期间关掉外网访问会取消安装。
+    fn install_and_start(self: &Arc<Self>, dir: PathBuf, download: cloudflared::Download) {
+        let generation = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.tunnel.generation += 1;
+            inner.tunnel.state = "installing";
+            inner.tunnel.url = None;
+            inner.tunnel.error = None;
+            inner.tunnel.received = 0;
+            inner.tunnel.total = download.size;
+            inner.tunnel.generation
+        };
+        let share = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = cloudflared::install(&dir, &download, |received, total| {
+                let mut inner = share.inner.lock().unwrap();
+                if inner.tunnel.generation != generation {
+                    return false;
+                }
+                inner.tunnel.received = received;
+                inner.tunnel.total = total;
+                true
+            })
+            .await;
+            let current = share.inner.lock().unwrap().tunnel.generation == generation;
+            if !current {
+                return; // 安装过程中关掉了外网访问
+            }
+            match result {
+                Ok(path) => {
+                    if !share.spawn_tunnel(path.as_os_str()) {
+                        let mut inner = share.inner.lock().unwrap();
+                        inner.tunnel.state = "error";
+                        inner.tunnel.error = Some("cloudflared was installed but could not be started".into());
+                    }
+                }
+                Err(e) => {
+                    let mut inner = share.inner.lock().unwrap();
+                    inner.tunnel.state = "error";
+                    inner.tunnel.error = Some(e);
+                }
+            }
+        });
     }
 
     /// 读 cloudflared 的输出：找到临时域名，等连接注册到 Cloudflare 后才算可以访问
     fn watch_tunnel(self: &Arc<Self>, generation: u64, out: Box<dyn Read + Send>) {
         let share = self.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            // 按字节读行再宽松地转成文字：一行不是 UTF-8 也不会让读取中断（中断的话状态会一直卡在「正在开启」）
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim();
                 let mut inner = share.inner.lock().unwrap();
                 if inner.tunnel.generation != generation {
                     return;
                 }
                 if inner.tunnel.url.is_none() {
-                    inner.tunnel.url = find_tunnel_url(&line);
+                    inner.tunnel.url = find_tunnel_url(line);
                 }
                 let registered = line.contains("Registered tunnel connection") || (line.contains("Connection ") && line.contains(" registered"));
                 if inner.tunnel.url.is_some() && registered {
                     inner.tunnel.state = "on";
+                    inner.tunnel.detail = None;
+                }
+                if inner.tunnel.state == "starting" {
+                    if let Some(detail) = log_problem(line) {
+                        inner.tunnel.detail = Some(detail);
+                    }
                 }
             }
             // 输出结束：进程退出了
@@ -411,6 +526,34 @@ impl Share {
             }
         });
     }
+
+    /// 超时还没连上：结束 cloudflared，告诉用户可能是网络问题（带上最后一条错误）
+    fn tunnel_timeout(self: &Arc<Self>, generation: u64) {
+        let share = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(TUNNEL_TIMEOUT);
+            let mut inner = share.inner.lock().unwrap();
+            if inner.tunnel.generation != generation || inner.tunnel.state != "starting" {
+                return;
+            }
+            inner.tunnel.generation += 1;
+            if let Some(mut child) = inner.tunnel.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            inner.tunnel.state = "error";
+            inner.tunnel.error = Some("timeout".into());
+        });
+    }
+}
+
+/// cloudflared 日志里的警告 / 错误（去掉时间和级别），其他行返回 None
+fn log_problem(line: &str) -> Option<String> {
+    let mut parts = line.splitn(3, ' ');
+    let _time = parts.next()?;
+    let level = parts.next()?;
+    let message = parts.next()?.trim();
+    (matches!(level, "ERR" | "WRN") && !message.is_empty()).then(|| message.chars().take(240).collect())
 }
 
 // ───────────────────────── HTTP ─────────────────────────
@@ -728,9 +871,10 @@ pub fn share_stop(app: AppHandle, share: ShareState<'_>) -> Value {
 }
 
 #[tauri::command]
-pub fn share_tunnel(share: ShareState<'_>, on: bool) -> Value {
+pub fn share_tunnel(app: AppHandle, share: ShareState<'_>, on: bool) -> Value {
     if on {
-        share.start_tunnel();
+        // 自动安装的 cloudflared 放在程序的数据目录里（卸载 ShibaLens 时一起清理）
+        share.start_tunnel(app.path().app_data_dir().ok().map(|d| d.join("bin")));
     } else {
         share.stop_tunnel();
     }
@@ -836,4 +980,140 @@ pub fn share_access(share: ShareState<'_>, required: Option<bool>, regenerate: b
 #[tauri::command]
 pub fn share_activity(share: ShareState<'_>, id: String) {
     let _ = share.tx.send(Push::Activity(json!({ "id": truncate(&id, 64) })));
+}
+
+// ───────────────────────── 自动安装 cloudflared ─────────────────────────
+
+mod cloudflared {
+    use super::*;
+
+    /// 固定版本：升级时改这里的版本号、下面的文件大小和 SHA256（来自 GitHub 发布页的 digest），
+    /// 网页版开发服务器（apps/web/share-plugin.ts）里也有一份同样的表
+    macro_rules! version {
+        () => {
+            "2026.11.2"
+        };
+    }
+    pub const VERSION: &str = version!();
+
+    #[derive(Clone, Copy)]
+    pub struct Download {
+        pub asset: &'static str,
+        pub sha256: &'static str,
+        pub size: u64,
+        /// macOS 的发布包是 .tgz，里面只有一个 cloudflared
+        pub tgz: bool,
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub const DOWNLOAD: Option<Download> = Some(Download {
+        asset: "cloudflared-darwin-arm64.tgz",
+        sha256: "f6d58eeec91ad1ec5fd1f7e4a587303772929b2625be5d24068033851c36ff55",
+        size: 19_889_939,
+        tgz: true,
+    });
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub const DOWNLOAD: Option<Download> = Some(Download {
+        asset: "cloudflared-darwin-amd64.tgz",
+        sha256: "6153d9ec629174882a3adbff2f7dc5a24b4f3bdd7ccc38eaa84fba26eb890311",
+        size: 21_885_875,
+        tgz: true,
+    });
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub const DOWNLOAD: Option<Download> = Some(Download {
+        asset: "cloudflared-windows-amd64.exe",
+        sha256: "555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113",
+        size: 55_470_800,
+        tgz: false,
+    });
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub const DOWNLOAD: Option<Download> = Some(Download {
+        asset: "cloudflared-linux-amd64",
+        sha256: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf",
+        size: 40_334_417,
+        tgz: false,
+    });
+    #[cfg(not(any(
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    )))]
+    pub const DOWNLOAD: Option<Download> = None;
+
+    /// 文件名带版本号，以后换版本不会和旧文件混在一起
+    #[cfg(windows)]
+    pub const FILE_NAME: &str = concat!("cloudflared-", version!(), ".exe");
+    #[cfg(not(windows))]
+    pub const FILE_NAME: &str = concat!("cloudflared-", version!());
+
+    /// 下载并校验，装到 dir/FILE_NAME，返回路径。on_progress 返回 false 表示取消。
+    pub async fn install(dir: &FsPath, d: &Download, on_progress: impl Fn(u64, u64) -> bool) -> Result<PathBuf, String> {
+        // reqwest 用的是不带加密实现的 rustls（和在线更新插件一样），用之前装上 ring
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        let url = format!("https://github.com/cloudflare/cloudflared/releases/download/{VERSION}/{}", d.asset);
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("ShibaLens/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let res = client.get(&url).send().await.map_err(|e| format!("download failed: {e}"))?;
+        let res = res.error_for_status().map_err(|e| format!("download failed: {e}"))?;
+        let total = res.content_length().unwrap_or(d.size);
+        let mut data = Vec::with_capacity(total as usize);
+        let mut hasher = Sha256::new();
+        let mut stream = res.bytes_stream();
+        let mut last = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("download failed: {e}"))?;
+            hasher.update(&chunk);
+            data.extend_from_slice(&chunk);
+            let received = data.len() as u64;
+            if received - last >= 256 * 1024 || received == total {
+                last = received;
+                if !on_progress(received, total) {
+                    return Err("cancelled".into());
+                }
+            }
+        }
+        let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if digest != d.sha256 {
+            return Err(format!("checksum mismatch ({digest})"));
+        }
+        let binary = if d.tgz { extract_tgz(&data)? } else { data };
+
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(FILE_NAME);
+        // 先写临时文件再改名：下载到一半退出不会留下坏文件
+        let tmp = dir.join(format!("{FILE_NAME}.part"));
+        std::fs::write(&tmp, &binary).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extract_tgz(data: &[u8]) -> Result<Vec<u8>, String> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
+        for entry in archive.entries().map_err(|e| e.to_string())? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            let is_binary = entry.path().ok().and_then(|p| p.file_name().map(|n| n == "cloudflared")).unwrap_or(false);
+            if is_binary {
+                let mut out = Vec::new();
+                entry.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+        }
+        Err("cloudflared not found in archive".into())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn extract_tgz(_data: &[u8]) -> Result<Vec<u8>, String> {
+        Err("unexpected archive".into())
+    }
 }
