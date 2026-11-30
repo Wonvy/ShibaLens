@@ -29,6 +29,7 @@ const SHORTCUTS: [string, MessageKey][] = [
   ['1 – 6', 'shortcut.modes'],
   ['Q', 'shortcut.quad'],
   ['E', 'shortcut.explode'],
+  ['L', 'shortcut.parts'],
   ['M', 'shortcut.measure'],
   ['P', 'shortcut.projection'],
   ['H', 'shortcut.hide'],

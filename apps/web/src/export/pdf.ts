@@ -126,3 +126,49 @@ export async function imageToPdf(jpeg: Blob, title: string): Promise<Blob> {
   const content = `q ${n2(w)} 0 0 ${n2(h)} ${n2(ox)} ${n2(ph - oy - h)} cm /Im0 Do Q`;
   return writePdf(pw, ph, content, title, { data: new Uint8Array(await jpeg.arrayBuffer()), width, height });
 }
+
+/** 多页 PDF：每页一张铺满整页的 JPEG（零件清单这类用画布排好版的页面） */
+export function jpegPagesToPdf(pages: { data: Uint8Array; width: number; height: number }[], pw: number, ph: number, title: string): Blob {
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  const offsets: number[] = [];
+  const push = (d: string | Uint8Array) => {
+    const b = typeof d === 'string' ? enc.encode(d) : d;
+    chunks.push(b);
+    offset += b.length;
+  };
+  const obj = (n: number, ...body: (string | Uint8Array)[]) => {
+    offsets[n] = offset;
+    push(`${n} 0 obj\n`);
+    body.forEach(push);
+    push('\nendobj\n');
+  };
+
+  push('%PDF-1.4\n');
+  push(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+  // 1 目录、2 页面树、3 文档信息；之后每页 3 个对象：页面、内容、图片
+  const pageObj = (i: number) => 4 + i * 3;
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, `<< /Type /Pages /Kids [${pages.map((_, i) => `${pageObj(i)} 0 R`).join(' ')}] /Count ${pages.length} >>`);
+  obj(3, `<< /Title ${pdfText(title)} /Producer (ShibaLens) /Creator (ShibaLens) >>`);
+  pages.forEach((page, i) => {
+    const n = pageObj(i);
+    const content = enc.encode(`q ${n2(pw)} 0 0 ${n2(ph)} 0 0 cm /Im0 Do Q`);
+    obj(n, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n2(pw)} ${n2(ph)}] /Resources << /XObject << /Im0 ${n + 2} 0 R >> >> /Contents ${n + 1} 0 R >>`);
+    obj(n + 1, `<< /Length ${content.length} >>\nstream\n`, content, '\nendstream');
+    obj(
+      n + 2,
+      `<< /Type /XObject /Subtype /Image /Width ${page.width} /Height ${page.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.data.length} >>\nstream\n`,
+      page.data,
+      '\nendstream',
+    );
+  });
+  const count = 4 + pages.length * 3;
+  const xref = offset;
+  push(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for (let i = 1; i < count; i++) push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  push(`trailer\n<< /Size ${count} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(chunks as BlobPart[], { type: 'application/pdf' });
+}
+
+export const A4_PORTRAIT = { width: A4.short, height: A4.long };

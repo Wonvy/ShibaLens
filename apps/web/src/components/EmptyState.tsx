@@ -10,6 +10,7 @@ import { QrImage } from './ShareDialog';
 
 const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.cabin', file: 'cabin.skp', format: 'SKP' },
+  { key: 'sample.cabinet', file: 'cabinet.skp', format: 'SKP' },
   { key: 'sample.robot', file: 'robot-arm.glb', format: 'glTF' },
   { key: 'sample.gearbox', file: 'gearbox.obj', format: 'OBJ' },
   { key: 'sample.bracket', file: 'bracket.stl', format: 'STL' },

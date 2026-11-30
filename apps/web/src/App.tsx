@@ -6,7 +6,6 @@ import {
   startUpdateSchedule,
   DISPLAY_MODES,
   escape,
-  fetchShareInfo,
   fitAll,
   hideSelected,
   isolateSelected,
@@ -24,12 +23,16 @@ import {
   syncSystemTheme,
   toggleLayout,
   togglePanel,
+  togglePartsMode,
   toggleProjection,
 } from './actions';
+import { AccessGate } from './components/AccessGate';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
+import { PartsPanel } from './components/PartsPanel';
+import { TilePanel } from './components/TilePanel';
 import { QuadViews } from './components/QuadViews';
 import { matchKey, navPreset } from './navigation';
 import { RightPanel } from './components/RightPanel';
@@ -38,8 +41,8 @@ import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
 import { cls } from './components/ui';
-import { reportModel, startPresence } from './presence';
-import { getState, setState, useStore, useT } from './store';
+import { startShare, whenShareAccessible } from './sync';
+import { getState, useStore, useT } from './store';
 import { onSystemThemeChange } from './theme';
 
 function isTyping(target: EventTarget | null): boolean {
@@ -74,6 +77,7 @@ function useShortcuts() {
       if (!drawing && n >= 1 && n <= DISPLAY_MODES.length) return setDisplayMode(DISPLAY_MODES[n - 1]);
       if (key === 'f') return fitAll();
       if (key === 'e' && !drawing) return togglePanel('explode');
+      if (key === 'l' && !drawing) return togglePartsMode();
       if (key === 'm') return togglePanel('measure');
       if (key === 'p') return toggleProjection();
       if (key === 'q' && !drawing) return toggleLayout();
@@ -91,7 +95,7 @@ function useShortcuts() {
  * 四视图的可用区域：避开顶栏、左右面板和底部状态栏（面板是浮在视口上的，四视图不应该被挡住）。
  * 结果写成 CSS 变量，四个格子的位置在 styles.css 里用 calc 算。
  */
-function useQuadInsets(active: boolean, tree: boolean, info: boolean): CSSProperties | undefined {
+function useQuadInsets(active: boolean, left: false | number, info: boolean): CSSProperties | undefined {
   const [top, setTop] = useState(70);
   const [narrow, setNarrow] = useState(() => window.innerWidth < 760);
   useEffect(() => {
@@ -111,11 +115,11 @@ function useQuadInsets(active: boolean, tree: boolean, info: boolean): CSSProper
     };
   }, [active]);
   if (!active) return undefined;
-  const side = (open: boolean, width: number) => (narrow ? 6 : open ? 12 + width + 8 : 12);
+  const side = (width: false | number) => (narrow ? 6 : width ? 12 + width + 8 : 12);
   return {
     ['--qa-top' as string]: `${top}px`,
-    ['--qa-left' as string]: `${side(tree, 288)}px`,
-    ['--qa-right' as string]: `${side(info, 300)}px`,
+    ['--qa-left' as string]: `${side(left)}px`,
+    ['--qa-right' as string]: `${side(info && 300)}px`,
     ['--qa-bottom' as string]: narrow ? '48px' : '52px',
   };
 }
@@ -174,32 +178,16 @@ export function App() {
   const quad = layout === 'quad' && !!model && !model.flat;
   const loading = useStore((s) => s.loading);
   const panels = useStore((s) => s.panels);
-  const quadInsets = useQuadInsets(quad, panels.tree, panels.info);
+  const shareAuth = useStore((s) => s.shareAuth);
+  const quadInsets = useQuadInsets(quad, panels.parts ? 320 : panels.tree && 288, panels.info);
   const dragging = useFileDrop();
   useShortcuts();
 
   useEffect(() => mountViewer(viewportRef.current!, cubeRef.current!), []);
   useEffect(() => void refreshRecent(), []);
 
-  // 在线访客：页面由 ShibaLens 服务提供时（局域网 / 外网）连接在线列表，并告诉主机自己在看哪个模型
-  useEffect(() => {
-    let stop: (() => void) | null = null;
-    let unsub: (() => void) | null = null;
-    let cancelled = false;
-    void fetchShareInfo().then((info) => {
-      if (!info || cancelled) return;
-      stop = startPresence((list) => setState({ presence: list }));
-      reportModel(getState().model?.name ?? null);
-      unsub = useStore.subscribe((s, prev) => {
-        if (s.model !== prev.model) reportModel(s.model?.name ?? null);
-      });
-    });
-    return () => {
-      cancelled = true;
-      stop?.();
-      unsub?.();
-    };
-  }, []);
+  // 共享：页面由 ShibaLens 的服务提供时（局域网 / 外网 / 桌面版内置服务）连接在线列表和画面同步
+  useEffect(() => startShare(), []);
 
   // 桌面版：双击关联文件、拖到程序图标上打开
   useEffect(() => getPlatform().onOpenFiles?.((files) => void openFiles(files)), []);
@@ -211,7 +199,8 @@ export function App() {
   // 支持 ?model=<url> 直接打开模型（分享链接、桌面端文件关联都可以复用）
   useEffect(() => {
     const url = new URLSearchParams(location.search).get('model');
-    if (url) void openUrl(url);
+    // 共享的页面要先输对访问密码才能取模型
+    if (url) void whenShareAccessible().then(() => openUrl(url));
   }, []);
 
   return (
@@ -246,16 +235,19 @@ export function App() {
         </button>
       </div>
       <TopBar />
-      {model && panels.tree && <ModelTree />}
+      {model && panels.tree && !panels.parts && <ModelTree />}
+      {model && panels.parts && !model.flat && <PartsPanel />}
       {model && panels.info && <RightPanel />}
       {model && panels.explode && !model.flat && <ExplodePanel />}
       {model && panels.measure && <MeasurePanel />}
+      {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
       {!model && !loading && <EmptyState />}
       {model && <StatusBar />}
       <LoadingOverlay />
       {dragging && <DropOverlay />}
       <SettingsDialog />
       <ShareDialog />
+      {shareAuth === 'required' && <AccessGate />}
       <Toasts />
     </div>
   );

@@ -115,6 +115,68 @@ export interface ObjectInfo {
   properties: Record<string, string>;
 }
 
+// ───────────────────────── 零件清单 ─────────────────────────
+
+/** board = 板件（够薄、沿厚度方向是直上直下的 2.5D 形状，可以用板材开料）；other = 其他零件 */
+export type PartKind = 'board' | 'other';
+
+/** 槽、盲孔这类加工特征在哪一面（按「复杂的一面朝上」摆放后：top 就是朝上的一面） */
+export type PartFeatureSide = 'top' | 'both' | 'none';
+
+/** 一种零件（尺寸、表面积、材质都一样的零件合成一种） */
+export interface PartGroup {
+  index: number;
+  /** 编号：A、B、C…（板件在前，按厚度、面积从大到小） */
+  code: string;
+  /** 代表名称（成员里出现最多的名字）；为空时用 nameKey */
+  name: string;
+  nameKey?: string;
+  /** 成员用过的不同名字 */
+  names: string[];
+  /** 成员零件的 id */
+  ids: number[];
+  kind: PartKind;
+  /** 最小外接尺寸：长 ≥ 宽 ≥ 厚（模型单位），和零件在装配里的摆放方向无关 */
+  size: [number, number, number];
+  features: PartFeatureSide;
+  materials: string[];
+  /** 单件表面积（模型单位²） */
+  area: number;
+  /** 单件体积（模型单位³），只有封闭网格才准 */
+  volume: number;
+  triangles: number;
+}
+
+/** 单个零件 */
+export interface PartEntry {
+  id: number;
+  /** 零件自己的名字（同一种零件里各件的名字可能不一样，例如左侧板、右侧板） */
+  name: string;
+  nameKey?: string;
+  group: number;
+  /** 编号：同一种有多件时是 A1、A2…，只有一件时就是 A */
+  code: string;
+  /** 镜像摆放（实例的变换矩阵行列式为负，例如左右对称的侧板） */
+  mirrored: boolean;
+}
+
+export interface PartsReport {
+  groups: PartGroup[];
+  parts: PartEntry[];
+}
+
+/** 零件平铺的选项 */
+export interface TileOptions {
+  /** 同一种零件叠成一摞（否则每件单独摆一格） */
+  stack: boolean;
+}
+
+/** 平铺时零件下方的标注 */
+export interface TileLabel {
+  title: string;
+  detail?: string;
+}
+
 /** quick = 快速测量（图纸上悬停就显示水平 / 竖直净距，和 AutoCAD 的快速测量一样） */
 export type MeasureTool = 'distance' | 'angle' | 'radius' | 'point' | 'quick';
 
@@ -161,6 +223,22 @@ export interface ViewerEventMap {
   renderSamples: number;
   /** 渲染模式变化 */
   renderMode: RenderMode;
+  /** 零件平铺系数变化（0 = 装配状态，1 = 完全平铺；动画过程中会连续触发） */
+  tile: number;
+  /** 零件清单需要重新获取（例如改了材质） */
+  parts: null;
+  /** 相机动了（拖动、缩放、切换视图、动画过程中每帧触发） */
+  camera: null;
+}
+
+/** 相机状态（画面同步用）：世界坐标下的相机位置和观察目标 */
+export interface CameraState {
+  position: [number, number, number];
+  target: [number, number, number];
+  projection: Projection;
+  /** 正交相机的缩放和画面高度 */
+  zoom?: number;
+  orthoHeight?: number;
 }
 
 // ───────────────────────── 材质与渲染 ─────────────────────────

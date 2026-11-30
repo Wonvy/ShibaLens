@@ -1,5 +1,4 @@
 import { Aperture, Camera, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
-import { getPlatform } from '@shibalens/platform';
 import type { StandardView } from '@shibalens/core';
 import {
   closeModel,
@@ -20,13 +19,14 @@ import {
   setView,
   toggleLayout,
   togglePanel,
+  togglePartsMode,
   toggleRightTab,
 } from '../actions';
 import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS, type ThemePref } from '../theme';
-import { DisplayModeIcon, ExplodeIcon, Logo } from './icons';
-import { PresenceBar } from './PresenceBar';
+import { DisplayModeIcon, ExplodeIcon, Logo, PartsIcon } from './icons';
+import { PresenceBar, SyncChip } from './PresenceBar';
 import { RecentMenu } from './Recent';
 import { IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented } from './ui';
 
@@ -174,6 +174,9 @@ export function TopBar() {
               <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
                 <ExplodeIcon />
               </IconButton>
+              <IconButton label={t('toolbar.parts')} active={panels.parts} onClick={togglePartsMode}>
+                <PartsIcon />
+              </IconButton>
             </>
           )}
           <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
@@ -185,7 +188,7 @@ export function TopBar() {
       <div className="panel topbar-group topbar-right">
         {model && (
           <>
-            <IconButton label={drawing ? t('tree.layers') : t('toolbar.tree')} active={panels.tree} onClick={() => togglePanel('tree')}>
+            <IconButton label={drawing ? t('tree.layers') : t('toolbar.tree')} active={panels.tree && !panels.parts} onClick={() => togglePanel('tree')}>
               {drawing ? <Layers size={18} /> : <ListTree size={18} />}
             </IconButton>
             <IconButton label={t('toolbar.info')} active={panels.info && rightTab === 'info'} onClick={() => toggleRightTab('info')}>
@@ -205,12 +208,11 @@ export function TopBar() {
             <div className="divider-v" />
           </>
         )}
+        <SyncChip />
         <PresenceBar />
-        {getPlatform().kind === 'web' && (
-          <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
-            <QrCode size={18} />
-          </IconButton>
-        )}
+        <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
+          <QrCode size={18} />
+        </IconButton>
         <Menu
           align="end"
           trigger={({ open, toggle }) => (

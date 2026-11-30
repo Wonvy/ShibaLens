@@ -3,6 +3,9 @@ import CameraControls from 'camera-controls';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import { Emitter } from './emitter';
 import { ExplodeController } from './explode';
+import { analyzeParts, type PartFrame } from './parts';
+import { PartThumbnails } from './partpreview';
+import { TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
@@ -31,12 +34,14 @@ import {
   triangleCount,
 } from './model';
 import type {
+  CameraState,
   DisplayMode,
   ExplodeMode,
   IllustrationSettings,
   MaterialDef,
   NavBinding,
   NavModifier,
+  PartsReport,
   RenderImageOptions,
   RenderMode,
   RenderSettings,
@@ -49,6 +54,8 @@ import type {
   ObjectInfo,
   Projection,
   StandardView,
+  TileLabel,
+  TileOptions,
   TreeNode,
   ViewerEventMap,
   ViewerTheme,
@@ -145,6 +152,9 @@ const VIEW_DIRECTIONS: Record<StandardView, [number, number, number]> = {
 
 /** 边线角度阈值：相邻面夹角超过这个值才画边 */
 const EDGE_THRESHOLD_DEG = 25;
+
+/** 1 个模型单位是多少毫米 */
+const MM_PER_UNIT: Record<ModelInfo['unit'], number | null> = { mm: 1, cm: 10, m: 1000, inch: 25.4, unknown: null };
 
 /** 吸附半径（屏幕像素） */
 const SNAP_POINT_PX = 11;
@@ -257,6 +267,15 @@ export class Viewer {
   private readonly edgesCache = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly tangentCache = new Map<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly explode = new ExplodeController();
+  /** 零件分析结果（打开零件清单时才算，换模型时清掉） */
+  private parts: { report: PartsReport; frames: Map<number, PartFrame> } | null = null;
+  private partsTask: { model: THREE.Object3D; promise: Promise<PartsReport | null> } | null = null;
+  private partThumbs: PartThumbnails | null = null;
+  private readonly thumbCache = new Map<string, string>();
+  private readonly tile: TileController;
+  private tileOptions: TileOptions = { stack: false };
+  private tileFactor = 0;
+  private tileAnim: { from: number; to: number; start: number; duration: number } | null = null;
   private readonly measure: MeasureController;
   private readonly raycaster = new THREE.Raycaster();
   private readonly resizeObserver: ResizeObserver;
@@ -321,6 +340,8 @@ export class Viewer {
     this.measure = new MeasureController(container);
     this.scene.add(this.measure.group);
     this.quick = new QuickMeasure(container);
+    this.tile = new TileController(container, (id) => this.select(id));
+    this.scene.add(this.tile.group);
 
     this.controls = new CameraControls(this.perspCam, canvas);
     this.controls.dollyToCursor = true;
@@ -328,6 +349,7 @@ export class Viewer {
     this.controls.draggingSmoothTime = 0.04;
     this.controls.addEventListener('update', () => {
       this.needsRender = true;
+      this.events.emit('camera', null);
     });
     // 在 camera-controls 处理按下之前，按当前的修饰键决定这次拖动做什么
     container.addEventListener('pointerdown', this.onNavPointerDown, { capture: true });
@@ -392,6 +414,15 @@ export class Viewer {
 
   clearModel(): void {
     if (!this.model) return;
+    this.tile.reset();
+    this.tileAnim = null;
+    if (this.tileFactor !== 0) {
+      this.tileFactor = 0;
+      this.events.emit('tile', 0);
+    }
+    this.parts = null;
+    this.partsTask = null;
+    this.thumbCache.clear();
     this.explode.reset();
     this.explodeAnim = null;
     this.explodeFactor = 0;
@@ -428,9 +459,16 @@ export class Viewer {
     if (!this.model || !this.info) return;
     const factor = this.explodeFactor;
     this.explode.reset();
+    const tiled = this.tile.active;
+    this.tile.reset();
     this.info = { ...this.info, upAxis: axis };
     this.wrapper.rotation.set(axis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.updateMatrixWorld(true);
+    // 平铺是按世界坐标摆的：换了上方向要重新摆
+    if (tiled) {
+      this.prepareTile();
+      this.tile.apply(this.tileFactor);
+    }
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
     if (factor > 0) this.applyExplode(factor);
@@ -740,6 +778,34 @@ export class Viewer {
     void this.controls.rotateTo(nearestAngle(this.controls.azimuthAngle, azimuth), polar, animate);
   }
 
+  /** 当前相机状态（画面同步用） */
+  getCameraState(): CameraState {
+    const p = this.controls.getPosition(new THREE.Vector3());
+    const t = this.controls.getTarget(new THREE.Vector3());
+    const state: CameraState = { position: [p.x, p.y, p.z], target: [t.x, t.y, t.z], projection: this.projection };
+    if (this.projection === 'orthographic') {
+      state.zoom = this.orthoCam.zoom;
+      state.orthoHeight = this.orthoHeight;
+    }
+    return state;
+  }
+
+  /** 把相机移到指定状态（画面同步时跟随别人的视角） */
+  setCameraState(state: CameraState, animate = true): void {
+    if (state.projection !== this.projection) this.setProjection(state.projection);
+    if (state.projection === 'orthographic' && state.orthoHeight && state.zoom) {
+      if (Math.abs(this.orthoHeight - state.orthoHeight) > 1e-9) {
+        this.orthoHeight = state.orthoHeight;
+        this.updateOrthoFrustum();
+      }
+      void this.controls.zoomTo(state.zoom, animate);
+    }
+    const [px, py, pz] = state.position;
+    const [tx, ty, tz] = state.target;
+    void this.controls.setLookAt(px, py, pz, tx, ty, tz, animate);
+    this.needsRender = true;
+  }
+
   /** 按角度旋转视图（弧度），和在视口里拖动的效果一样 */
   orbit(azimuth: number, polar: number, animate = false): void {
     void this.controls.rotate(azimuth, polar, animate);
@@ -849,11 +915,174 @@ export class Viewer {
 
   private applyExplode(factor: number): void {
     if (!this.model) return;
+    // 爆炸和平铺都要从原始位置开始算，不能同时进行
+    if (factor > 0 && this.tile.active) this.stopTile();
     this.explode.apply(this.model, this.explodeMode, factor, this.wrapper.quaternion);
     this.explodeFactor = factor;
     this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('explode', factor);
+  }
+
+  // ───────────────────────── 零件清单 & 平铺 ─────────────────────────
+
+  /**
+   * 零件清单：第一次调用时分析所有零件（分批计算，不卡界面），结果缓存到换模型或改材质为止。
+   * 平面图纸没有零件清单，返回 null。
+   */
+  getPartsReport(onProgress?: (ratio: number) => void): Promise<PartsReport | null> {
+    const model = this.model;
+    if (!model || !this.info || this.info.flat) return Promise.resolve(null);
+    if (this.parts) return Promise.resolve(this.parts.report);
+    if (this.partsTask?.model === model) return this.partsTask.promise;
+    const promise = analyzeParts(model, { mmPerUnit: MM_PER_UNIT[this.info.unit], onProgress }).then(
+      (result) => {
+        if (this.model !== model || this.partsTask?.promise !== promise) return this.parts?.report ?? null;
+        this.parts = result;
+        this.partsTask = null;
+        this.thumbCache.clear();
+        return result.report;
+      },
+      (err: unknown) => {
+        if (this.partsTask?.promise === promise) this.partsTask = null;
+        throw err;
+      },
+    );
+    this.partsTask = { model, promise };
+    return promise;
+  }
+
+  /** 零件缩略图（透明背景 PNG data URL），零件摆正、复杂的一面朝上；还没分析时返回空字符串 */
+  partThumbnail(group: number, width = 128, height = 96): string {
+    const parts = this.parts;
+    const g = parts?.report.groups[group];
+    if (!parts || !g) return '';
+    const key = `${group}:${width}x${height}`;
+    const hit = this.thumbCache.get(key);
+    if (hit) return hit;
+    const obj = this.getObject(g.ids[0]);
+    const frame = parts.frames.get(g.ids[0]);
+    if (!obj || !frame) return '';
+    const url = (this.partThumbs ??= new PartThumbnails()).render(obj, frame, width, height);
+    this.thumbCache.set(key, url);
+    return url;
+  }
+
+  /** 材质变了：相同零件的分组可能也变了，清单要重新算 */
+  private invalidateParts(): void {
+    if (!this.parts && !this.partsTask) return;
+    this.parts = null;
+    this.partsTask = null;
+    this.thumbCache.clear();
+    this.events.emit('parts', null);
+  }
+
+  /** 平铺零件（true）或收回到装配状态（false），相机同时转到合适的角度 */
+  setTiled(on: boolean, animate = true): void {
+    if (!this.model || !this.parts) return;
+    if (on && !this.tile.active) this.prepareTile();
+    if (!this.tile.active) return;
+    const to = on ? 1 : 0;
+    if (animate) {
+      this.tileAnim = { from: this.tileFactor, to, start: performance.now(), duration: 900 };
+    } else {
+      this.tileAnim = null;
+      this.applyTile(to);
+    }
+    if (on) {
+      this.lookFrom(new THREE.Vector3(0, 1.6, 1), animate);
+      this.fitBox(this.tile.target, animate);
+    } else {
+      this.lookFrom(new THREE.Vector3(...VIEW_DIRECTIONS.iso), animate);
+      this.fitBox(this.tile.rest, animate);
+    }
+  }
+
+  /** 拖动滑块：直接设置平铺系数（0 = 装配状态，1 = 完全平铺） */
+  setTileFactor(factor: number): void {
+    if (!this.model || !this.parts) return;
+    const f = THREE.MathUtils.clamp(factor, 0, 1);
+    if (!this.tile.active) {
+      if (f <= 0) return;
+      this.prepareTile();
+    }
+    this.tileAnim = null;
+    this.applyTile(f);
+  }
+
+  getTile(): number {
+    return this.tileFactor;
+  }
+
+  getTileOptions(): TileOptions {
+    return { ...this.tileOptions };
+  }
+
+  /** 修改平铺选项；已经平铺时按新选项重新摆 */
+  setTileOptions(options: Partial<TileOptions>): void {
+    this.tileOptions = { ...this.tileOptions, ...options };
+    if (!this.tile.active) return;
+    const f = this.tileFactor;
+    this.tile.reset();
+    this.prepareTile();
+    this.tile.apply(f);
+    if (f > 0.5) this.fitBox(this.tile.target, true);
+    this.markSceneDirty();
+    this.needsRender = true;
+  }
+
+  /** 平铺时零件下方的标注（编号、名称、尺寸由界面按语言和单位排好）；null 不显示 */
+  setTileLabels(data: { parts: Map<number, TileLabel>; groups: Map<number, TileLabel> } | null): void {
+    this.tile.setLabels(data);
+    this.needsRender = true;
+  }
+
+  private prepareTile(): void {
+    if (!this.model || !this.parts) return;
+    // 平铺要从原始位置开始算：先收回爆炸
+    if (this.explodeFactor > 0 || this.explodeAnim) {
+      this.explodeAnim = null;
+      this.explode.reset();
+      this.explodeFactor = 0;
+      this.events.emit('explode', 0);
+    }
+    const groupOf = new Map<number, number>();
+    for (const p of this.parts.report.parts) groupOf.set(p.id, p.group);
+    const items: TileItem[] = [];
+    for (const [id, frame] of this.parts.frames) {
+      const obj = this.getObject(id);
+      const group = groupOf.get(id);
+      if (obj && group !== undefined) items.push({ obj, group, frame });
+    }
+    this.tile.prepare(items, this.tileOptions);
+    this.tile.setHighlight(this.tileHighlight());
+  }
+
+  private applyTile(factor: number): void {
+    this.tile.apply(factor);
+    this.tileFactor = factor;
+    // 完全收回：恢复原始变换，释放平铺状态
+    if (factor <= 0 && !this.tileAnim) this.tile.reset();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tile', factor);
+  }
+
+  /** 先停掉平铺（立即回到原始位置） */
+  private stopTile(): void {
+    this.tileAnim = null;
+    this.tile.reset();
+    this.tileFactor = 0;
+    this.events.emit('tile', 0);
+  }
+
+  /** 标注高亮：选中的零件；叠放时整种零件一起高亮 */
+  private tileHighlight(): Set<number> {
+    const id = this.selectedId;
+    if (id === null || !this.parts) return new Set();
+    const entry = this.parts.report.parts.find((p) => p.id === id);
+    if (entry && this.tileOptions.stack) return new Set(this.parts.report.groups[entry.group].ids);
+    return new Set([id]);
   }
 
   // ───────────────────────── 测量 ─────────────────────────
@@ -946,6 +1175,7 @@ export class Viewer {
     this.refreshMaterials();
     this.markSceneDirty();
     this.events.emit('material', id);
+    this.invalidateParts();
   }
 
   /** 实时修改已指定的材质（材质编辑器拖滑块时调用） */
@@ -988,6 +1218,7 @@ export class Viewer {
     this.refreshMaterials();
     this.markSceneDirty();
     this.events.emit('material', id);
+    this.invalidateParts();
   }
 
   /** 对象当前指定的材质；用的是文件原始材质时返回 null */
@@ -1221,12 +1452,41 @@ export class Viewer {
   select(id: number | null): void {
     if (id === this.selectedId) return;
     this.selectedId = id;
+    this.tile.setHighlight(this.tileHighlight());
     this.refreshMaterials();
     this.events.emit('selection', id);
   }
 
   getSelection(): number | null {
     return this.selectedId;
+  }
+
+  /**
+   * 对象在模型树里的位置（例如 "0/3/1"）。对象 id 每次打开都不一样，
+   * 同一个文件在不同设备上打开时，用这个路径找到同一个零件（画面同步用）。
+   */
+  getObjectPath(id: number): string | null {
+    const o = this.getObject(id);
+    if (!o || !this.model) return null;
+    const steps: number[] = [];
+    for (let cur: THREE.Object3D = o; cur !== this.model; ) {
+      const parent = cur.parent;
+      if (!parent) return null;
+      steps.unshift(contentChildren(parent).indexOf(cur));
+      cur = parent;
+    }
+    return steps.join('/');
+  }
+
+  /** getObjectPath 的反向：按路径找对象 id */
+  findObjectByPath(path: string): number | null {
+    if (!this.model) return null;
+    let cur: THREE.Object3D | undefined = this.model;
+    for (const step of path ? path.split('/') : []) {
+      cur = cur ? contentChildren(cur)[Number(step)] : undefined;
+      if (!cur) return null;
+    }
+    return cur ? cur.id : null;
   }
 
   private getObject(id: number): THREE.Object3D | null {
@@ -1536,6 +1796,7 @@ export class Viewer {
     const { width, height } = this.size();
     this.renderer.setSize(width, height, false);
     this.measure.setSize(width, height);
+    this.tile.setSize(width, height);
     this.perspCam.aspect = width / height;
     this.perspCam.updateProjectionMatrix();
     this.updateOrthoFrustum();
@@ -1589,6 +1850,15 @@ export class Viewer {
       if (t >= 1) this.explodeAnim = null;
     }
 
+    if (this.tileAnim) {
+      const { from, to, start, duration } = this.tileAnim;
+      const t = Math.min((now - start) / duration, 1);
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      if (t >= 1) this.tileAnim = null;
+      this.applyTile(from + (to - from) * eased);
+      if (t >= 1) this.updateGround();
+    }
+
     // 辅助视图不跟着主相机动：主视口在转的时候先不画，停下来再补一帧
     if (this.needsRender) this.auxPending = true;
 
@@ -1599,6 +1869,7 @@ export class Viewer {
       if (this.measure.hasContent()) this.measure.update();
       this.renderFrame();
       this.measure.render(this.camera);
+      this.tile.render(this.camera);
       this.needsRender = false;
     }
 
@@ -2036,6 +2307,8 @@ export class Viewer {
     this.container.removeEventListener('pointerdown', this.onNavPointerDown, { capture: true });
     this.clearModel();
     this.measure.dispose();
+    this.tile.dispose();
+    this.partThumbs?.dispose();
     this.pathTracer?.dispose();
     this.preview?.dispose();
     this.viewCube?.dispose();

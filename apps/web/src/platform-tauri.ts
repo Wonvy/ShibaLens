@@ -2,7 +2,20 @@
  * 桌面端（Tauri）的平台实现：原生打开/保存对话框、按路径读文件、文件关联、在线更新。
  * 只在 Tauri 里动态加载，网页版不会打包进首屏。
  */
-import { createLibraryStore, createRecentStore, isLibraryFile, safeLocalStorage, type DetectedFolder, type LibraryFile, type Platform } from '@shibalens/platform';
+import {
+  createLibraryStore,
+  createRecentStore,
+  isLibraryFile,
+  safeLocalStorage,
+  type DetectedFolder,
+  type LibraryFile,
+  type Platform,
+  type ShareInfo,
+  type SharePresence,
+  type ShareSyncMessage,
+  type ShareSyncState,
+  type ShareTransport,
+} from '@shibalens/platform';
 import { documentDir, homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -12,6 +25,63 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+
+/**
+ * 桌面版内置的共享服务（src-tauri/src/share.rs）。主机就是桌面窗口本身：
+ * 不走 HTTP，用命令开关服务、上传模型、发同步消息，用事件收在线列表和访客的画面变化。
+ */
+const tauriShare: ShareTransport = {
+  info: () => invoke<ShareInfo>('share_info'),
+
+  async setRunning(on) {
+    await invoke(on ? 'share_start' : 'share_stop');
+  },
+
+  async setTunnel(on) {
+    await invoke('share_tunnel', { on });
+  },
+
+  async uploadModel(body) {
+    return invoke<string>('share_model', new Uint8Array(await body.arrayBuffer()));
+  },
+
+  connect(self, handlers) {
+    const pending = [
+      listen<SharePresence[]>('share-presence', (e) => handlers.presence(e.payload)),
+      listen<ShareSyncMessage>('share-sync', (e) => handlers.sync(e.payload)),
+      listen<ShareSyncState>('share-sync-state', (e) => handlers.syncState(e.payload)),
+      listen<{ id: string }>('share-activity', (e) => handlers.activity(e.payload.id)),
+    ];
+    // 监听都挂好之后再报到，服务会回发一次当前状态
+    void Promise.all(pending).then(() => invoke('share_hello', { id: self.id, name: self.name }));
+    return () => pending.forEach((p) => void p.then((unlisten) => unlisten()));
+  },
+
+  async updatePresence(_id, patch) {
+    await invoke('share_presence', { name: patch.name ?? null, model: patch.model ?? null, setModel: 'model' in patch });
+  },
+
+  async setSync(on, snapshot) {
+    await invoke('share_sync_state', { enabled: on, snapshot });
+  },
+
+  async sendSync(message) {
+    await invoke('share_sync_send', { message });
+  },
+
+  async setAccess(patch) {
+    await invoke('share_access', { required: patch.required ?? null, regenerate: !!patch.regenerate });
+  },
+
+  // 桌面窗口就是主机，不需要访问密码
+  async submitCode() {
+    return { ok: true };
+  },
+
+  async sendActivity(id) {
+    await invoke('share_activity', { id });
+  },
+};
 
 /** 递归列出材质文件夹里的材质定义和贴图 */
 async function walkFolder(root: string): Promise<LibraryFile[]> {
@@ -138,6 +208,7 @@ export function createTauriPlatform(): Platform {
 
   return {
     kind: 'desktop',
+    share: tauriShare,
 
     async pickFiles(options = {}) {
       const extensions = (options.accept ?? []).map((e) => e.replace(/^\./, ''));

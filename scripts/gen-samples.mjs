@@ -396,6 +396,119 @@ function writeCabin() {
   fs.writeFileSync(path.join(OUT, 'cabin.skp'), skp.toBytes());
 }
 
+// ───────────────────────── SKP：边柜（板式家具：槽、盲孔、镜像件，用来测试零件清单） ─────────────────────────
+
+function writeCabinet() {
+  const skp = create();
+  const birch = skp.addMaterial('Birch plywood', [222, 196, 160]);
+  const hardboard = skp.addMaterial('Hardboard', [176, 146, 112]);
+  const walnut = skp.addMaterial('Walnut', [112, 74, 46]);
+  const steel = skp.addMaterial('Black steel', [46, 48, 52]);
+  const brass = skp.addMaterial('Brass', [200, 160, 82]);
+
+  // 尺寸都按毫米写，写入时换成英寸（SketchUp 内部单位）
+  const IN = 1 / 25.4;
+  const p3 = (x, y, z) => [x * IN, y * IN, z * IN];
+  const circle = (cx, cy, r, n = 24) => Array.from({ length: n }, (_, i) => [cx + r * Math.cos((i / n) * Math.PI * 2), cy + r * Math.sin((i / n) * Math.PI * 2)]);
+  const rect = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+
+  /**
+   * 板件：L × W × T（X、Y、厚度沿 Z），可以有通孔、正面（+Z）的槽 / 盲孔、背面（-Z）的槽 / 盲孔。
+   * 轮廓都按逆时针给；面的绕向保证法线朝外。
+   */
+  const addBoard = (def, L, W, T, material, { through = [], top = [], bottom = [] } = {}) => {
+    const face = (pts, holes) => def.addFace(pts.map((p) => p3(...p)), { material, holes: holes?.map((h) => h.map((p) => p3(...p))) });
+    const at = (poly, z) => poly.map(([x, y]) => [x, y, z]);
+    const rev = (poly) => [...poly].reverse();
+    const outline = rect(0, 0, L, W);
+    // 墙：逆时针轮廓的边朝外；孔的边朝孔里
+    const walls = (poly, z0, z1, inward) => {
+      poly.forEach((a, i) => {
+        const b = poly[(i + 1) % poly.length];
+        face(inward ? [[b[0], b[1], z0], [a[0], a[1], z0], [a[0], a[1], z1], [b[0], b[1], z1]] : [[a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1]]);
+      });
+    };
+    face(at(outline, T), [...through, ...top.map((f) => f.poly)].map((h) => at(rev(h), T)));
+    face(at(rev(outline), 0), [...through, ...bottom.map((f) => f.poly)].map((h) => at(h, 0)));
+    walls(outline, 0, T, false);
+    for (const h of through) walls(h, 0, T, true);
+    for (const { poly, depth } of top) {
+      walls(poly, T - depth, T, true);
+      face(at(poly, T - depth));
+    }
+    for (const { poly, depth } of bottom) {
+      walls(poly, 0, depth, true);
+      face(at(rev(poly), depth));
+    }
+  };
+
+  /** 圆柱（沿 Z）：腿 */
+  const addCylinder = (def, r, h, material) => {
+    const c = circle(0, 0, r, 32);
+    def.addFace(c.map(([x, y]) => p3(x, y, h)), { material });
+    def.addFace([...c].reverse().map(([x, y]) => p3(x, y, 0)), { material });
+    c.forEach((a, i) => {
+      const b = c[(i + 1) % c.length];
+      def.addFace([p3(a[0], a[1], 0), p3(b[0], b[1], 0), p3(b[0], b[1], h), p3(a[0], a[1], h)], { material, softEdges: true, smoothEdges: true });
+    });
+  };
+
+  // 侧板：内侧有放背板的止槽、层板托的盲孔
+  const pins = [];
+  for (const x of [250, 330, 410, 490]) for (const y of [40, 360]) pins.push({ poly: circle(x, y, 2.5, 12), depth: 10 });
+  const side = skp.addComponentDefinition('Side panel', (d) =>
+    addBoard(d, 720, 400, 18, birch, { top: [{ poly: rect(20, 10, 700, 19), depth: 8 }, ...pins] }),
+  );
+  // 底板：腿的螺母孔在底面（装配时朝下，平铺时应该翻过来朝上）
+  const bottomPanel = skp.addComponentDefinition('Bottom panel', (d) =>
+    addBoard(d, 764, 381, 18, birch, { bottom: [[22, 22], [742, 22], [22, 359], [742, 359]].map(([x, y]) => ({ poly: circle(x, y, 5, 16), depth: 12 })) }),
+  );
+  const topPanel = skp.addComponentDefinition('Top panel', (d) => addBoard(d, 764, 381, 18, birch));
+  const shelf = skp.addComponentDefinition('Shelf', (d) => addBoard(d, 762, 360, 18, birch));
+  // 背板：9 mm，下方有走线孔
+  const back = skp.addComponentDefinition('Back panel', (d) => addBoard(d, 779, 684, 9, hardboard, { through: [circle(389.5, 80, 30, 32)] }));
+  // 门板：内侧两个铰链杯孔（35 mm，深 12），拉手的两个螺丝孔
+  const doorPanel = skp.addComponentDefinition('Door panel', (d) =>
+    addBoard(d, 396, 716, 18, walnut, {
+      through: [circle(40, 294, 2.5, 12), circle(40, 422, 2.5, 12)],
+      top: [{ poly: circle(373.5, 100, 17.5, 32), depth: 12 }, { poly: circle(373.5, 616, 17.5, 32), depth: 12 }],
+    }),
+  );
+  const handle = skp.addComponentDefinition('Handle', (d) => addBoard(d, 140, 16, 16, brass));
+  const leg = skp.addComponentDefinition('Leg', (d) => addCylinder(d, 20, 120, steel));
+
+  /** 由三个轴的去向（列向量）拼成行优先的 3×3 矩阵 */
+  const cols = (a, b, c) => [a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2]];
+  const door = skp.addComponentDefinition('Door', (d) => {
+    d.addInstance(doorPanel, { name: 'Door panel' });
+    d.addInstance(handle, { name: 'Handle', translation: p3(48, 288, -16), matrix3x3: cols([0, 1, 0], [-1, 0, 0], [0, 0, 1]) });
+  });
+
+  skp.addInstance(side, { name: 'Left side', translation: p3(0, 400, 120), matrix3x3: cols([0, 0, 1], [0, -1, 0], [1, 0, 0]) });
+  // 右侧板是左侧板的镜像（同一个组件）
+  skp.addInstance(side, { name: 'Right side', translation: p3(800, 400, 120), matrix3x3: cols([0, 0, 1], [0, -1, 0], [-1, 0, 0]) });
+  skp.addInstance(bottomPanel, { name: 'Bottom panel', translation: p3(18, 0, 120) });
+  skp.addInstance(topPanel, { name: 'Top panel', translation: p3(18, 0, 822) });
+  skp.addInstance(shelf, { name: 'Shelf lower', translation: p3(19, 10, 380) });
+  skp.addInstance(shelf, { name: 'Shelf upper', translation: p3(19, 10, 600) });
+  skp.addInstance(back, { name: 'Back panel', translation: p3(10.5, 390, 138), matrix3x3: cols([1, 0, 0], [0, 0, 1], [0, -1, 0]) });
+  skp.addInstance(door, { name: 'Left door', translation: p3(398, -18, 122), matrix3x3: cols([-1, 0, 0], [0, 0, 1], [0, 1, 0]) });
+  // 右门：镜像左门，再绕铰链（右边缘）向外打开 25°
+  const a = (25 * Math.PI) / 180;
+  const [c, sn] = [Math.cos(a), Math.sin(a)];
+  const rz = (v) => [v[0] * c - v[1] * sn, v[0] * sn + v[1] * c, v[2]];
+  const pivot = [798, 0, 0];
+  const t = [402 - pivot[0], -18 - pivot[1], 122];
+  const tr = rz(t);
+  skp.addInstance(door, {
+    name: 'Right door',
+    translation: p3(tr[0] + pivot[0], tr[1] + pivot[1], tr[2]),
+    matrix3x3: cols(rz([1, 0, 0]), rz([0, 0, 1]), rz([0, 1, 0])),
+  });
+  for (const [i, [x, y]] of [[40, 40], [760, 40], [40, 360], [760, 360]].entries()) skp.addInstance(leg, { name: `Leg ${i + 1}`, translation: p3(x, y, 0) });
+  fs.writeFileSync(path.join(OUT, 'cabinet.skp'), skp.toBytes());
+}
+
 // ───────────────────────── DXF：安装板图纸（图层、块、曲线、文字、三维面） ─────────────────────────
 
 function writePlateDxf() {
@@ -470,5 +583,6 @@ writeGearbox();
 writeRobotArm();
 writeBracket();
 writeCabin();
+writeCabinet();
 writePlateDxf();
 for (const f of fs.readdirSync(OUT)) console.log(`${f.padEnd(16)} ${fs.statSync(path.join(OUT, f)).size} bytes`);

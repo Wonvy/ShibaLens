@@ -2,16 +2,19 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { optimizeLineArt, Viewer, type DisplayMode, type LineArt, type ExplodeMode, type IllustrationSettings, type MaterialDef, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { optimizeLineArt, Viewer, type DisplayMode, type LineArt, type ExplodeMode, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
-import { getPlatform } from '@shibalens/platform';
+import { getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
+import { bomCsv, bomPdf } from './export/bom';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
 import { lineArtToSvg } from './export/svg';
-import { measureFormatter } from './format';
+import { formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
 import { readLibraryTexture, scanLibrary } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
+import { reportModel } from './presence';
+import { getShare } from './share';
 import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 
@@ -55,6 +58,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   }
   v.setProjection(s.projection);
   v.setExplodeMode(s.explodeMode);
+  v.setTileOptions({ stack: s.tileStack });
   v.setRenderSettings(s.renderSettings);
   // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
   v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
@@ -66,7 +70,16 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
 
   const offs = [
     v.events.on('model', (info) => {
-      setState({ model: info, stats: v.getStats(), selection: v.getSelection() });
+      // 换了模型：零件清单作废，退出零件模式
+      partsRequest++;
+      setState((st) => ({
+        model: info,
+        stats: v.getStats(),
+        selection: v.getSelection(),
+        partsReport: null,
+        partsAnalyzing: null,
+        panels: st.panels.parts ? { ...st.panels, parts: false } : st.panels,
+      }));
       updateFormatter();
       // 平面图纸默认正交俯视
       if (info?.flat && getState().projection !== 'orthographic') setProjection('orthographic');
@@ -86,12 +99,21 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     v.events.on('material', () => setState((st) => ({ materialVersion: st.materialVersion + 1 }))),
     v.events.on('renderSamples', (n) => setState({ renderSamples: n })),
     v.events.on('renderMode', (m) => setState({ renderMode: m })),
+    v.events.on('tile', (f) => setState({ tile: f })),
+    // 改了材质，相同零件的分组可能变了：重新取清单，已经平铺的话按新清单重新摆
+    v.events.on('parts', () => {
+      if (!getState().panels.parts) return setState({ partsReport: null });
+      void loadPartsReport().then((report) => {
+        if (report && v.getTile() > 0) v.setTileOptions({});
+      });
+    }),
   ];
   // 切换语言时，测量标签的数字格式也跟着变
   const unsubscribe = useStore.subscribe((st, prev) => {
     if (st.lang !== prev.lang || st.customPacks !== prev.customPacks) {
       updateFormatter();
       viewCube?.setLabels(viewCubeLabels());
+      updateTileLabels();
     }
   });
   return () => {
@@ -261,7 +283,14 @@ function isNarrow(): boolean {
 }
 
 export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure'): void {
-  setPanel(panel, !getState().panels[panel]);
+  const { panels } = getState();
+  // 零件清单占着左边：点模型树按钮就退出零件模式、回到模型树
+  if (panel === 'tree' && panels.parts) {
+    void setPartsMode(false);
+    setPanel('tree', true);
+    return;
+  }
+  setPanel(panel, !panels[panel]);
 }
 
 /** 爆炸图和测量面板都在底部，同一时间只开一个；测量面板开着时处于测量模式 */
@@ -269,11 +298,154 @@ export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure', open: b
   const panels = { ...getState().panels, [panel]: open };
   if (open && panel === 'explode') panels.measure = false;
   if (open && panel === 'measure') panels.explode = false;
+  // 爆炸和平铺不能同时进行
+  if (open && panel === 'explode' && panels.parts) {
+    panels.parts = false;
+    viewer?.setTiled(false);
+  }
+  if (open && isNarrow() && panel === 'info' && panels.parts) {
+    panels.parts = false;
+    viewer?.setTiled(false);
+  }
   // 手机竖屏放不下两个侧边面板，同一时间只开一个
   if (open && isNarrow() && panel === 'tree') panels.info = false;
   if (open && isNarrow() && panel === 'info') panels.tree = false;
   setState({ panels });
   viewer?.setMeasureTool(panels.measure ? getState().measureTool : null);
+}
+
+// ───────────────────────── 零件清单 & 平铺 ─────────────────────────
+
+let partsRequest = 0;
+
+export function togglePartsMode(): void {
+  void setPartsMode(!getState().panels.parts);
+}
+
+/** 打开零件清单时零件平铺开，关闭时收回到装配状态 */
+export async function setPartsMode(on: boolean): Promise<void> {
+  const st = getState();
+  if (!viewer || !st.model || st.model.flat) return;
+  if (!on) {
+    setState({ panels: { ...st.panels, parts: false } });
+    viewer.setTiled(false);
+    return;
+  }
+  const panels = { ...st.panels, parts: true, explode: false };
+  if (isNarrow()) panels.info = false;
+  setState({ panels });
+  const report = await loadPartsReport();
+  if (report && getState().panels.parts) viewer?.setTiled(true);
+}
+
+async function loadPartsReport(): Promise<PartsReport | null> {
+  const v = viewer;
+  if (!v) return null;
+  const req = ++partsRequest;
+  setState({ partsAnalyzing: 0 });
+  try {
+    const report = await v.getPartsReport((ratio) => {
+      if (req === partsRequest) setState({ partsAnalyzing: ratio });
+    });
+    if (req !== partsRequest) return null;
+    setState({ partsReport: report, partsAnalyzing: null });
+    updateTileLabels();
+    return report;
+  } catch (err) {
+    if (req === partsRequest) setState({ partsAnalyzing: null });
+    toast('error', 'parts.failed', { detail: errorDetail(err) });
+    console.error(err);
+    return null;
+  }
+}
+
+/** 平铺时零件下方的编号、名称、尺寸 */
+function updateTileLabels(): void {
+  const v = viewer;
+  if (!v) return;
+  const st = getState();
+  const report = st.partsReport;
+  if (!report || !st.tileLabels) {
+    v.setTileLabels(null);
+    return;
+  }
+  const t = getT();
+  const unit = st.model?.unit ?? 'unknown';
+  const sizes = report.groups.map((g) => formatSize(g.size, unit, st.lang));
+  const groups = new Map<number, TileLabel>();
+  for (const g of report.groups) {
+    const count = g.ids.length > 1 ? `  ×${g.ids.length}` : '';
+    groups.set(g.index, { title: `${g.code}  ${groupLabel(g, t)}${count}`, detail: sizes[g.index] });
+  }
+  const parts = new Map<number, TileLabel>();
+  for (const p of report.parts) {
+    const name = p.name || groupLabel(report.groups[p.group], t);
+    parts.set(p.id, { title: `${p.code}  ${name}`, detail: sizes[p.group] });
+  }
+  v.setTileLabels({ parts, groups });
+}
+
+/** 播放平铺 / 收回动画（底部控制条的按钮） */
+export function playTile(on: boolean): void {
+  viewer?.setTiled(on);
+}
+
+/** 拖动平铺滑块 */
+export function setTileFactor(factor: number): void {
+  viewer?.setTileFactor(factor);
+}
+
+export function setTileStack(stack: boolean): void {
+  setState({ tileStack: stack });
+  viewer?.setTileOptions({ stack });
+}
+
+export function setTileLabelsVisible(on: boolean): void {
+  setState({ tileLabels: on });
+  updateTileLabels();
+}
+
+/** 点清单里的一种零件：选中它；已经选中这一种时，依次切到下一件 */
+export function selectGroup(group: PartGroup): void {
+  const current = getState().selection;
+  const at = current === null ? -1 : group.ids.indexOf(current);
+  viewer?.select(group.ids[(at + 1) % group.ids.length]);
+}
+
+export function partThumbnail(group: number, width?: number, height?: number): string {
+  return viewer?.partThumbnail(group, width, height) ?? '';
+}
+
+function bomContext() {
+  const st = getState();
+  return { t: getT(), lang: st.lang, unit: st.model?.unit ?? 'unknown', name: exportName() } as const;
+}
+
+export async function exportBomCsv(): Promise<void> {
+  const report = getState().partsReport;
+  if (!report) return;
+  try {
+    const name = `${exportName()}-BOM.csv`;
+    await getPlatform().saveFile(name, bomCsv(report, bomContext()));
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+export async function exportBomPdf(): Promise<void> {
+  const report = getState().partsReport;
+  if (!report || !viewer) return;
+  try {
+    // 平铺好的时候把平铺总览图放在第一页
+    const overview = getState().tile > 0.99 ? await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' }) : null;
+    const pdf = await bomPdf(report, { ...bomContext(), overview, thumbnail: (g) => partThumbnail(g, 160, 120) });
+    const name = `${exportName()}-BOM.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
 }
 
 // ───────────────────────── 测量 ─────────────────────────
@@ -601,7 +773,11 @@ export function setQuality(q: MeshQuality): void {
 export function toggleRightTab(tab: 'info' | 'material' | 'render'): void {
   const { panels, rightTab } = getState();
   if (panels.info && rightTab === tab) setState({ panels: { ...panels, info: false } });
-  else setState({ panels: { ...panels, info: true, tree: isNarrow() ? false : panels.tree }, rightTab: tab });
+  else {
+    // 手机竖屏放不下两个侧边面板
+    if (isNarrow() && panels.parts) viewer?.setTiled(false);
+    setState({ panels: { ...panels, info: true, tree: isNarrow() ? false : panels.tree, parts: isNarrow() ? false : panels.parts }, rightTab: tab });
+  }
 }
 
 // ───────────────────────── 材质 ─────────────────────────
@@ -759,47 +935,52 @@ export function cancelRender(): void {
 
 // ───────────────────────── 共享（局域网 / 外网） ─────────────────────────
 
-export interface ShareInfo {
-  mode: 'dev' | 'preview';
-  port: number;
-  lan: string[];
-  /** 当前页面是不是在运行服务的电脑上打开的（只有主机能开关外网、上传模型） */
-  isHost: boolean;
-  tunnel: { state: 'off' | 'starting' | 'on' | 'error' | 'missing'; url?: string; error?: string };
-}
+export type { ShareInfo } from '@shibalens/platform';
 
-/** 页面不是由 ShibaLens 自己的服务提供时（桌面版、静态托管）返回 null */
-export async function fetchShareInfo(): Promise<ShareInfo | null> {
-  try {
-    const res = await fetch('/__shibalens/share', { cache: 'no-store' });
-    if (!res.ok || !res.headers.get('content-type')?.includes('json')) return null;
-    return (await res.json()) as ShareInfo;
-  } catch {
-    return null;
-  }
+/** 页面不是由 ShibaLens 自己的服务提供时（静态托管）返回 null；桌面版返回内置共享服务的状态 */
+export function fetchShareInfo(): Promise<ShareInfo | null> {
+  return getShare().info();
 }
 
 export async function setTunnel(on: boolean): Promise<void> {
-  await fetch('/__shibalens/share/tunnel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+  await getShare().setTunnel(on);
+}
+
+/** 桌面版：开启 / 关闭内置的共享服务（关闭 ShibaLens 时也会自动结束） */
+export async function setShareRunning(on: boolean): Promise<void> {
+  await getShare().setRunning?.(on);
+  // 刚开启时让主机自己出现在在线列表里
+  if (on) reportModel(getState().model?.name ?? null);
+}
+
+/** 主机：开关访问密码、换一个密码 */
+export async function setShareAccess(patch: { required?: boolean; regenerate?: boolean }): Promise<void> {
+  await getShare().setAccess(patch);
+}
+
+/** 当前模型的来源路径（画面同步时判断对方是不是已经打开了同一个模型） */
+export function currentModelSource(): string | null {
+  return currentSource.url ?? currentSource.sharedPath ?? null;
 }
 
 /**
  * 当前模型的共享路径（拼到 ?model= 后面）。
- * 从 URL 打开的直接复用 URL；本地文件先上传到本机服务，内容只存在内存里。
+ * 从 URL 打开的直接复用 URL；本地文件先交给共享服务，内容只存在内存里。
  */
 export async function shareCurrentModel(): Promise<string | null> {
   if (currentSource.url) return currentSource.url;
   if (currentSource.sharedPath) return currentSource.sharedPath;
-  const files = currentSource.files;
+  const source = currentSource;
+  const files = source.files;
   if (!files?.length) return null;
   const main = pickMainFile(files)?.file ?? files[0];
   const head = new TextEncoder().encode(JSON.stringify({ main: main.name, files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })) }));
   const len = new Uint8Array(4);
   new DataView(len.buffer).setUint32(0, head.length, true);
-  const res = await fetch('/__shibalens/share/model', { method: 'POST', body: new Blob([len, head, ...files]) });
-  if (!res.ok) return null;
-  const { path } = (await res.json()) as { path: string };
-  currentSource.sharedPath = path;
+  const path = await getShare().uploadModel(new Blob([len, head, ...files]));
+  // 上传期间换了模型：结果作废
+  if (!path || currentSource !== source) return null;
+  source.sharedPath = path;
   return path;
 }
 

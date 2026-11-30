@@ -1,19 +1,11 @@
 /**
- * 在线访客：连接共享插件的 /__shibalens/presence（SSE），实时拿到谁在看。
- * 只有页面由 ShibaLens 自己的服务提供时才有（桌面版、静态网站没有）。
+ * 在线访客：自己的身份（随机 id + 名字，存在本地），以及向共享服务报告名字和正在看的模型。
+ * 连接本身在 sync.ts（在线列表和画面同步共用一条连接）。
  */
-import { getPlatform } from '@shibalens/platform';
+import { getPlatform, type SharePresence } from '@shibalens/platform';
+import { getShare } from './share';
 
-export interface PresenceClient {
-  id: string;
-  name: string;
-  via: 'host' | 'lan' | 'public';
-  connectedAt: number;
-  /** 以下字段只有主机能收到 */
-  ip?: string;
-  userAgent?: string;
-  model?: string;
-}
+export type PresenceClient = SharePresence;
 
 const KEY = 'shibalens.client';
 const NAMES = ['Mochi', 'Kiwi', 'Tofu', 'Nori', 'Coco', 'Luna', 'Biscuit', 'Pudding', 'Maple', 'Pepper', 'Hazel', 'Yuzu', 'Olive', 'Sesame', 'Bubbles', 'Ginger', 'Dumpling', 'Waffle', 'Peanut', 'Zest'];
@@ -35,36 +27,11 @@ export function getSelf(): { id: string; name: string } {
 export function setSelfName(name: string): void {
   const self = { ...getSelf(), name: name.trim().slice(0, 40) || getSelf().name };
   getPlatform().storage.set(KEY, JSON.stringify(self));
-  void postUpdate({ name: self.name });
-}
-
-async function postUpdate(patch: { name?: string; model?: string | null }): Promise<void> {
-  try {
-    await fetch('/__shibalens/presence/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: getSelf().id, ...patch }),
-    });
-  } catch {
-    /* 离线时忽略 */
-  }
+  void getShare().updatePresence(self.id, { name: self.name });
 }
 
 export function reportModel(name: string | null): void {
-  void postUpdate({ model: name });
-}
-
-export function startPresence(onUpdate: (list: PresenceClient[]) => void): () => void {
-  const self = getSelf();
-  const es = new EventSource(`/__shibalens/presence?id=${encodeURIComponent(self.id)}&name=${encodeURIComponent(self.name)}`);
-  es.addEventListener('presence', (e) => {
-    try {
-      onUpdate(JSON.parse((e as MessageEvent<string>).data) as PresenceClient[]);
-    } catch {
-      /* ignore */
-    }
-  });
-  return () => es.close();
+  void getShare().updatePresence(getSelf().id, { model: name });
 }
 
 /** 粗略识别设备和浏览器，用来在悬停卡片上显示（androidPhone / wechat 这类值由界面翻译） */

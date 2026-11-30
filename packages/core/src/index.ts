@@ -7,4 +7,5 @@ export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';
 export { normalizeModel, isPart, isInternal } from './model';
 export { circleFrom3 } from './measure';
+export { groupCode } from './parts';
 export type * from './types';

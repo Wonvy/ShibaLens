@@ -1,8 +1,9 @@
-import { Copy, Globe, Power, Wifi, X } from 'lucide-react';
+import { Copy, Globe, KeyRound, Link2, Power, Radio, RefreshCw, Wifi, X } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useEffect, useRef, useState } from 'react';
-import { copyText, fetchShareInfo, setTunnel, shareCurrentModel, type ShareInfo } from '../actions';
+import { copyText, fetchShareInfo, setShareAccess, setShareRunning, setTunnel, shareCurrentModel, type ShareInfo } from '../actions';
 import { setState, toast, useStore, useT } from '../store';
+import { setSyncEnabled, setSyncFollow } from '../sync';
 import { cls, IconButton, Toggle } from './ui';
 
 export function QrImage({ text, size = 196 }: { text: string; size?: number }) {
@@ -49,6 +50,9 @@ export function ShareDialog() {
   const [lanIndex, setLanIndex] = useState(0);
   const [includeModel, setIncludeModel] = useState(true);
   const [modelPath, setModelPath] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const sync = useStore((s) => s.sync);
+  const syncFollow = useStore((s) => s.syncFollow);
   const timer = useRef<number>(0);
 
   const close = () => setState({ shareOpen: false });
@@ -110,6 +114,38 @@ export function ShareDialog() {
     }
   };
 
+  /** 桌面版：开启 / 停止内置的共享服务 */
+  const toggleRunning = async (on: boolean) => {
+    setBusy(true);
+    try {
+      await setShareRunning(on);
+    } catch (err) {
+      toast('error', 'share.startFailed', { detail: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+      setInfo(await fetchShareInfo());
+    }
+  };
+
+  const toggleSync = async (on: boolean) => {
+    setBusy(true);
+    await setSyncEnabled(on);
+    setBusy(false);
+    setInfo(await fetchShareInfo());
+  };
+
+  const changeAccess = async (patch: { required?: boolean; regenerate?: boolean }) => {
+    setBusy(true);
+    try {
+      await setShareAccess(patch);
+    } finally {
+      setBusy(false);
+      setInfo(await fetchShareInfo());
+    }
+  };
+
+  const desktop = info?.mode === 'desktop';
+  const access = info?.access;
   const lan = info?.lan ?? [];
   const lanUrl = lan[Math.min(lanIndex, lan.length - 1)];
   const tunnel = info?.tunnel;
@@ -134,8 +170,68 @@ export function ShareDialog() {
             </section>
           )}
 
-          {info && (
+          {info && !info.running && (
+            <section className="share-intro">
+              <div className="share-intro-icon">
+                <Radio size={22} />
+              </div>
+              <p className="hint">{t('share.desktopIntro')}</p>
+              <button type="button" className="btn primary" disabled={busy} onClick={() => void toggleRunning(true)}>
+                <Wifi size={15} />
+                {t('share.startSharing')}
+              </button>
+              <p className="hint">{t('share.endsOnClose')}</p>
+            </section>
+          )}
+
+          {info?.running && (
             <>
+              {info.isHost && access && (
+                <section>
+                  <h3>
+                    <KeyRound size={16} />
+                    {t('access.section')}
+                  </h3>
+                  <Toggle label={t('access.require')} checked={access.required} onChange={(on) => void changeAccess({ required: on })} />
+                  {access.required && access.code && (
+                    <div className="access-code">
+                      <span aria-label={t('access.section')}>
+                        {access.code.slice(0, 3)}
+                        <i />
+                        {access.code.slice(3)}
+                      </span>
+                      <IconButton
+                        label={t('access.copy')}
+                        tipSide="none"
+                        className="sm"
+                        onClick={async () => {
+                          if (await copyText(access.code ?? '')) toast('success', 'access.copied');
+                        }}
+                      >
+                        <Copy size={14} />
+                      </IconButton>
+                      <IconButton label={t('access.regenerate')} tipSide="none" className="sm" disabled={busy} onClick={() => void changeAccess({ regenerate: true })}>
+                        <RefreshCw size={14} />
+                      </IconButton>
+                    </div>
+                  )}
+                  <p className={cls('hint', !access.required && 'warn')}>{access.required ? t('access.hostHint') : t('access.offWarning')}</p>
+                </section>
+              )}
+
+              <section>
+                <h3>
+                  <Link2 size={16} />
+                  {t('sync.title')}
+                </h3>
+                {info.isHost ? (
+                  <Toggle label={t('sync.toggle')} checked={sync} onChange={(on) => void toggleSync(on)} />
+                ) : sync ? (
+                  <Toggle label={t('sync.follow')} checked={syncFollow} onChange={setSyncFollow} />
+                ) : null}
+                <p className="hint">{info.isHost ? t('sync.hint') : sync ? t('sync.clientHint') : t('sync.clientOff')}</p>
+              </section>
+
               {model && (
                 <section>
                   <Toggle label={t('share.includeModel')} checked={includeModel} onChange={setIncludeModel} />
@@ -206,6 +302,16 @@ export function ShareDialog() {
                 <p className="hint">{t('share.publicHint')}</p>
                 {info.mode === 'dev' && info.isHost && <p className="hint warn">{t('share.devWarning')}</p>}
               </section>
+
+              {desktop && info.isHost && (
+                <section className="share-stop">
+                  <p className="hint">{t('share.endsOnClose')}</p>
+                  <button type="button" className="btn ghost sm" disabled={busy} onClick={() => void toggleRunning(false)}>
+                    <Power size={13} />
+                    {t('share.stopSharing')}
+                  </button>
+                </section>
+              )}
             </>
           )}
         </div>

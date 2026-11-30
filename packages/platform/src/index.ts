@@ -39,8 +39,93 @@ export interface Updater {
   install(onProgress?: (ratio: number | null) => void): Promise<void>;
 }
 
+// ───────────────────────── 共享（局域网 / 外网 / 画面同步） ─────────────────────────
+
+export type TunnelState = 'off' | 'starting' | 'on' | 'error' | 'missing';
+
+export interface ShareInfo {
+  /** dev / preview：网页版的开发、预览服务器；desktop：桌面版内置的共享服务 */
+  mode: 'dev' | 'preview' | 'desktop';
+  /** 共享服务是否在运行（网页版一直在运行；桌面版要手动开启） */
+  running: boolean;
+  port: number;
+  /** 局域网地址（http://ip:port/） */
+  lan: string[];
+  /** 当前页面是不是主机本人（只有主机能开关外网、上传模型、开关画面同步） */
+  isHost: boolean;
+  tunnel: { state: TunnelState; url?: string; error?: string };
+  /** 画面同步是否开启 */
+  sync: boolean;
+  /**
+   * 访问密码（6 位数字，默认需要）：主机拿到 code；访客拿到 ok（自己有没有通过）。
+   * 老版本的服务没有这个字段，当作不需要密码。
+   */
+  access?: { required: boolean; code?: string; ok?: boolean };
+}
+
+/** 访客提交访问密码的结果 */
+export type ShareAuthResult = { ok: true } | { ok: false; error: 'wrong'; remaining?: number } | { ok: false; error: 'locked'; retryAfter: number };
+
+export interface SharePresence {
+  id: string;
+  name: string;
+  via: 'host' | 'lan' | 'public';
+  connectedAt: number;
+  /** 以下字段只有主机能收到 */
+  ip?: string;
+  userAgent?: string;
+  model?: string;
+}
+
+/** 画面同步的一条消息：from 是发送者的访客 id，patch 是变化的部分（相机、显示模式、模型…） */
+export interface ShareSyncMessage {
+  from: string;
+  patch: Record<string, unknown>;
+}
+
+export interface ShareSyncState {
+  enabled: boolean;
+  /** 合并后的最新画面状态，后加入的人用它对齐 */
+  snapshot: Record<string, unknown>;
+}
+
+export interface ShareHandlers {
+  presence(list: SharePresence[]): void;
+  sync(message: ShareSyncMessage): void;
+  syncState(state: ShareSyncState): void;
+  /** 有人在操作（访客 id），头像亮起来 */
+  activity(id: string): void;
+  /** 连接被服务端关掉了（例如主机打开了访问密码），需要重新检查状态 */
+  closed?(): void;
+}
+
+/** 共享服务的通信方式：网页版走同源 HTTP + SSE，桌面版走 Tauri 命令和事件 */
+export interface ShareTransport {
+  /** 页面不是由 ShibaLens 自己的服务提供时返回 null */
+  info(): Promise<ShareInfo | null>;
+  /** 桌面版：开启 / 关闭共享服务 */
+  setRunning?(on: boolean): Promise<void>;
+  setTunnel(on: boolean): Promise<void>;
+  /** 把当前模型交给共享服务，返回可以拼到 ?model= 后面的路径 */
+  uploadModel(body: Blob): Promise<string | null>;
+  /** 连接在线列表和画面同步，返回断开的函数 */
+  connect(self: { id: string; name: string }, handlers: ShareHandlers): () => void;
+  updatePresence(id: string, patch: { name?: string; model?: string | null }): Promise<void>;
+  /** 开关画面同步（只有主机能调用），开启时带上当前的完整画面状态 */
+  setSync(on: boolean, snapshot: Record<string, unknown>): Promise<void>;
+  sendSync(message: ShareSyncMessage): Promise<void>;
+  /** 主机：开关访问密码、换一个密码 */
+  setAccess(patch: { required?: boolean; regenerate?: boolean }): Promise<void>;
+  /** 访客：提交访问密码 */
+  submitCode(code: string): Promise<ShareAuthResult>;
+  /** 告诉大家「我在操作」 */
+  sendActivity(id: string): Promise<void>;
+}
+
 export interface Platform {
   readonly kind: 'web' | 'desktop';
+  /** 桌面版内置的共享服务；网页版用开发服务器提供的接口（不在这里） */
+  readonly share?: ShareTransport;
   pickFiles(options?: PickFilesOptions): Promise<File[]>;
   saveFile(fileName: string, data: Blob): Promise<void>;
   readonly storage: KeyValueStorage;

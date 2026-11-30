@@ -1,5 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
+
+mod share;
 
 /// 启动参数里带的文件（Windows / Linux 双击关联文件时）以及 macOS 「打开方式」传进来的文件，
 /// 先存起来，等前端准备好后来取。
@@ -24,7 +26,21 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(PendingFiles(Mutex::new(args)))
-        .invoke_handler(tauri::generate_handler![take_pending_files])
+        .manage(share::Share::new())
+        .invoke_handler(tauri::generate_handler![
+            take_pending_files,
+            share::share_info,
+            share::share_start,
+            share::share_stop,
+            share::share_tunnel,
+            share::share_model,
+            share::share_hello,
+            share::share_presence,
+            share::share_sync_state,
+            share::share_sync_send,
+            share::share_access,
+            share::share_activity,
+        ])
         .build(tauri::generate_context!())
         .expect("error while building ShibaLens")
         .run(|app, event| {
@@ -40,6 +56,12 @@ pub fn run() {
                     state.0.lock().unwrap().extend(paths.iter().cloned());
                 }
                 let _ = app.emit("open-files", paths);
+            }
+            // 程序退出：共享服务随进程结束，外网隧道（cloudflared 子进程）要手动关掉
+            if let tauri::RunEvent::Exit = &event {
+                if let Some(share) = app.try_state::<Arc<share::Share>>() {
+                    share.stop_tunnel();
+                }
             }
             let _ = (app, event);
         });

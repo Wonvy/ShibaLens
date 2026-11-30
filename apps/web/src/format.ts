@@ -1,14 +1,17 @@
-import type { LengthUnit, MeasureFormatter } from '@shibalens/core';
+import type { LengthUnit, MeasureFormatter, PartGroup } from '@shibalens/core';
+import type { TFunction } from './i18n';
 
 /**
  * 数值显示：已知公制单位统一换算成毫米（面积 mm²、体积 cm³），英寸保持英寸，未知单位显示原始数值。
  */
 
-function scaleOf(unit: LengthUnit): number {
+/** 显示时 1 个模型单位乘以多少（米、厘米换成毫米） */
+export function scaleOf(unit: LengthUnit): number {
   return unit === 'm' ? 1000 : unit === 'cm' ? 10 : 1;
 }
 
-function suffixOf(unit: LengthUnit): string {
+/** 显示用的单位后缀：mm / in / 空（未知单位） */
+export function suffixOf(unit: LengthUnit): string {
   if (unit === 'm' || unit === 'cm' || unit === 'mm') return 'mm';
   if (unit === 'inch') return 'in';
   return '';
@@ -68,4 +71,18 @@ export function measureFormatter(unit: LengthUnit, lang: string): MeasureFormatt
     angle: (d) => formatAngle(d, lang),
     point: (p) => formatPoint(p, unit, lang),
   };
+}
+
+/** 一种零件的显示名称 */
+export function groupLabel(g: Pick<PartGroup, 'name' | 'nameKey'>, t: TFunction): string {
+  return g.name || t((g.nameKey ?? 'tree.unnamedPart') as never);
+}
+
+/** 材质名：材质库的内置材质存的是 i18n key */
+export function materialName(name: string, t: TFunction): string {
+  if (/^[a-z]+(\.[\w-]+)+$/.test(name)) {
+    const translated = t(name as never);
+    if (translated !== name) return translated;
+  }
+  return name;
 }

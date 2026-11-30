@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
-import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type StandardView, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
+import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type StandardView, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type PartsReport, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
 import { navPreset, type NavPresetId } from './navigation';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type MaterialLibrary, type RecentEntry , type DetectedFolder } from '@shibalens/platform';
@@ -39,7 +39,8 @@ export interface AppState {
   lang: string;
   customPacks: Record<string, LanguagePack>;
   quality: MeshQuality;
-  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean };
+  /** parts：零件清单（同时进入平铺视图） */
+  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; parts: boolean };
   /** 右侧面板显示哪个标签页 */
   rightTab: 'info' | 'material' | 'render';
   customMaterials: MaterialDef[];
@@ -72,6 +73,17 @@ export interface AppState {
   /** 选中对象的材质被修改时递增 */
   materialVersion: number;
 
+  // 零件清单 & 平铺
+  partsReport: PartsReport | null;
+  /** 正在分析零件（0..1） */
+  partsAnalyzing: number | null;
+  /** 平铺系数：0 = 装配状态，1 = 平铺 */
+  tile: number;
+  /** 平铺时相同零件叠成一摞 */
+  tileStack: boolean;
+  /** 平铺时显示编号和尺寸标注 */
+  tileLabels: boolean;
+
   // 测量
   measureTool: MeasureTool;
   measurements: Measurement[];
@@ -98,6 +110,14 @@ export interface AppState {
   libraryScanning: Record<string, number | undefined>;
   /** 在线访客（只有页面由 ShibaLens 服务提供时才有） */
   presence: import('./presence').PresenceClient[];
+  /** 画面同步开着（主机在共享面板里开关） */
+  sync: boolean;
+  /** 访客自己是否跟随同步（可以暂停，自己随便看） */
+  syncFollow: boolean;
+  /** 访问密码：unknown = 还在检查；required = 访客要先输入密码；ok = 通过了（或不需要） */
+  shareAuth: 'unknown' | 'required' | 'ok';
+  /** 在线访客最近一次操作的时间（访客 id → Date.now()），用来点亮头像 */
+  presenceActive: Record<string, number>;
 
   // 其他界面状态
   settingsOpen: boolean;
@@ -122,6 +142,8 @@ const KEYS = {
   navPreset: 'shibalens.navPreset',
   invertWheel: 'shibalens.invertWheel',
   autoUpdate: 'shibalens.autoUpdate',
+  tileStack: 'shibalens.tileStack',
+  tileLabels: 'shibalens.tileLabels',
 } as const;
 
 const storage = getPlatform().storage;
@@ -146,7 +168,7 @@ export const useStore = create<AppState>()(() => ({
   customPacks: readJson<Record<string, LanguagePack>>(KEYS.packs, {}),
   quality: (storage.get(KEYS.quality) as MeshQuality | null) ?? 'normal',
   // 爆炸 / 测量面板不跨会话保留，避免一打开就处在测量模式
-  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false },
+  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false, parts: false },
   rightTab: 'info',
   customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
   illustration: { ...DEFAULT_ILLUSTRATION, ...readJson<Partial<IllustrationSettings>>(KEYS.illustration, {}) },
@@ -175,6 +197,12 @@ export const useStore = create<AppState>()(() => ({
   explodeMode: 'hierarchical',
   explode: 0,
 
+  partsReport: null,
+  partsAnalyzing: null,
+  tile: 0,
+  tileStack: storage.get(KEYS.tileStack) === '1',
+  tileLabels: storage.get(KEYS.tileLabels) !== '0',
+
   measureTool: 'distance',
   measurements: [],
   measurePending: 0,
@@ -189,6 +217,10 @@ export const useStore = create<AppState>()(() => ({
   recent: [],
   update: { state: 'idle' },
   presence: [],
+  sync: false,
+  syncFollow: true,
+  shareAuth: 'unknown',
+  presenceActive: {},
   libraries: [],
   libraryScans: {},
   libraryAccess: {},
@@ -217,6 +249,8 @@ useStore.subscribe((s, prev) => {
   if (s.navPreset !== prev.navPreset) storage.set(KEYS.navPreset, s.navPreset);
   if (s.invertWheel !== prev.invertWheel) storage.set(KEYS.invertWheel, s.invertWheel ? '1' : '0');
   if (s.autoUpdate !== prev.autoUpdate) storage.set(KEYS.autoUpdate, s.autoUpdate ? '1' : '0');
+  if (s.tileStack !== prev.tileStack) storage.set(KEYS.tileStack, s.tileStack ? '1' : '0');
+  if (s.tileLabels !== prev.tileLabels) storage.set(KEYS.tileLabels, s.tileLabels ? '1' : '0');
 });
 
 export function useT(): TFunction {
