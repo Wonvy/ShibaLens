@@ -222,7 +222,7 @@ scripts/       示例模型和 README 截图
 
 ## 许可
 
-DWG 支持用到了 LibreDWG（GPL-3.0），所以 ShibaLens 按 **GPL-3.0-or-later** 发布。需要不含 GPL 代码的版本时，删掉 `apps/web/src/main.tsx` 里的 `registerDwg()` 调用和 `apps/web/package.json` 里的 `@shibalens/loader-dwg` 依赖即可，其他代码不依赖它。
+DWG 支持用到了 LibreDWG（GPL-3.0），所以 ShibaLens 按 **GPL-3.0-or-later** 发布（[许可证全文](LICENSE)）。需要不含 GPL 代码的版本时，删掉 `apps/web/src/main.tsx` 里的 `registerDwg()` 调用和 `apps/web/package.json` 里的 `@shibalens/loader-dwg` 依赖即可，其他代码不依赖它。
 
 | 库 | 许可 | 用途 |
 |---|---|---|

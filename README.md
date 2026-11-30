@@ -222,7 +222,7 @@ Export the current language or a template in **Settings → Language**, translat
 
 ## License
 
-ShibaLens is released under **GPL-3.0-or-later** because DWG support uses LibreDWG (GPL-3.0). If you need a build without GPL code, remove the `registerDwg()` call in `apps/web/src/main.tsx` and the `@shibalens/loader-dwg` dependency in `apps/web/package.json`; nothing else depends on it.
+ShibaLens is released under **GPL-3.0-or-later** ([full text](LICENSE)) because DWG support uses LibreDWG (GPL-3.0). If you need a build without GPL code, remove the `registerDwg()` call in `apps/web/src/main.tsx` and the `@shibalens/loader-dwg` dependency in `apps/web/package.json`; nothing else depends on it.
 
 | Library | License | Used for |
 |---|---|---|
