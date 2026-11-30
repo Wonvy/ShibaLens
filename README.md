@@ -16,8 +16,8 @@
 <br />
 
 <a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64-setup.exe"><img src="https://img.shields.io/badge/Windows-Download%20installer-0078D6?style=for-the-badge" alt="Download for Windows" /></a>
-<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_aarch64.dmg"><img src="https://img.shields.io/badge/macOS-Apple%20silicon-1d2433?style=for-the-badge" alt="Download for macOS (Apple silicon)" /></a>
-<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_x64.dmg"><img src="https://img.shields.io/badge/macOS-Intel-5b6068?style=for-the-badge" alt="Download for macOS (Intel)" /></a>
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_darwin_aarch64.dmg"><img src="https://img.shields.io/badge/macOS-Apple%20silicon-1d2433?style=for-the-badge" alt="Download for macOS (Apple silicon)" /></a>
+<a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_darwin_x64.dmg"><img src="https://img.shields.io/badge/macOS-Intel-5b6068?style=for-the-badge" alt="Download for macOS (Intel)" /></a>
 <a href="https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.AppImage"><img src="https://img.shields.io/badge/Linux-AppImage-e95420?style=for-the-badge" alt="Download for Linux" /></a>
 
 </div>
@@ -38,8 +38,8 @@
 | System | Download | Notes |
 |---|---|---|
 | **Windows 10 / 11** | [**Installer (.exe)**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64-setup.exe) · [.msi](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_windows_x64.msi) | The installer follows your system language (English / 简体中文) |
-| **macOS · Apple silicon** (M1 – M4) | [**ShibaLens_macos_aarch64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_aarch64.dmg) | macOS 11 or later |
-| **macOS · Intel** | [**ShibaLens_macos_x64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_macos_x64.dmg) | macOS 11 or later |
+| **macOS · Apple silicon** (M1 – M4) | [**ShibaLens_darwin_aarch64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_darwin_aarch64.dmg) | macOS 11 or later |
+| **macOS · Intel** | [**ShibaLens_darwin_x64.dmg**](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_darwin_x64.dmg) | macOS 11 or later |
 | **Linux** | [AppImage](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.AppImage) · [.deb](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_amd64.deb) · [.rpm](https://github.com/Wonvy/ShibaLens/releases/latest/download/ShibaLens_linux_x86_64.rpm) | x86-64 |
 
 The links always point to the newest version. Older versions are on the [Releases](https://github.com/Wonvy/ShibaLens/releases) page.

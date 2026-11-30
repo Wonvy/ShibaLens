@@ -87,8 +87,8 @@ jobs:
             | System 系统 | Download 下载 |
             |---|---|
             | Windows 10 / 11 | `ShibaLens_windows_x64-setup.exe` (recommended 推荐) · `ShibaLens_windows_x64.msi` |
-            | macOS · Apple silicon (M1–M4) | `ShibaLens_macos_aarch64.dmg` |
-            | macOS · Intel | `ShibaLens_macos_x64.dmg` |
+            | macOS · Apple silicon (M1–M4) | `ShibaLens_darwin_aarch64.dmg` |
+            | macOS · Intel | `ShibaLens_darwin_x64.dmg` |
             | Linux | `ShibaLens_linux_amd64.AppImage` · `.deb` · `.rpm` |
 
             - **macOS**: the app is not notarized yet. On first launch, right-click ShibaLens in Applications → Open. 安装包未经 Apple 公证，第一次打开请在「应用程序」里右键 →「打开」。
