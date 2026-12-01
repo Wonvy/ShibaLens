@@ -108,11 +108,13 @@ function readModelBase64(): string {
   return document.getElementById('sl-model')?.textContent?.trim() ?? '';
 }
 
-async function decodeModel(b64: string): Promise<ArrayBuffer> {
+async function decodeModel(b64: string, onDecompress?: () => void): Promise<ArrayBuffer> {
   const res = await fetch(`data:application/octet-stream;base64,${b64}`);
   const buf = await res.arrayBuffer();
   const raw = new Uint8Array(buf);
   if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+    onDecompress?.();
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const unzipped = gunzipSync(raw);
     return unzipped.buffer.slice(unzipped.byteOffset, unzipped.byteOffset + unzipped.byteLength);
   }
@@ -253,14 +255,27 @@ function start(): void {
   const activeCamera = (): THREE.PerspectiveCamera | THREE.OrthographicCamera => (projection === 'perspective' ? perspCam : orthoCam);
 
   const controls = new CameraControls(perspCam, canvas);
-  controls.dollyToCursor = true;
+  controls.dollyToCursor = !touch;
   controls.smoothTime = 0.12;
   controls.draggingSmoothTime = 0.04;
   controls.mouseButtons.right = CameraControls.ACTION.TRUCK;
   controls.mouseButtons.middle = CameraControls.ACTION.ROTATE;
+  controls.touches.one = CameraControls.ACTION.TOUCH_ROTATE;
+  controls.touches.two = CameraControls.ACTION.TOUCH_DOLLY_TRUCK;
+  controls.touches.three = CameraControls.ACTION.TOUCH_TRUCK;
+  if (touch) {
+    controls.azimuthRotateSpeed = 1.15;
+    controls.polarRotateSpeed = 1.15;
+  }
 
   let needsRender = true;
+  let userInteracted = false;
+  let modelReady = false;
+  let resizeFitRaf = 0;
   controls.addEventListener('update', () => (needsRender = true));
+  controls.addEventListener('controlstart', () => {
+    userInteracted = true;
+  });
 
   const updateOrthoFrustum = () => {
     const w = Math.max(1, viewport.clientWidth);
@@ -300,6 +315,8 @@ function start(): void {
       orthoCam.add(headlight, headlight.target);
       controls.camera = orthoCam;
       controls.mouseButtons.wheel = CameraControls.ACTION.ZOOM;
+      controls.touches.two = CameraControls.ACTION.TOUCH_ZOOM_TRUCK;
+      controls.touches.three = CameraControls.ACTION.TOUCH_TRUCK;
       const safeDist = Math.max(dist, radius * 4);
       const p = target.clone().addScaledVector(dir, safeDist);
       void controls.setLookAt(p.x, p.y, p.z, target.x, target.y, target.z, false);
@@ -311,6 +328,8 @@ function start(): void {
       perspCam.add(headlight, headlight.target);
       controls.camera = perspCam;
       controls.mouseButtons.wheel = CameraControls.ACTION.DOLLY;
+      controls.touches.two = CameraControls.ACTION.TOUCH_DOLLY_TRUCK;
+      controls.touches.three = CameraControls.ACTION.TOUCH_TRUCK;
       const p = target.clone().addScaledVector(dir, Math.max(dist, radius * 0.05));
       void controls.setLookAt(p.x, p.y, p.z, target.x, target.y, target.z, false);
     }
@@ -351,6 +370,8 @@ function start(): void {
     void controls.rotateTo(nearestAngle(controls.azimuthAngle, azimuth), polar, animate);
   };
 
+  let viewCube: ViewCube | null = null;
+
   const resize = () => {
     const w = Math.max(1, viewport.clientWidth);
     const h = Math.max(1, viewport.clientHeight);
@@ -358,9 +379,17 @@ function start(): void {
     perspCam.aspect = w / h;
     perspCam.updateProjectionMatrix();
     updateOrthoFrustum();
+    viewCube?.setSize(w <= 760 ? 74 : touch ? 84 : 104);
     needsRender = true;
+    if (modelReady && !userInteracted && !resizeFitRaf) {
+      resizeFitRaf = requestAnimationFrame(() => {
+        resizeFitRaf = 0;
+        if (modelReady && !userInteracted) fitBox(visibleBox(), false, visibleCorners());
+      });
+    }
   };
   new ResizeObserver(resize).observe(viewport);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
   resize();
 
   // ── 模型、显示风格、爆炸
@@ -378,6 +407,13 @@ function start(): void {
   let selected: THREE.Mesh | null = null;
   const hiddenRoots = new Set<THREE.Object3D>();
 
+  const boxCorners = (box: THREE.Box3, out: THREE.Vector3[] = []): THREE.Vector3[] => {
+    for (let i = 0; i < 8; i++) {
+      out.push(new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+    }
+    return out;
+  };
+
   const visibleBox = () => {
     const box = new THREE.Box3();
     for (const m of meshes) {
@@ -388,11 +424,112 @@ function start(): void {
     return box.isEmpty() ? new THREE.Box3().setFromObject(model) : box;
   };
 
-  const fitBox = (box: THREE.Box3, animate = true) => {
+  const visibleCorners = (): THREE.Vector3[] => {
+    const pts: THREE.Vector3[] = [];
+    const tmp = new THREE.Box3();
+    for (const m of meshes) {
+      let vis = m.visible;
+      for (let p = m.parent; p && vis; p = p.parent) if (!p.visible) vis = false;
+      if (!vis) continue;
+      tmp.setFromObject(m);
+      if (!tmp.isEmpty()) boxCorners(tmp, pts);
+    }
+    return pts.length ? pts : boxCorners(visibleBox());
+  };
+
+  /**
+   * 按当前相机朝向精确投影包围角点，让产品尽量填满顶部与底部 HUD 之间的可视区域，
+   * 兼顾桌面横屏与手机竖屏，开屏即处于最清晰的最大化构图。
+   */
+  const fitBox = (box: THREE.Box3, animate = true, corners?: THREE.Vector3[], viewDir?: THREE.Vector3) => {
     if (box.isEmpty()) return;
-    const sphere = box.getBoundingSphere(new THREE.Sphere());
-    sphere.radius = Math.max(sphere.radius * 1.08, radius * 1e-3);
-    void controls.fitToSphere(sphere, animate);
+    const pts = corners?.length ? corners : boxCorners(box);
+    const curTarget = controls.getTarget(new THREE.Vector3());
+    const curPos = controls.getPosition(new THREE.Vector3());
+    const dir = (viewDir ? viewDir.clone() : curPos.sub(curTarget));
+    if (dir.lengthSq() < 1e-12) dir.set(...VIEWS.iso);
+    dir.normalize();
+
+    const upHint = activeCamera().up;
+    const right = new THREE.Vector3().crossVectors(upHint, dir);
+    if (right.lengthSq() < 1e-8) {
+      const az = controls.azimuthAngle;
+      right.set(Math.cos(az), 0, -Math.sin(az));
+    }
+    right.normalize();
+    const up = new THREE.Vector3().crossVectors(dir, right).normalize();
+
+    let minR = Infinity;
+    let maxR = -Infinity;
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minD = Infinity;
+    let maxD = -Infinity;
+    for (const p of pts) {
+      const r = p.dot(right);
+      const u = p.dot(up);
+      const d = p.dot(dir);
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (d < minD) minD = d;
+      if (d > maxD) maxD = d;
+    }
+
+    const center = new THREE.Vector3()
+      .addScaledVector(right, (minR + maxR) * 0.5)
+      .addScaledVector(up, (minU + maxU) * 0.5)
+      .addScaledVector(dir, (minD + maxD) * 0.5);
+
+    const w = Math.max(1, viewport.clientWidth);
+    const h = Math.max(1, viewport.clientHeight);
+    const aspect = w / h;
+    const mobile = w <= 760;
+    const topHud = mobile ? 52 : 64;
+    const bottomHud = mobile ? 124 : 68;
+    const sideHud = mobile ? 14 : 24;
+    const availW = Math.max(w * 0.65, w - sideHud * 2);
+    const availH = Math.max(h * 0.55, h - topHud - bottomHud);
+    const fillW = (availW / w) * 0.92;
+    const fillH = (availH / h) * 0.92;
+    const vShiftPx = (bottomHud - topHud) * 0.5;
+
+    if (projection === 'perspective') {
+      const tanV = Math.tan(THREE.MathUtils.degToRad(perspCam.fov) * 0.5);
+      const tanH = tanV * aspect;
+      const tmp = new THREE.Vector3();
+      let dist = Math.max(radius * 0.2, (maxD - minD) * 0.55);
+      for (const p of pts) {
+        tmp.subVectors(p, center);
+        const rx = Math.abs(tmp.dot(right));
+        const uy = Math.abs(tmp.dot(up));
+        const dz = tmp.dot(dir);
+        dist = Math.max(dist, rx / (tanH * fillW) + dz, uy / (tanV * fillH) + dz);
+      }
+      const worldShift = (vShiftPx / h) * (2 * dist * tanV);
+      const aim = center.clone().addScaledVector(up, -worldShift);
+      void controls.setLookAt(aim.x + dir.x * dist, aim.y + dir.y * dist, aim.z + dir.z * dist, aim.x, aim.y, aim.z, animate);
+    } else {
+      const spanW = Math.max(maxR - minR, 1e-4);
+      const spanH = Math.max(maxU - minU, 1e-4);
+      const neededH = Math.max(spanH / fillH, spanW / (aspect * fillW), radius * 0.05);
+      const targetZoom = orthoHeight / neededH;
+      const worldShift = (vShiftPx / h) * neededH;
+      const aim = center.clone().addScaledVector(up, -worldShift);
+      const safeDist = Math.max(controls.distance, radius * 4);
+      void controls.setLookAt(
+        aim.x + dir.x * safeDist,
+        aim.y + dir.y * safeDist,
+        aim.z + dir.z * safeDist,
+        aim.x,
+        aim.y,
+        aim.z,
+        animate,
+      );
+      void controls.zoomTo(targetZoom, animate);
+    }
+    needsRender = true;
   };
 
   const refreshMaterials = () => {
@@ -403,7 +540,6 @@ function start(): void {
   };
 
   // ── ViewCube
-  let viewCube: ViewCube | null = null;
   const vcWrap = el('div', 'sl-viewcube');
   const vcHost = el('div');
   const vcHome = el('button', 'sl-vc-home', svg('home', 13));
@@ -431,7 +567,7 @@ function start(): void {
         },
         orbit: (az, polar) => void controls.rotate(az, polar, false),
       },
-      touch ? 84 : 104,
+      viewport.clientWidth <= 760 ? 74 : touch ? 84 : 104,
     );
     vcHost.appendChild(viewCube.element);
     viewCube.setLabels({
@@ -567,11 +703,14 @@ function start(): void {
     explodeMode = config.explodeMode ?? 'hierarchical';
     setExplode(config.initialExplode ?? 0);
     refreshMaterials();
-    if (config.camera) applyCameraState(config.camera, true);
-    else {
+    userInteracted = false;
+    if (config.camera) {
+      setProjection(config.camera.projection);
+      const d = new THREE.Vector3(...config.camera.position).sub(new THREE.Vector3(...config.camera.target));
+      fitBox(visibleBox(), true, visibleCorners(), d);
+    } else {
       setProjection('perspective');
-      lookFrom(new THREE.Vector3(...VIEWS.iso), true);
-      fitBox(visibleBox(), true);
+      fitBox(visibleBox(), true, visibleCorners(), new THREE.Vector3(...VIEWS.iso));
     }
     updateStyleUi();
     refreshPartsUi();
@@ -740,6 +879,12 @@ function start(): void {
 
     const vw = viewport.clientWidth;
     const vh = viewport.clientHeight;
+    if (vw <= 760) {
+      card.classList.add('mobile-sheet');
+      card.style.visibility = '';
+      pinCard = card;
+      return;
+    }
     const cw = card.offsetWidth || 248;
     const ch = card.offsetHeight || 180;
     const left =
@@ -757,6 +902,7 @@ function start(): void {
 
   const focusAnnotation = (ann: PlayerAnnotation) => {
     activePinId = ann.id;
+    selected = ann.partIndex !== undefined && meshes[ann.partIndex] ? meshes[ann.partIndex] : null;
     applySnapshot(ann.camera, ann.explode, ann.displayMode);
     renderPinsDom();
     renderAnnotationsList();
@@ -769,7 +915,17 @@ function start(): void {
     annotations.forEach((ann, idx) => {
       const btn = el('button', `sl-pin ${ann.kind}`);
       btn.type = 'button';
-      btn.textContent = String(idx + 1);
+      if (ann.thumbnail) {
+        btn.classList.add('has-thumb');
+        const img = el('img', 'sl-pin-img');
+        img.src = ann.thumbnail;
+        img.alt = ann.title || `#${idx + 1}`;
+        const badge = el('span', `sl-pin-num ${ann.kind}`);
+        badge.textContent = String(idx + 1);
+        btn.append(img, badge);
+      } else {
+        btn.textContent = String(idx + 1);
+      }
       btn.addEventListener('pointerenter', () => {
         clearTimeout(pinHoverTimer);
         if (placing || editorEl) return;
@@ -869,7 +1025,10 @@ function start(): void {
       marquee.style.height = `${opts.anchorRect.h}px`;
     }
 
+    let detachVv: (() => void) | null = null;
     const close = () => {
+      detachVv?.();
+      detachVv = null;
       box.remove();
       editorEl = null;
       closeEditor = null;
@@ -937,28 +1096,45 @@ function start(): void {
     root.appendChild(box);
     autoGrow();
 
-    // 紧贴框选聚光区正下方放置（空间不足则翻到上方），钳制在可视区域内
-    const vw = viewport.clientWidth;
-    const vh = viewport.clientHeight;
-    const ew = box.offsetWidth || 320;
-    const eh = box.offsetHeight || 44;
-    let left: number;
-    let top: number;
-    if (opts.anchorRect) {
-      const ar = opts.anchorRect;
-      left = Math.min(Math.max(12, ar.x), Math.max(12, vw - ew - 12));
-      top = ar.y + ar.h + 10 + eh <= vh - 12 ? ar.y + ar.h + 10 : Math.max(12, ar.y - eh - 10);
-      top = Math.min(Math.max(12, top), Math.max(12, vh - eh - 12));
-    } else {
-      left = Math.max(12, Math.round((vw - ew) / 2));
-      top = Math.max(12, Math.round((vh - eh) / 2));
+    // 紧贴框选聚光区正下方放置（空间不足则翻到上方），兼容移动端软键盘弹出不被遮挡
+    const repositionEditor = () => {
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const vv = window.visualViewport;
+      const maxBottom = vv ? Math.min(vh - 10, vv.offsetTop + vv.height - 10) : vh - 12;
+      const ew = box.offsetWidth || 320;
+      const eh = box.offsetHeight || 44;
+      let left: number;
+      let top: number;
+      if (opts.anchorRect) {
+        const ar = opts.anchorRect;
+        left = Math.min(Math.max(12, ar.x), Math.max(12, vw - ew - 12));
+        top = ar.y + ar.h + 10 + eh <= maxBottom ? ar.y + ar.h + 10 : Math.max(12, ar.y - eh - 10);
+        top = Math.min(Math.max(12, top), Math.max(12, maxBottom - eh));
+      } else {
+        left = Math.max(12, Math.round((vw - ew) / 2));
+        top = Math.max(12, Math.round((maxBottom - eh) / 2));
+      }
+      box.style.left = `${left}px`;
+      box.style.top = `${top}px`;
+    };
+    repositionEditor();
+    if (window.visualViewport) {
+      const vv = window.visualViewport;
+      vv.addEventListener('resize', repositionEditor);
+      vv.addEventListener('scroll', repositionEditor);
+      detachVv = () => {
+        vv.removeEventListener('resize', repositionEditor);
+        vv.removeEventListener('scroll', repositionEditor);
+      };
     }
-    box.style.left = `${left}px`;
-    box.style.top = `${top}px`;
     box.style.visibility = '';
     editorEl = box;
     syncBanner();
-    setTimeout(() => bodyInput.focus(), 20);
+    setTimeout(() => {
+      bodyInput.focus();
+      repositionEditor();
+    }, 20);
   };
 
   // ── 截图合成（支持是否包含标注气泡 + 复制/保存）
@@ -1029,6 +1205,7 @@ function start(): void {
     openPopBtn?.classList.remove('active');
     openPop = null;
     openPopBtn = null;
+    root.classList.remove('sl-pop-open');
   };
 
   const togglePop = (pop: HTMLElement, btn: HTMLButtonElement) => {
@@ -1038,10 +1215,30 @@ function start(): void {
     }
     closePop();
     pop.style.display = 'block';
+    pop.style.transform = 'none';
+    const rootRect = root.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const popW = pop.offsetWidth || 180;
+    const left = Math.min(
+      Math.max(12, btnRect.left - rootRect.left + btnRect.width / 2 - popW / 2),
+      Math.max(12, rootRect.width - popW - 12),
+    );
+    pop.style.left = `${left}px`;
     btn.classList.add('active');
     openPop = pop;
     openPopBtn = btn;
+    root.classList.add('sl-pop-open');
   };
+
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (openPop && !openPop.contains(e.target as Node) && !openPopBtn?.contains(e.target as Node)) {
+        closePop();
+      }
+    },
+    true,
+  );
 
   // ── 工具栏构建
   const mkBtn = (iconName: string, label: string, onClick: () => void, text = '') => {
@@ -1054,73 +1251,113 @@ function start(): void {
     return b;
   };
 
-  // 1) 爆炸弹出层（极简：仅滑块 + 自动拆装播放 + 收起）
-  const explodePop = el('div', 'sl-pop');
-  explodePop.style.display = 'none';
-  root.appendChild(explodePop);
+  // 1) 工具栏直接内嵌爆炸进度条（拖滑块 / 播放 / 归零）
+  let explodeInline: HTMLElement | null = null;
   let explodeSlider: HTMLInputElement | null = null;
   let explodePctEl: HTMLElement | null = null;
   let explodePlayBtn: HTMLButtonElement | null = null;
+  let resetExBtn: HTMLButtonElement | null = null;
 
   const updateExplodeUi = () => {
     if (explodeSlider) explodeSlider.value = String(Math.round(explodeFactor * 100));
     if (explodePctEl) explodePctEl.textContent = `${Math.round(explodeFactor * 100)}%`;
-    if (explodePlayBtn) explodePlayBtn.innerHTML = svg(explodePlaying ? 'pause' : 'play', 14);
+    if (explodePlayBtn) {
+      explodePlayBtn.innerHTML = svg(explodePlaying ? 'pause' : 'play', 13);
+      explodePlayBtn.title = explodePlaying ? L('explodePause') : L('explodePlay');
+      explodePlayBtn.setAttribute('aria-label', explodePlayBtn.title);
+    }
+    if (resetExBtn) resetExBtn.style.display = explodeFactor > 0.001 ? 'grid' : 'none';
   };
 
-  let explodeBtn: HTMLButtonElement | null = null;
   if (features.explode) {
-    const head = el('div', 'sl-pop-head');
-    const title = el('span');
-    title.textContent = L('explode');
-    explodePctEl = el('span');
-    head.append(title, explodePctEl);
-
-    const sliderRow = el('div', 'sl-pop-row');
-    explodePlayBtn = el('button', 'sl-icon-sm', svg('play', 14));
+    explodeInline = el('div', 'sl-explode-inline');
+    explodePlayBtn = el('button', 'sl-icon-sm', svg('play', 13));
     explodePlayBtn.type = 'button';
     explodePlayBtn.title = L('explodePlay');
+    explodePlayBtn.setAttribute('aria-label', L('explodePlay'));
     explodePlayBtn.onclick = () => {
       explodePlaying = !explodePlaying;
       updateExplodeUi();
     };
-    explodeSlider = el('input', 'sl-slider');
+
+    explodeSlider = el('input', 'sl-slider sl-explode-slider');
     explodeSlider.type = 'range';
     explodeSlider.min = '0';
     explodeSlider.max = '100';
+    explodeSlider.value = String(Math.round(explodeFactor * 100));
+    explodeSlider.title = L('explode');
+    explodeSlider.setAttribute('aria-label', L('explode'));
     explodeSlider.addEventListener('input', () => {
       explodePlaying = false;
       setExplode(Number(explodeSlider!.value) / 100);
     });
-    const resetExBtn = el('button', 'sl-icon-sm', svg('reset', 14));
+
+    explodePctEl = el('span', 'sl-explode-pct');
+    explodePctEl.textContent = `${Math.round(explodeFactor * 100)}%`;
+
+    resetExBtn = el('button', 'sl-icon-sm', svg('reset', 13));
     resetExBtn.type = 'button';
     resetExBtn.title = L('explodeReset');
+    resetExBtn.setAttribute('aria-label', L('explodeReset'));
+    resetExBtn.style.display = 'none';
     resetExBtn.onclick = () => {
       explodePlaying = false;
       setExplode(0);
     };
-    sliderRow.append(explodePlayBtn, explodeSlider, resetExBtn);
 
-    explodePop.append(head, sliderRow);
-    explodeBtn = mkBtn('explode', L('explode'), () => togglePop(explodePop, explodeBtn!));
+    explodeInline.append(explodePlayBtn, explodeSlider, explodePctEl, resetExBtn);
+    toolbar.append(explodeInline, el('span', 'sl-sep'));
   }
 
-  // 2) 一键切换显示风格（保留设计师初始风格 vs 着色对比）
-  const initialMode: DisplayMode = config.displayMode ?? 'shaded';
-  const altMode: DisplayMode = initialMode === 'shaded' ? 'shadedEdges' : 'shaded';
-  let styleBtn: HTMLButtonElement | null = null;
-  const updateStyleUi = () => {
-    styleBtn?.classList.toggle('active', displayMode !== initialMode);
+  // 2) 显示风格弹出菜单（支持 着色 / 边线 / 说明书 / 消隐线 / 透视 / 线框 全模式切换）
+  const STYLE_MODES: { mode: DisplayMode; labelKey: PlayerLabel }[] = [
+    { mode: 'shaded', labelKey: 'modeShaded' },
+    { mode: 'shadedEdges', labelKey: 'modeShadedEdges' },
+    { mode: 'illustration', labelKey: 'modeIllustration' },
+    { mode: 'hiddenLine', labelKey: 'modeHiddenLine' },
+    { mode: 'xray', labelKey: 'modeXray' },
+    { mode: 'wireframe', labelKey: 'modeWireframe' },
+  ];
+  const modeLabel = (m: DisplayMode) => {
+    const found = STYLE_MODES.find((item) => item.mode === m);
+    return found ? L(found.labelKey) : L('style');
   };
-  styleBtn = mkBtn('style', L('style'), () => {
-    closePop();
-    displayMode = displayMode === initialMode ? altMode : initialMode;
-    refreshMaterials();
-    updateStyleUi();
-  });
+  const stylePop = el('div', 'sl-pop sl-style-pop');
+  stylePop.style.display = 'none';
+  root.appendChild(stylePop);
 
-  // 3) 适配全部
-  mkBtn('fit', L('fit'), () => fitBox(visibleBox()));
+  const styleItemBtns = new Map<DisplayMode, HTMLButtonElement>();
+  let styleBtn: HTMLButtonElement | null = null;
+
+  const updateStyleUi = () => {
+    const span = styleBtn?.querySelector('span');
+    if (span) span.textContent = modeLabel(displayMode);
+    for (const [m, b] of styleItemBtns) {
+      const active = m === displayMode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-checked', String(active));
+    }
+  };
+
+  for (const item of STYLE_MODES) {
+    const btn = el('button', 'sl-menu-btn', L(item.labelKey));
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitemradio');
+    btn.onclick = () => {
+      displayMode = item.mode;
+      refreshMaterials();
+      updateStyleUi();
+      closePop();
+    };
+    stylePop.appendChild(btn);
+    styleItemBtns.set(item.mode, btn);
+  }
+  styleBtn = mkBtn('style', L('style'), () => togglePop(stylePop, styleBtn!), modeLabel(displayMode));
+  styleBtn.classList.add('sl-style-btn');
+  updateStyleUi();
+
+  // 3) 适配全部（最大化构图）
+  mkBtn('fit', L('fit'), () => fitBox(visibleBox(), true, visibleCorners()));
 
   // 4) 截图弹出层（极简：直接复制或保存 PNG）
   const shotPop = el('div', 'sl-pop');
@@ -1505,7 +1742,7 @@ function start(): void {
       { title: L('guideStep1Title'), body: touch ? L('guideStep1Touch') : L('guideStep1Body'), target: null },
     ];
     if (features.viewCube) list.push({ title: L('guideStep2Title'), body: L('guideStep2Body'), target: vcWrap });
-    if (features.explode && explodeBtn) list.push({ title: L('guideStep3Title'), body: L('guideStep3Body'), target: explodeBtn });
+    if (features.explode && explodeInline) list.push({ title: L('guideStep3Title'), body: L('guideStep3Body'), target: explodeInline });
     if (primaryBar || shotBtn) list.push({ title: L('guideStep4Title'), body: L('guideStep4Body'), target: primaryBar ?? shotBtn });
     return list;
   };
@@ -1771,7 +2008,8 @@ function start(): void {
   canvas.addEventListener('dblclick', (e) => {
     if (placing) return;
     const hit = pickHit(e);
-    fitBox(hit ? new THREE.Box3().setFromObject(partRootOf(hit.object, model)) : visibleBox());
+    if (hit) fitBox(new THREE.Box3().setFromObject(partRootOf(hit.object, model)));
+    else fitBox(visibleBox(), true, visibleCorners());
   });
 
   window.addEventListener('keydown', (e) => {
@@ -1823,8 +2061,14 @@ function start(): void {
   loop();
 
   // ── 加载模型并恢复设计态
-  decodeModel(b64Model)
-    .then((buffer) => new GLTFLoader().parseAsync(buffer, ''))
+  const loadingTextEl = loading.lastChild as HTMLElement;
+  decodeModel(b64Model, () => {
+    loadingTextEl.textContent = L('decompressing');
+  })
+    .then((buffer) => {
+      loadingTextEl.textContent = L('loading');
+      return new GLTFLoader().parseAsync(buffer, '');
+    })
     .then((gltf) => {
       modelRoot = gltf.scene;
       model.add(modelRoot);
@@ -1847,11 +2091,13 @@ function start(): void {
       refreshMaterials();
 
       if (config.camera) {
-        applyCameraState(config.camera, false);
+        setProjection(config.camera.projection);
+        const initDir = new THREE.Vector3(...config.camera.position).sub(new THREE.Vector3(...config.camera.target));
+        fitBox(visibleBox(), false, visibleCorners(), initDir);
       } else {
-        lookFrom(new THREE.Vector3(...VIEWS.iso), false);
-        fitBox(visibleBox(), false);
+        fitBox(visibleBox(), false, visibleCorners(), new THREE.Vector3(...VIEWS.iso));
       }
+      modelReady = true;
 
       rebuildPins();
       renderTour();

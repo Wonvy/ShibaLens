@@ -58,7 +58,7 @@ export class ViewCube {
 
   constructor(
     private readonly host: ViewCubeHost,
-    private readonly cssSize = 104,
+    private cssSize = 104,
   ) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -97,6 +97,16 @@ export class ViewCube {
   setColors(colors: ViewCubeColors): void {
     this.colors = colors;
     this.buildFaces();
+  }
+
+  /** 动态调整 ViewCube 尺寸（用于手机/桌面预览或横竖屏切换） */
+  setSize(cssSize: number): void {
+    if (this.disposed || cssSize === this.cssSize) return;
+    this.cssSize = cssSize;
+    this.renderer.setSize(cssSize, cssSize, false);
+    this.element.style.width = `${cssSize}px`;
+    this.element.style.height = `${cssSize}px`;
+    this.dirty = true;
   }
 
   /** 模型坐标轴在世界里的朝向（Z 轴朝上的模型整体转过 -90°） */

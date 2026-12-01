@@ -163,14 +163,24 @@ function canvasToJpegBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   });
 }
 
-function drawContained(ctx: CanvasRenderingContext2D, img: HTMLCanvasElement | HTMLImageElement, x: number, y: number, w: number, h: number): void {
+function drawContained(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLCanvasElement | HTMLImageElement,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): { dx: number; dy: number; dw: number; dh: number } | null {
   const iw = img instanceof HTMLImageElement ? img.naturalWidth || img.width : img.width;
   const ih = img instanceof HTMLImageElement ? img.naturalHeight || img.height : img.height;
-  if (!iw || !ih) return;
+  if (!iw || !ih) return null;
   const s = Math.min(w / iw, h / ih);
   const dw = iw * s;
   const dh = ih * s;
-  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  const dx = x + (w - dw) / 2;
+  const dy = y + (h - dh) / 2;
+  ctx.drawImage(img, dx, dy, dw, dh);
+  return { dx, dy, dw, dh };
 }
 
 function loadDataUrlImage(src?: string): Promise<HTMLImageElement | null> {
@@ -393,7 +403,42 @@ export async function buildAnnotationReportPdf(options: {
       ctx.save();
       roundRect(ctx, shotRect.x + 2, shotRect.y + 2, shotRect.w - 4, shotRect.h - 4, 10);
       ctx.clip();
-      drawContained(ctx, shot, shotRect.x + 4, shotRect.y + 4, shotRect.w - 8, shotRect.h - 8);
+      const placed = drawContained(ctx, shot, shotRect.x + 4, shotRect.y + 4, shotRect.w - 8, shotRect.h - 8);
+      if (placed && ann.box) {
+        const [bx, by, bw, bh] = ann.box;
+        const rx = placed.dx + bx * placed.dw;
+        const ry = placed.dy + by * placed.dh;
+        const rw = Math.max(18, bw * placed.dw);
+        const rh = Math.max(18, bh * placed.dh);
+
+        // 轻度聚光暗角：突出整机截图中的框选区域
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+        ctx.beginPath();
+        ctx.rect(placed.dx, placed.dy, placed.dw, placed.dh);
+        ctx.rect(rx, ry, rw, rh);
+        ctx.fill('evenodd');
+
+        ctx.strokeStyle = badge.fg;
+        ctx.lineWidth = 3;
+        roundRect(ctx, rx, ry, rw, rh, 6);
+        ctx.stroke();
+
+        const cx = Math.max(placed.dx + 16, rx);
+        const cy = Math.max(placed.dy + 16, ry);
+        ctx.fillStyle = badge.fg;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 15px ${FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), cx, cy + 1);
+        ctx.textAlign = 'left';
+      }
       ctx.restore();
       onProgress?.(++doneSteps, totalSteps);
 
@@ -413,8 +458,8 @@ export async function buildAnnotationReportPdf(options: {
         ctx.fillStyle = '#f5f7fb';
         roundRect(ctx, tx, ty, 224, 136, 10);
         ctx.fill();
-        ctx.strokeStyle = '#dde3ed';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = badge.fg;
+        ctx.lineWidth = 2;
         ctx.stroke();
         ctx.save();
         roundRect(ctx, tx + 2, ty + 2, 220, 132, 8);

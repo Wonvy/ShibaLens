@@ -70,6 +70,7 @@ export interface PlayerConfig {
 
 export type PlayerLabel =
   | 'loading'
+  | 'decompressing'
   | 'failed'
   | 'hint'
   | 'hintTouch'

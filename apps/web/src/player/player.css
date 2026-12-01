@@ -62,6 +62,7 @@ body {
   margin: 0;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #e6e9ee;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
   font-size: 13px;
@@ -481,6 +482,12 @@ body {
   padding: 4px 6px;
   border-radius: 999px;
   transform: translateX(-50%);
+  transition: opacity 0.14s;
+}
+
+.sl-root.sl-pop-open .sl-tour {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .sl-tour-label {
@@ -527,7 +534,34 @@ body {
 .sl-slider {
   flex: 1;
   accent-color: var(--accent);
+  touch-action: pan-x;
   cursor: pointer;
+}
+
+.sl-explode-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px 0 2px;
+}
+
+.sl-explode-slider {
+  flex: none;
+  width: 96px;
+  margin: 0;
+}
+
+.sl-explode-pct {
+  min-width: 32px;
+  color: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sl-style-pop {
+  width: 172px;
+  padding: 6px;
 }
 
 .sl-chips {
@@ -576,6 +610,21 @@ body {
 
 .sl-menu-btn:hover {
   background: var(--hover);
+}
+
+.sl-menu-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sl-style-pop .sl-menu-btn.active::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .sl-menu-btn.primary {
@@ -670,17 +719,20 @@ body {
 }
 
 .sl-ann-num.note,
-.sl-pin.note {
+.sl-pin.note,
+.sl-pin-num.note {
   background: var(--accent);
 }
 
 .sl-ann-num.change,
-.sl-pin.change {
+.sl-pin.change,
+.sl-pin-num.change {
   background: var(--warn);
 }
 
 .sl-ann-num.approved,
-.sl-pin.approved {
+.sl-pin.approved,
+.sl-pin-num.approved {
   background: var(--success);
 }
 
@@ -782,12 +834,52 @@ body {
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.28);
   cursor: pointer;
   pointer-events: auto;
-  transition: transform 0.14s, opacity 0.14s;
+  transition: transform 0.14s, opacity 0.14s, border-color 0.14s;
+}
+
+.sl-pin.has-thumb {
+  width: 46px;
+  height: 36px;
+  padding: 0;
+  border: 2px solid #ffffff;
+  border-radius: 8px;
+  background: var(--panel-solid);
+  overflow: visible;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+
+.sl-pin.has-thumb.active {
+  border-color: var(--accent);
+}
+
+.sl-pin-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
+.sl-pin-num {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1.5px solid #ffffff;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .sl-pin:hover,
 .sl-pin.active {
-  transform: translate(-50%, -50%) scale(1.18);
+  transform: translate(-50%, -50%) scale(1.14);
   z-index: 11;
 }
 
@@ -798,6 +890,15 @@ body {
   padding: 10px 12px;
   border-radius: 12px;
   pointer-events: auto;
+}
+
+.sl-pin-card.mobile-sheet {
+  left: 12px !important;
+  right: 12px;
+  top: auto !important;
+  bottom: calc(122px + env(safe-area-inset-bottom));
+  z-index: 26;
+  width: auto;
 }
 
 /* ── 批注编辑弹框（极简浮层输入条） ── */
@@ -1014,35 +1115,193 @@ body {
   line-height: 1.6;
 }
 
+@media (pointer: coarse) {
+  .sl-btn {
+    min-width: 38px;
+    height: 38px;
+  }
+
+  .sl-pin {
+    width: 32px;
+    height: 32px;
+    line-height: 28px;
+    font-size: 13px;
+  }
+
+  .sl-pin.has-thumb {
+    width: 50px;
+    height: 38px;
+  }
+
+  .sl-explode-slider::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+  }
+
+  .sl-explode-slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
+}
+
 @media (max-width: 760px) {
-  .sl-primary-bar {
-    top: 62px;
-    max-width: calc(100% - 24px);
-    overflow-x: auto;
-    scrollbar-width: none;
+  .sl-title {
+    top: calc(10px + env(safe-area-inset-top));
+    left: 10px;
+    max-width: calc(100% - 102px);
+    padding: 6px 11px;
+    border-radius: 12px;
+  }
+
+  .sl-title span {
+    display: none;
+  }
+
+  .sl-viewcube {
+    top: calc(8px + env(safe-area-inset-top));
+    right: 8px;
+  }
+
+  .sl-vc-home {
+    width: 28px;
+    height: 28px;
+  }
+
+  .sl-viewcube.shifted {
+    right: 8px;
   }
 
   .sl-picked,
   .sl-banner {
-    top: 112px;
+    top: calc(52px + env(safe-area-inset-top));
+  }
+
+  /* 手机端主操作（框选标注 / 导出 / 批注）下移至拇指热区 */
+  .sl-primary-bar {
+    top: auto;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 20px);
+    padding: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sl-cta {
+    height: 38px;
+    padding: 0 13px;
+  }
+
+  .sl-export-pop {
+    top: auto;
+    bottom: calc(120px + env(safe-area-inset-bottom));
+    z-index: 24;
+  }
+
+  .sl-pop {
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    z-index: 24;
+  }
+
+  .sl-menu-btn {
+    padding: 10px 12px;
+  }
+
+  .sl-tour {
+    bottom: calc(120px + env(safe-area-inset-bottom));
+  }
+
+  .sl-guide {
+    left: 10px;
+    right: 10px;
+    width: auto;
+    bottom: calc(122px + env(safe-area-inset-bottom));
   }
 
   .sl-drawer {
-    left: 12px;
-    right: 12px;
+    left: 10px;
+    right: 10px;
     top: auto;
-    bottom: 66px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    z-index: 25;
     width: auto;
-    max-height: 52vh;
-  }
-
-  .sl-viewcube.shifted {
-    right: 12px;
+    max-height: 62vh;
   }
 
   .sl-toolbar {
+    left: 10px;
+    right: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    transform: none;
+    max-width: none;
+    padding: 5px 6px;
+    gap: 2px;
+    border-radius: 16px;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .sl-explode-inline {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 3px;
+    padding: 0 2px;
+  }
+
+  .sl-explode-slider {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 36px;
+    height: 28px;
+  }
+
+  .sl-explode-pct {
+    flex: none;
+    min-width: 28px;
+  }
+
+  .sl-sep {
+    margin: 0 2px;
+  }
+
+  .sl-btn {
+    flex: none;
+    min-width: 34px;
+    height: 36px;
+    padding: 0 6px;
+  }
+
+  .sl-toolbar .sl-icon-sm {
+    flex: none;
+    width: 28px;
+    height: 32px;
+  }
+
+  .sl-style-btn span {
+    display: none;
+  }
+
+  .sl-pin {
+    width: 32px;
+    height: 32px;
+    line-height: 28px;
+    font-size: 13px;
+  }
+
+  .sl-pin.has-thumb {
+    width: 50px;
+    height: 38px;
+  }
+
+  .sl-pin-input {
+    font-size: 16px;
+  }
+
+  .sl-pin-save {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13px;
   }
 
   .sl-status {

@@ -1,9 +1,9 @@
 import type { ExportQuality } from '@shibalens/core';
-import { ArrowLeft, ExternalLink, FileDown, PanelsTopLeft, X } from 'lucide-react';
+import { ArrowLeft, ExternalLink, FileDown, Monitor, PanelsTopLeft, Smartphone, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { buildExportPageBlob, saveExportedPage } from '../actions';
 import { setState, useStore, useT } from '../store';
-import { IconButton, Segmented } from './ui';
+import { cls, IconButton, Segmented } from './ui';
 
 /** 导出交互式展示网页（HTML）配置弹窗 + 内嵌全屏实时预览 */
 export function ExportPageDialog() {
@@ -20,10 +20,13 @@ export function ExportPageDialog() {
   const [subtitle, setSubtitle] = useState('');
   const [quality, setQuality] = useState<ExportQuality>('balanced');
   const [busy, setBusy] = useState<'preview' | 'save' | null>(null);
+  const [stage, setStage] = useState<'geometry' | 'pack' | null>(null);
+  const [device, setDevice] = useState<'desktop' | 'mobile'>('desktop');
   const [preview, setPreview] = useState<{ url: string; blob: Blob; name: string } | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const clearPreview = () => {
+    setDevice('desktop');
     setPreview((prev) => {
       if (prev) URL.revokeObjectURL(prev.url);
       return null;
@@ -58,6 +61,7 @@ export function ExportPageDialog() {
     subtitle: subtitle.trim() || undefined,
     includeBookmarks: true,
     quality,
+    onStage: (s: 'geometry' | 'pack') => setStage(s),
     features: {
       explode: !model.flat,
       viewCube: !model.flat,
@@ -77,6 +81,7 @@ export function ExportPageDialog() {
       setPreview({ url: URL.createObjectURL(built.blob), blob: built.blob, name: built.name });
     } finally {
       setBusy(null);
+      setStage(null);
     }
   };
 
@@ -94,8 +99,11 @@ export function ExportPageDialog() {
       close();
     } finally {
       setBusy(null);
+      setStage(null);
     }
   };
+
+  const stageLabel = stage === 'geometry' ? t('page.stageGeometry') : stage === 'pack' ? t('page.stagePack') : null;
 
   if (preview) {
     const sizeText =
@@ -112,12 +120,23 @@ export function ExportPageDialog() {
           <b>{preview.name}</b>
           <span className="badge subtle">{sizeText}</span>
           <div className="spacer" />
+          <Segmented<'desktop' | 'mobile'>
+            size="sm"
+            value={device}
+            onChange={setDevice}
+            options={[
+              { value: 'desktop', label: t('page.previewDesktop'), icon: <Monitor size={14} />, text: t('page.previewDesktop') },
+              { value: 'mobile', label: t('page.previewMobile'), icon: <Smartphone size={14} />, text: t('page.previewMobile') },
+            ]}
+          />
           <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => void runSave()}>
             <FileDown size={14} />
             {t('page.download')}
           </button>
         </div>
-        <iframe className="page-preview-frame" title={preview.name} src={preview.url} />
+        <div className={cls('page-preview-stage', device === 'mobile' && 'is-mobile')}>
+          <iframe className="page-preview-frame" title={preview.name} src={preview.url} />
+        </div>
       </div>
     );
   }
@@ -181,11 +200,11 @@ export function ExportPageDialog() {
           <div className="export-actions">
             <button type="button" className="btn" disabled={busy !== null} onClick={() => void runPreview()}>
               <ExternalLink size={15} />
-              {t('page.preview')}
+              {busy === 'preview' && stageLabel ? stageLabel : t('page.preview')}
             </button>
             <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void runSave()}>
               <FileDown size={15} />
-              {t('page.download')}
+              {busy === 'save' && stageLabel ? stageLabel : t('page.download')}
             </button>
           </div>
         </div>

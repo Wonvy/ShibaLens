@@ -744,6 +744,7 @@ export interface ExportPageOptions {
   includeBookmarks?: boolean;
   features?: PlayerFeatures;
   quality?: ExportQuality;
+  onStage?: (stage: 'geometry' | 'pack') => void;
 }
 
 /**
@@ -756,6 +757,8 @@ export async function buildExportPageBlob(options: ExportPageOptions = {}): Prom
   toast('info', 'page.exporting');
   const quality: ExportQuality = options.quality ?? 'balanced';
   try {
+    options.onStage?.('geometry');
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const [glb, player] = await Promise.all([
       v.exportGlb({ resetExplode: true, quality }),
       fetch(PLAYER_URL, { cache: 'no-store' }).then((r) => {
@@ -763,6 +766,8 @@ export async function buildExportPageBlob(options: ExportPageOptions = {}): Prom
         return r.text();
       }),
     ]);
+    options.onStage?.('pack');
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const t = getT();
     const rawBookmarks = options.includeBookmarks === false ? [] : st.bookmarks[st.model.name] ?? [];
     const bookmarks: PlayerBookmark[] = rawBookmarks.map((b) => ({
@@ -792,6 +797,7 @@ export async function buildExportPageBlob(options: ExportPageOptions = {}): Prom
       bookmarks,
       labels: {
         loading: t('page.loading'),
+        decompressing: t('page.decompressing'),
         failed: t('page.failed'),
         hint: t('page.hint'),
         hintTouch: t('page.hintTouch'),

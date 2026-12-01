@@ -1061,12 +1061,35 @@ p {
   flex: none;
 }
 
+.page-preview-stage {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  background: var(--bg);
+}
+
 .page-preview-frame {
   flex: 1;
   width: 100%;
+  height: 100%;
   border: 0;
   display: block;
   background: #fff;
+}
+
+.page-preview-stage.is-mobile {
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.page-preview-stage.is-mobile .page-preview-frame {
+  flex: none;
+  width: min(390px, 100%);
+  height: min(844px, 100%);
+  border-radius: 26px;
+  border: 1px solid var(--divider);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
 }
 
 /* ═══════════════════════════ 状态栏 ═══════════════════════════ */
