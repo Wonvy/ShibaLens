@@ -34,6 +34,16 @@ import { getPlatform, type MaterialLibrary, type RecentEntry , type DetectedFold
 import type { ScanResult } from './materials/scan';
 import { createT, detectLanguage, resolveMessages, type LanguagePack, type MessageKey, type MessageParams, type TFunction } from './i18n';
 import { resolveTheme, type ResolvedTheme, type ThemePref } from './theme';
+import type {
+  CadSheetConfig,
+  CadTool,
+  CadWorkMode,
+  CncFilletType,
+  FilletBatchScope,
+  FilletInteractionMode,
+  PolarArrayOptions,
+  RectArrayOptions,
+} from './cad/types';
 
 export interface Toast {
   id: number;
@@ -100,6 +110,43 @@ export interface AppState {
   drawing2dLock: boolean;
   /** 图纸文字搜索框开关 */
   drawingSearchOpen: boolean;
+
+  // CAD 编辑模式
+  cadEditMode: boolean;
+  cadWorkMode: CadWorkMode;
+  cadDirty: boolean;
+  cadTool: CadTool;
+  cadCmdBuffer: string;
+  cadLastCommand: string | null;
+  cadPolygonSides: number;
+  cadChamferDist: number;
+  cadSheet: CadSheetConfig;
+  cadMillToolDia: number;
+  cadShowMillability: boolean;
+  cadMeasureResult: { dist: number; dx: number; dy: number; angleDeg: number } | null;
+  cadSelectedNodes: { entityId: number; index: number }[];
+  cadInspectorTab: 'props' | 'fillet' | 'array' | 'check';
+  cadActiveLayer: string;
+  cadSelectedIds: number[];
+  cadDocVersion: number;
+  cadCursor: [number, number] | null;
+  cadSnapEnabled: boolean;
+  cadOrtho: boolean;
+  cadGridVisible: boolean;
+  cadGridStep: number;
+  cadNudgeStep: number;
+  cadFilletType: CncFilletType;
+  cadFilletMode: FilletInteractionMode;
+  cadFilletScope: FilletBatchScope;
+  cadFilletRadius: number;
+  cadFilletClearance: number;
+  cadFilletHint: string | null;
+  cadOffsetDistance: number;
+  cadShowOpenEndpoints: boolean;
+  cadDuplicateHighlight: boolean;
+  cadContextMenu: { x: number; y: number; cadX: number; cadY: number } | null;
+  cadArrayPreview: { mode: 'rect' | 'polar'; rect: RectArrayOptions; polar: PolarArrayOptions };
+  cadTextPrompt: { x: number; y: number } | null;
 
   // 视图
   displayMode: DisplayMode;
@@ -248,6 +295,46 @@ export const useStore = create<AppState>()(() => ({
   })(),
   drawing2dLock: true,
   drawingSearchOpen: false,
+
+  cadEditMode: false,
+  cadWorkMode: 'design',
+  cadDirty: false,
+  cadTool: 'select',
+  cadCmdBuffer: '',
+  cadLastCommand: null,
+  cadPolygonSides: 6,
+  cadChamferDist: 3,
+  cadSheet: { enabled: false, width: 1220, height: 2440, margin: 10 },
+  cadMillToolDia: 6,
+  cadShowMillability: false,
+  cadMeasureResult: null,
+  cadSelectedNodes: [],
+  cadInspectorTab: 'props',
+  cadActiveLayer: '0',
+  cadSelectedIds: [],
+  cadDocVersion: 0,
+  cadCursor: null,
+  cadSnapEnabled: true,
+  cadOrtho: false,
+  cadGridVisible: true,
+  cadGridStep: 10,
+  cadNudgeStep: 1,
+  cadFilletType: 'dogbone',
+  cadFilletMode: 'manual',
+  cadFilletScope: 'innerRightAngles',
+  cadFilletRadius: 3,
+  cadFilletClearance: 0,
+  cadFilletHint: null,
+  cadOffsetDistance: 5,
+  cadShowOpenEndpoints: false,
+  cadDuplicateHighlight: false,
+  cadContextMenu: null,
+  cadArrayPreview: {
+    mode: 'rect',
+    rect: { rows: 2, cols: 3, spacingMode: 'gap', dx: 10, dy: 10, stagger: false },
+    polar: { center: { x: 0, y: 0 }, count: 6, totalAngleDeg: 360, rotateItems: true },
+  },
+  cadTextPrompt: null,
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;

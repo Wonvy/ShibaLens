@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import type { DocCircle, DocLayout, DocLines, DocMesh, DocNode, DocText, ModelDoc } from '../doc';
 import type { LengthUnit } from '../types';
 import { ACI_COLORS } from './aci';
-import { parseDxfBytes, parseDxfText, decodeDxf } from './dxfParser';
+import { parseDxfBytes, parseDxfText } from './dxfParser';
 import {
   bulgeArcInfo,
   generateHatchPatternSegments,
@@ -23,7 +23,10 @@ import type { DrawingData, DrawingEntity, DrawingLType, DrawingLayer, PolyVertex
 import { applyLineTypeSegments } from './linetype';
 import { cleanText } from './text';
 
-export { decodeDxf };
+export { ACI_COLORS } from './aci';
+export { decodeDxf, parseDxfBytes, parseDxfText } from './dxfParser';
+export { writeDxf, type WriteDxfOptions } from './dxfWriter';
+export { bulgeArcInfo, ocsMatrix, tessellateArc2D, tessellateBulge, tessellateEllipse2D, tessellateSpline } from './geometry';
 export type * from './ir';
 
 type RGB = [number, number, number];
@@ -918,6 +921,7 @@ export function drawingToDoc(data: DrawingData, fileName: string): ModelDoc {
     activeLayout: active.name,
     layouts: builtLayouts.length > 1 ? builtLayouts : undefined,
     unit: INSUNITS[units] ?? 'unknown',
+    drawingData: data,
     warnings,
   };
   return doc;

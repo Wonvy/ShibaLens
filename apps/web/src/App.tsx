@@ -47,6 +47,11 @@ import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Ove
 import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
+import { CadContextMenu } from './components/cad/CadContextMenu';
+import { CadHudBar } from './components/cad/CadHudBar';
+import { CadInspectorPanel } from './components/cad/CadInspectorPanel';
+import { CadLayerPanel } from './components/cad/CadLayerPanel';
+import { CadToolbar } from './components/cad/CadToolbar';
 import { cls } from './components/ui';
 import { startShare, whenShareAccessible } from './sync';
 import { getState, useStore, useT } from './store';
@@ -61,7 +66,7 @@ function isTyping(target: EventTarget | null): boolean {
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || getState().settingsOpen) return;
+      if (isTyping(e.target) || getState().settingsOpen || getState().cadEditMode) return;
       const mod = e.metaKey || e.ctrlKey;
       // 当前操作方式（Blender / Rhino / SolidWorks…）的视图快捷键优先
       if (getState().model) {
@@ -197,6 +202,7 @@ export function App() {
   const viewportRef = useRef<HTMLDivElement>(null);
   const cubeRef = useRef<HTMLDivElement>(null);
   const model = useStore((s) => s.model);
+  const cadEditMode = useStore((s) => s.cadEditMode);
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const renderMode = useStore((s) => s.renderMode);
   const layout = useStore((s) => s.layout);
@@ -265,17 +271,19 @@ export function App() {
         </button>
       </div>
       <TopBar />
-      <DrawingSearch />
-      <LayoutTabs />
-      {model && panels.tree && !panels.parts && <ModelTree />}
+      {!cadEditMode && <DrawingSearch />}
+      {!cadEditMode && <LayoutTabs />}
+      {model && cadEditMode && <CadToolbar />}
+      {model && panels.tree && !panels.parts && (cadEditMode ? <CadLayerPanel /> : <ModelTree />)}
       {model && panels.parts && !model.flat && <PartsPanel />}
-      {model && panels.info && <RightPanel />}
+      {model && panels.info && (cadEditMode ? <CadInspectorPanel /> : <RightPanel />)}
       {model && panels.explode && !model.flat && <ExplodePanel />}
       {model && panels.clip && !model.flat && <ClipPanel />}
-      {model && panels.measure && <MeasurePanel />}
+      {model && panels.measure && !cadEditMode && <MeasurePanel />}
       {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
       {!model && !loading && <EmptyState />}
-      {model && <StatusBar />}
+      {model && (cadEditMode ? <CadHudBar /> : <StatusBar />)}
+      {model && cadEditMode && <CadContextMenu />}
       <LoadingOverlay />
       {dragging && <DropOverlay />}
       <SettingsDialog />

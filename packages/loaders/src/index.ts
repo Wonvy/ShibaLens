@@ -5,7 +5,7 @@ import { LoadError, type FormatDescriptor, type FormatId, type LoadOptions, type
 import { runWorker } from './workerClient';
 
 export * from './types';
-export type { ModelDoc } from './doc';
+export { buildObject, type ModelDoc } from './doc';
 export { FORMATS, acceptExtensions, detectFormat, extensionOf, baseName } from './formats';
 
 const createOcctWorker = () => new Worker(new URL('./occt.worker.ts', import.meta.url), { type: 'module' });

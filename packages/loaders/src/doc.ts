@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { DrawingData } from './dxf/ir';
 import { TextAtlasBuilder } from './textAtlas';
 import type { LengthUnit } from './types';
 
@@ -122,6 +123,8 @@ export interface ModelDoc {
   layouts?: DocLayout[];
   /** 文件里声明的单位（覆盖格式默认值） */
   unit?: LengthUnit;
+  /** 原始图纸中间表示（供编辑模式无损读写） */
+  drawingData?: DrawingData;
   warnings: { key: string; params?: Record<string, string | number> }[];
 }
 
@@ -278,5 +281,6 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     root.userData.slLayouts = builtLayouts;
     root.userData.slActiveLayout = doc.activeLayout ?? builtLayouts[0]?.name;
   }
+  if (doc.drawingData) root.userData.slDrawingData = doc.drawingData;
   return root;
 }

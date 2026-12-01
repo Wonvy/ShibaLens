@@ -1,5 +1,15 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Lock, Maximize, Monitor, Moon, Palette, QrCode, Redo2, Rotate3d, Ruler, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Lock, Maximize, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
+import {
+  cadExportPureMachiningDxf,
+  cadExportSvg,
+  cadImportSvgFile,
+  createNewBlankDxf,
+  enterCadEditMode,
+  exitCadEditMode,
+  saveCadDxf,
+  setCadWorkMode,
+} from '../cad/cadActions';
 import {
   applyBookmark,
   closeModel,
@@ -63,6 +73,9 @@ export function TopBar() {
   const drawingBg = useStore((s) => s.drawingBg);
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const drawingSearchOpen = useStore((s) => s.drawingSearchOpen);
+  const cadEditMode = useStore((s) => s.cadEditMode);
+  const workMode = useStore((s) => s.cadWorkMode);
+  const cadDirty = useStore((s) => s.cadDirty);
   const bookmarksMap = useStore((s) => s.bookmarks);
   const modelBookmarks = model ? bookmarksMap[model.name] ?? [] : [];
   /** 二维图纸（DXF / DWG）：只留和图纸有关的按钮 */
@@ -100,6 +113,9 @@ export function TopBar() {
           <FolderOpen size={16} />
           <span>{t('toolbar.open')}</span>
         </button>
+        <IconButton label={t('cad.newDxf')} onClick={() => void createNewBlankDxf()}>
+          <FilePlus2 size={17} />
+        </IconButton>
         <RecentMenu />
         {model && (
           <div className="model-chip" title={model.name}>
@@ -235,7 +251,7 @@ export function TopBar() {
           <IconButton label={t('view.fit')} onClick={fitAll}>
             <Maximize size={17} />
           </IconButton>
-          {drawing && (
+          {drawing && !cadEditMode && (
             <>
               <IconButton label={drawing2dLock ? t('drawing.unlock3d') : t('drawing.lock2d')} active={drawing2dLock} onClick={toggleDrawing2dLock}>
                 {drawing2dLock ? <Lock size={17} /> : <Unlock size={17} />}
@@ -260,6 +276,77 @@ export function TopBar() {
               <IconButton label={t('drawing.search')} active={drawingSearchOpen} onClick={() => toggleDrawingSearch()}>
                 <Search size={17} />
               </IconButton>
+              <div className="divider-v" />
+              <button type="button" className="btn ghost sm cad-enter-btn" onClick={enterCadEditMode}>
+                <Pencil size={14} />
+                <span>{t('cad.enterEdit')}</span>
+              </button>
+            </>
+          )}
+          {drawing && cadEditMode && (
+            <>
+              <div className="cad-mode-switch" title={t('cad.workMode.hint')}>
+                <button
+                  type="button"
+                  className={workMode === 'design' ? 'active' : ''}
+                  onClick={() => setCadWorkMode('design')}
+                >
+                  {t('cad.workMode.design')}
+                </button>
+                <button
+                  type="button"
+                  className={workMode === 'cad' ? 'active' : ''}
+                  onClick={() => setCadWorkMode('cad')}
+                >
+                  {t('cad.workMode.cad')}
+                </button>
+              </div>
+              <Menu
+                align="center"
+                trigger={({ open, toggle }) => (
+                  <IconButton label={t('drawing.bg')} active={open || drawingBg !== 'theme'} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+                    <Contrast size={17} />
+                  </IconButton>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuLabel>{t('drawing.bg')}</MenuLabel>
+                    <MenuItem icon={<Monitor size={15} />} label={t('drawing.bgTheme')} checked={drawingBg === 'theme'} onClick={() => { setDrawingBackground('theme'); close(); }} />
+                    <MenuItem icon={<Moon size={15} />} label={t('drawing.bgDark')} checked={drawingBg === 'dark'} onClick={() => { setDrawingBackground('dark'); close(); }} />
+                    <MenuItem icon={<Sun size={15} />} label={t('drawing.bgLight')} checked={drawingBg === 'light'} onClick={() => { setDrawingBackground('light'); close(); }} />
+                  </>
+                )}
+              </Menu>
+              <div className="divider-v" />
+              <Menu
+                align="end"
+                trigger={({ toggle }) => (
+                  <button type="button" className="btn ghost sm" onClick={toggle}>
+                    <FileDown size={14} />
+                    <span>{t('cad.exportMenu')}</span>
+                  </button>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuItem icon={<Save size={14} />} label={t('cad.saveDxf')} onClick={() => { void saveCadDxf(); close(); }} />
+                    <MenuItem icon={<Scissors size={14} />} label={t('cad.exportPureDxf')} onClick={() => { void cadExportPureMachiningDxf(); close(); }} />
+                    <MenuSeparator />
+                    <MenuItem icon={<FolderOpen size={14} />} label={t('cad.importSvg')} onClick={() => { cadImportSvgFile(); close(); }} />
+                    <MenuItem icon={<FileImage size={14} />} label={t('cad.exportSvg')} onClick={() => { void cadExportSvg(); close(); }} />
+                  </>
+                )}
+              </Menu>
+              <button type="button" className="btn ghost sm" onClick={() => void saveCadDxf()}>
+                <Save size={14} />
+                <span>{t('cad.saveDxf')}</span>
+                {cadDirty && <span className="cad-dirty-dot" />}
+              </button>
+              <button type="button" className="btn primary sm" onClick={() => void exitCadEditMode(true)}>
+                <Check size={14} />
+                <span>{t('cad.exitEdit')}</span>
+              </button>
             </>
           )}
           {!drawing && (
@@ -278,9 +365,11 @@ export function TopBar() {
               </IconButton>
             </>
           )}
-          <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
-            <Ruler size={18} />
-          </IconButton>
+          {!cadEditMode && (
+            <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
+              <Ruler size={18} />
+            </IconButton>
+          )}
           <div className="divider-v hide-narrow" />
           <IconButton label={t('toolbar.undo')} disabled={!canUndo} onClick={undo} className="hide-narrow">
             <Undo2 size={17} />

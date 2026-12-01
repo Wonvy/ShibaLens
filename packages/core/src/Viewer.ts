@@ -291,6 +291,7 @@ export class Viewer {
 
   private model: THREE.Object3D | null = null;
   private info: ModelInfo | null = null;
+  private editMode = false;
   private drawing2dLock = true;
   private drawingBg: DrawingBackground = 'theme';
   private drawingLayouts: { name: string; root: THREE.Object3D; normalized?: boolean }[] = [];
@@ -525,6 +526,7 @@ export class Viewer {
     this.illusCache.clear();
     this.model = null;
     this.info = null;
+    this.editMode = false;
     this.drawing2dLock = false;
     this.applyBackground();
     this.applyNavigation();
@@ -1007,6 +1009,14 @@ export class Viewer {
   private applyNavigation(mods: NavModifier[] = []): void {
     const A = CameraControls.ACTION;
     const ortho = this.projection === 'orthographic';
+    if (this.editMode) {
+      this.controls.mouseButtons.left = A.NONE as typeof A.ROTATE;
+      this.controls.mouseButtons.middle = A.TRUCK as typeof A.ROTATE;
+      this.controls.mouseButtons.right = A.TRUCK as typeof A.ROTATE;
+      this.controls.mouseButtons.wheel = ortho ? A.ZOOM : A.DOLLY;
+      this.controls.touches.one = A.TOUCH_TRUCK;
+      return;
+    }
     if (this.info?.flat && this.drawing2dLock) {
       this.controls.mouseButtons.left = A.TRUCK as typeof A.ROTATE;
       this.controls.mouseButtons.middle = A.TRUCK as typeof A.ROTATE;
@@ -1979,6 +1989,142 @@ export class Viewer {
     }
   }
 
+  // ───────────────────────── CAD 编辑模式接口 ─────────────────────────
+
+  isEditMode(): boolean {
+    return this.editMode;
+  }
+
+  setEditMode(enabled: boolean): void {
+    if (enabled === this.editMode) return;
+    this.editMode = enabled;
+    if (enabled) {
+      this.drawing2dLock = true;
+      if (this.projection !== 'orthographic') this.setProjection('orthographic');
+      this.lookFrom(new THREE.Vector3(...VIEW_DIRECTIONS.top), false);
+      this.controls.update(0);
+      this.quick.clear();
+      this.measure.setHover(null);
+      if (this.model) this.model.visible = false;
+      this.events.emit('drawing2dLock', true);
+    } else {
+      if (this.model) this.model.visible = true;
+    }
+    this.applyNavigation();
+    this.needsRender = true;
+  }
+
+  getContainer(): HTMLElement {
+    return this.container;
+  }
+
+  getOriginOffset(): [number, number, number] {
+    const off = this.model?.userData.slOriginOffset as [number, number, number] | undefined;
+    return off ? [off[0], off[1], off[2]] : [0, 0, 0];
+  }
+
+  getDrawingData(): unknown {
+    return this.model?.userData.slDrawingData ?? null;
+  }
+
+  isLightDrawingBg(): boolean {
+    return this.isLightDrawingBackground();
+  }
+
+  /** 屏幕坐标（clientX/Y）→ 原始 CAD 二维坐标（含 originOffset） */
+  screenToCad2D(clientX: number, clientY: number): [number, number] | null {
+    const rect = this.container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -(((clientY - rect.top) / rect.height) * 2 - 1),
+    );
+    this.camera.updateMatrixWorld();
+    this.wrapper.updateMatrixWorld();
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const inv = this.wrapper.matrixWorld.clone().invert();
+    const orig = this.raycaster.ray.origin.clone().applyMatrix4(inv);
+    const dir = this.raycaster.ray.direction.clone().transformDirection(inv);
+    if (Math.abs(dir.z) < 1e-8) return null;
+    const t = -orig.z / dir.z;
+    const lx = orig.x + dir.x * t;
+    const ly = orig.y + dir.y * t;
+    const [ox, oy] = this.getOriginOffset();
+    return [lx + ox, ly + oy];
+  }
+
+  /** 原始 CAD 二维坐标 → 容器内 CSS 像素坐标 */
+  cad2DToScreen(x: number, y: number): [number, number] {
+    const { width, height } = this.size();
+    const [ox, oy] = this.getOriginOffset();
+    const v = new THREE.Vector3(x - ox, y - oy, 0).applyMatrix4(this.wrapper.matrixWorld).project(this.camera);
+    return [((v.x + 1) / 2) * width, ((1 - v.y) / 2) * height];
+  }
+
+  /** 当前缩放下每 1 个 CAD 单位对应的 CSS 像素数 */
+  cadPixelsPerUnit(): number {
+    const [ox, oy] = this.getOriginOffset();
+    const [x0, y0] = this.cad2DToScreen(ox, oy);
+    const [x1, y1] = this.cad2DToScreen(ox + 1, oy);
+    const ppu = Math.hypot(x1 - x0, y1 - y0);
+    return Number.isFinite(ppu) && ppu > 1e-9 ? ppu : 1;
+  }
+
+  /** 以屏幕 CSS 像素增量平移画布（如 Space + 左键拖动） */
+  panByScreenDelta(dxPx: number, dyPx: number): void {
+    const ppu = this.cadPixelsPerUnit();
+    void this.controls.truck(-dxPx / ppu, -dyPx / ppu, false);
+    this.needsRender = true;
+  }
+
+  /** 聚焦到指定 CAD 2D 包围盒 */
+  fitCadBounds(minX: number, minY: number, maxX: number, maxY: number, animate = true): void {
+    const [ox, oy] = this.getOriginOffset();
+    this.wrapper.updateMatrixWorld();
+    const a = new THREE.Vector3(minX - ox, minY - oy, 0).applyMatrix4(this.wrapper.matrixWorld);
+    const b = new THREE.Vector3(maxX - ox, maxY - oy, 0).applyMatrix4(this.wrapper.matrixWorld);
+    const box = new THREE.Box3().expandByPoint(a).expandByPoint(b);
+    this.fitBox(box, animate);
+  }
+
+  /** 编辑完成后用新构建的对象树替换当前图纸模型，尽量保持相机位置不动 */
+  replaceDrawingRoot(newRoot: THREE.Object3D, drawingData?: unknown): void {
+    if (!this.model || !this.info) return;
+    const cam = this.getCameraState();
+    const prevModel = this.model;
+    this.clearDrawingHighlight();
+    if (this.selectedId !== null) {
+      this.selectedId = null;
+      this.events.emit('selection', null);
+    }
+    this.wrapper.remove(prevModel);
+    disposeObject(prevModel);
+
+    if (drawingData !== undefined) newRoot.userData.slDrawingData = drawingData;
+    const model = normalizeModel(newRoot, this.info.name);
+    if (!model.name) model.name = this.info.name;
+    this.model = model;
+    model.visible = !this.editMode;
+    this.wrapper.add(model);
+    this.wrapper.updateMatrixWorld(true);
+    this.measure.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+
+    forEachMesh(model, (mesh) => {
+      mesh.layers.enable(OUTLINE_LAYER);
+      this.applyMaterials(mesh, false);
+    });
+    this.applyAutoColors();
+    this.applyDrawingColorContrast();
+
+    const sphere = boxOf(model).getBoundingSphere(new THREE.Sphere());
+    this.radius = Math.max(sphere.radius, 1e-6);
+    this.controls.maxDistance = this.radius * 60;
+    this.setCameraState(cam, false);
+    this.markSceneDirty();
+    this.events.emit('tree', null);
+    this.needsRender = true;
+  }
+
   getVisibilitySnapshot(): Map<number, boolean> {
     const snap = new Map<number, boolean>();
     if (!this.model) return snap;
@@ -2549,11 +2695,13 @@ export class Viewer {
   }
 
   private readonly onPointerDown = (e: PointerEvent): void => {
+    if (this.editMode) return;
     this.lastPointerType = e.pointerType;
     this.pointerDown = e.button === 0 && e.isPrimary ? { x: e.clientX, y: e.clientY } : null;
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
+    if (this.editMode) return;
     const down = this.pointerDown;
     this.pointerDown = null;
     if (!down || e.button !== 0) return;
@@ -2608,6 +2756,7 @@ export class Viewer {
 
   /** 测量模式下：鼠标移动时显示吸附点（每帧最多算一次） */
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.editMode) return;
     if (this.quickActive) {
       if (e.buttons !== 0) return;
       const rect = this.renderer.domElement.getBoundingClientRect();
@@ -2633,6 +2782,7 @@ export class Viewer {
   };
 
   private readonly onPointerLeave = (): void => {
+    if (this.editMode) return;
     this.hoverPointer = null;
     this.quickPointer = null;
     this.quick.clear();
@@ -2643,6 +2793,7 @@ export class Viewer {
   };
 
   private readonly onDoubleClick = (e: MouseEvent): void => {
+    if (this.editMode) return;
     // 触屏上浏览器也可能补发 dblclick，已经在 pointerup 里处理过了
     if (this.measure.tool || this.lastPointerType !== 'mouse') return;
     const id = this.pick(e);

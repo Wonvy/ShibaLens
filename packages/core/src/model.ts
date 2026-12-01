@@ -273,7 +273,7 @@ export function normalizeModel(input: THREE.Object3D, fileName = ''): THREE.Obje
     root.updateMatrix();
     child.applyMatrix4(root.matrix);
     if (!root.visible) child.visible = false;
-    for (const k of ['slOriginOffset', 'slCircles', 'slTexts', 'slLayouts', 'slActiveLayout'] as const) {
+    for (const k of ['slOriginOffset', 'slCircles', 'slTexts', 'slLayouts', 'slActiveLayout', 'slDrawingData'] as const) {
       if (root.userData[k] !== undefined && child.userData[k] === undefined) child.userData[k] = root.userData[k];
     }
     root.remove(child);

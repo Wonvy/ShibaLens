@@ -19,6 +19,7 @@ import { reportModel } from './presence';
 import { getShare } from './share';
 import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore, type CameraBookmark } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
+import { cadEscape, cadFitAll, cadRedo, cadUndo, exitCadEditMode, getCadController } from './cad/cadActions';
 
 let viewer: Viewer | null = null;
 let viewCube: ViewCube | null = null;
@@ -39,6 +40,10 @@ let pendingMatEdit: { before: Map<number, MaterialDef | null>; timer: number } |
 
 function syncHistoryFlags(): void {
   setState({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0 });
+}
+
+export function syncHistoryFlagsExternal(): void {
+  syncHistoryFlags();
 }
 
 function mapsEqual<T>(a: Map<number, T>, b: Map<number, T>, eq: (x: T, y: T) => boolean): boolean {
@@ -102,6 +107,7 @@ function withMaterialHistory<T>(fn: () => T): T | undefined {
 }
 
 export function undo(): void {
+  if (getState().cadEditMode) return cadUndo();
   flushPendingMaterialEdit();
   if (!viewer || !undoStack.length) return;
   const entry = undoStack.pop()!;
@@ -112,6 +118,7 @@ export function undo(): void {
 }
 
 export function redo(): void {
+  if (getState().cadEditMode) return cadRedo();
   flushPendingMaterialEdit();
   if (!viewer || !redoStack.length) return;
   const entry = redoStack.pop()!;
@@ -247,6 +254,7 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
       },
     });
     if (controller.signal.aborted || !viewer) return;
+    if (getState().cadEditMode) await exitCadEditMode(false);
     viewer.setModel(result.root, { name: result.name, format: result.formatLabel, unit: result.unit, upAxis: result.upAxis, solid: result.solid, drawing: result.drawing });
     const seconds = ((performance.now() - started) / 1000).toFixed(1);
     toast('success', 'toast.loaded', { name: result.name, time: seconds });
@@ -331,6 +339,7 @@ export function cancelLoading(): void {
 }
 
 export function closeModel(): void {
+  if (getState().cadEditMode) void exitCadEditMode(false);
   viewer?.clearModel();
   setState({ stats: null, explode: 0, drawingSearchOpen: false });
   document.title = 'ShibaLens';
@@ -364,6 +373,7 @@ export function setView(view: StandardView): void {
 }
 
 export function fitAll(): void {
+  if (getState().cadEditMode) return cadFitAll();
   viewer?.fitAll();
 }
 
@@ -588,6 +598,7 @@ export function clearMeasurements(): void {
 
 /** Esc：先关闭文字搜索或取消正在进行的测量，没有的话取消选中 */
 export function escape(): void {
+  if (getState().cadEditMode) return cadEscape();
   if (getState().drawingSearchOpen) {
     setState({ drawingSearchOpen: false });
     return;
@@ -632,6 +643,7 @@ export function invertVisibility(): void {
 export function setDrawingBackground(mode: DrawingBackground): void {
   setState({ drawingBg: mode });
   viewer?.setDrawingBackground(mode);
+  if (getState().cadEditMode) getCadController()?.scheduleDraw();
 }
 
 export function toggleDrawing2dLock(): void {
@@ -1056,6 +1068,7 @@ export function setThemePref(pref: ThemePref): void {
   setState({ themePref: pref, resolvedTheme: resolved });
   viewer?.setTheme(readViewerTheme());
   viewCube?.setColors(readViewCubeColors());
+  if (getState().cadEditMode) getCadController()?.scheduleDraw();
 }
 
 /** 系统深浅色变化时，如果用户选的是「跟随系统」就跟着变 */
