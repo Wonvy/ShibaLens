@@ -8,7 +8,8 @@ export type CadActionId =
   | 'group'
   | 'ungroup'
   | 'save'
-  | 'overkill';
+  | 'overkill'
+  | 'nest';
 
 export interface CadCommandDef {
   alias: string;
@@ -51,6 +52,7 @@ export const CAD_COMMANDS: CadCommandDef[] = [
   { alias: 'UG', aliases: ['UG', 'UNGROUP'], labelZh: '取消编组', labelEn: 'Ungroup', action: 'ungroup' },
   { alias: 'ZE', aliases: ['ZE', 'Z', 'ZOOM'], labelZh: '全局缩放', labelEn: 'Zoom Extents', action: 'fitAll' },
   { alias: 'OK', aliases: ['OK', 'OVERKILL'], labelZh: '重线清理', labelEn: 'Overkill', action: 'overkill' },
+  { alias: 'NEST', aliases: ['NEST', 'PLK'], labelZh: '自动排料', labelEn: 'Auto Nest', action: 'nest' },
   { alias: 'SAVE', aliases: ['SAVE', 'QSAVE'], labelZh: '保存 DXF', labelEn: 'Save DXF', action: 'save' },
 ];
 

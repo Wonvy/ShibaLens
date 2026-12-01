@@ -125,7 +125,7 @@ export interface AppState {
   cadShowMillability: boolean;
   cadMeasureResult: { dist: number; dx: number; dy: number; angleDeg: number } | null;
   cadSelectedNodes: { entityId: number; index: number }[];
-  cadInspectorTab: 'props' | 'fillet' | 'array' | 'check';
+  cadInspectorTab: 'props' | 'check';
   cadActiveLayer: string;
   cadSelectedIds: number[];
   cadDocVersion: number;
@@ -133,6 +133,7 @@ export interface AppState {
   cadSnapEnabled: boolean;
   cadOrtho: boolean;
   cadGridVisible: boolean;
+  cadToolbarCols: 1 | 2;
   cadGridStep: number;
   cadNudgeStep: number;
   cadFilletType: CncFilletType;
@@ -244,6 +245,7 @@ const KEYS = {
   bookmarks: 'shibalens.bookmarks',
   panelWidths: 'shibalens.panelWidths',
   drawingBg: 'shibalens.drawingBg',
+  cadToolbarCols: 'shibalens.cadToolbarCols',
 } as const;
 
 const storage = getPlatform().storage;
@@ -316,7 +318,8 @@ export const useStore = create<AppState>()(() => ({
   cadCursor: null,
   cadSnapEnabled: true,
   cadOrtho: false,
-  cadGridVisible: true,
+  cadGridVisible: false,
+  cadToolbarCols: storage.get(KEYS.cadToolbarCols) === '2' ? 2 : 1,
   cadGridStep: 10,
   cadNudgeStep: 1,
   cadFilletType: 'dogbone',
@@ -415,6 +418,7 @@ useStore.subscribe((s, prev) => {
   if (s.hiddenSamples !== prev.hiddenSamples) storage.set(KEYS.hiddenSamples, JSON.stringify(s.hiddenSamples));
   if (s.bookmarks !== prev.bookmarks) storage.set(KEYS.bookmarks, JSON.stringify(s.bookmarks));
   if (s.drawingBg !== prev.drawingBg) storage.set(KEYS.drawingBg, s.drawingBg);
+  if (s.cadToolbarCols !== prev.cadToolbarCols) storage.set(KEYS.cadToolbarCols, String(s.cadToolbarCols));
 });
 
 export function useT(): TFunction {

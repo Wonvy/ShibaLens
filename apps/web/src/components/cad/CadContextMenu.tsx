@@ -235,7 +235,7 @@ export function CadContextMenu() {
             className="menu-item"
             onClick={() => {
               setState({ panels: { ...panels, info: true } });
-              setCadInspectorTab('array');
+              setCadTool('array');
               close();
             }}
           >

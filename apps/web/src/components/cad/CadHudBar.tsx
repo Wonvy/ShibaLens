@@ -35,7 +35,7 @@ export function CadHudBar() {
 
   return (
     <>
-      {workMode === 'cad' && (cmdBuffer || lastCommand) && (
+      {(cmdBuffer || (workMode === 'cad' && lastCommand)) && (
         <div className="panel cad-cmd-capsule">
           {cmdBuffer ? (
             <>
@@ -93,13 +93,13 @@ export function CadHudBar() {
           />
         </form>
         <span className="dot" />
-        <button type="button" className={cls('status-toggle', snap && 'active')} onClick={toggleCadSnap}>
+        <button type="button" className={cls('status-toggle', snap && 'active')} onClick={toggleCadSnap} title="F3">
           OSNAP
         </button>
         <button type="button" className={cls('status-toggle', ortho && 'active')} onClick={toggleCadOrtho} title="F8">
           {t('cad.hud.ortho')}
         </button>
-        <button type="button" className={cls('status-toggle', grid && 'active')} onClick={toggleCadGrid}>
+        <button type="button" className={cls('status-toggle', grid && 'active')} onClick={toggleCadGrid} title="F7">
           {t('cad.hud.grid')}
         </button>
         <span className="dot" />

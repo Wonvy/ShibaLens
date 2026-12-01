@@ -49,6 +49,7 @@ import {
   cadRestoreFilletToNormal,
   cadRestoreFilletToSharp,
   cadRotateSelection,
+  cadRunAutoNesting,
   cadSelectSimilar,
   cadSetChamferDist,
   cadSetMillToolDia,
@@ -70,7 +71,7 @@ import {
   setCadTool,
 } from '../../cad/cadActions';
 import { dist, entitiesBBox } from '../../cad/geometry2d';
-import type { AutoCloseGapStrategy, CncFilletType, OverkillAnalysis } from '../../cad/types';
+import type { AutoCloseGapStrategy, CncFilletType, NestingResult, OverkillAnalysis } from '../../cad/types';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../../store';
 import { cls, IconButton, ResizeHandle } from '../ui';
 
@@ -173,6 +174,10 @@ export function CadInspectorPanel() {
   const [batchDia, setBatchDia] = useState(6);
   const [calMeasured, setCalMeasured] = useState(100);
   const [calTarget, setCalTarget] = useState(100);
+  const [nestGap, setNestGap] = useState(6);
+  const [nestRot90, setNestRot90] = useState(true);
+  const [nestOnlySel, setNestOnlySel] = useState(false);
+  const [nestReport, setNestReport] = useState<NestingResult | null>(null);
 
   const doc = getCadDocument();
 
@@ -190,9 +195,9 @@ export function CadInspectorPanel() {
 
   const batchSummary = useMemo(() => {
     void docVersion;
-    if (tab !== 'fillet' || filletMode !== 'batch') return { contourCount: 0, cornerCount: 0, invalidCount: 0 };
+    if (tab !== 'props' || cadTool !== 'fillet' || filletMode !== 'batch') return { contourCount: 0, cornerCount: 0, invalidCount: 0 };
     return cadGetBatchFilletSummary();
-  }, [tab, filletMode, filletType, filletScope, filletRadius, filletClearance, selectedIds, docVersion]);
+  }, [tab, cadTool, filletMode, filletType, filletScope, filletRadius, filletClearance, selectedIds, docVersion]);
 
   if (!doc) return null;
 
@@ -202,10 +207,15 @@ export function CadInspectorPanel() {
   const hasText = selectedEntities.some((e) => e.type === 'TEXT');
   const hasCircle = selectedEntities.some((e) => e.type === 'CIRCLE');
   const hasGroup = selectedEntities.some((e) => e.groupId !== undefined);
+  const propsTabIcon = cadTool === 'fillet' ? Sparkles : cadTool === 'array' ? Grid : Sliders;
+  const propsTabLabel =
+    cadTool === 'fillet'
+      ? t('cad.inspector.fillet')
+      : cadTool === 'array'
+        ? t('cad.inspector.array')
+        : t('cad.inspector.props');
   const tabs: { id: typeof tab; icon: typeof Sliders; label: string }[] = [
-    { id: 'props', icon: Sliders, label: t('cad.inspector.props') },
-    { id: 'fillet', icon: Sparkles, label: t('cad.inspector.fillet') },
-    { id: 'array', icon: Grid, label: t('cad.inspector.array') },
+    { id: 'props', icon: propsTabIcon, label: propsTabLabel },
     { id: 'check', icon: ShieldCheck, label: t('cad.inspector.check') },
   ];
 
@@ -247,9 +257,109 @@ export function CadInspectorPanel() {
       </div>
 
       <div className="panel-body cad-panel-scroll">
-        {/* ─────────── TAB 1: 属性与图形微调 ─────────── */}
-        {tab === 'props' && (
+        {/* ─────────── TAB 1: 当前工具上下文 / 对象属性 ─────────── */}
+        {tab === 'props' && cadTool !== 'fillet' && cadTool !== 'array' && (
           <div className="cad-section">
+            {/* 当前工具专属参数置于顶部 */}
+            {cadTool === 'polygon' && (
+              <div className="cad-card">
+                <div className="cad-tool-banner">
+                  <b>{t('cad.tool.polygon')}</b>
+                  <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+                </div>
+                <div className="cad-field-row">
+                  <label>{t('cad.pro.sides')}</label>
+                  <input
+                    type="number"
+                    min="3"
+                    max="64"
+                    value={polygonSides}
+                    onChange={(e) => cadSetPolygonSides(Number(e.target.value) || 6)}
+                  />
+                </div>
+              </div>
+            )}
+
+            {cadTool === 'chamfer' && (
+              <div className="cad-card">
+                <div className="cad-tool-banner">
+                  <b>{t('cad.tool.chamfer')}</b>
+                  <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+                </div>
+                <div className="cad-field-row">
+                  <label>{t('cad.pro.chamferDist')}</label>
+                  <div className="cad-unit-input">
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.1"
+                      value={chamferDist}
+                      onChange={(e) => cadSetChamferDist(Number(e.target.value) || 3)}
+                    />
+                    <span>mm</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {cadTool === 'offset' && (
+              <div className="cad-card">
+                <div className="cad-tool-banner">
+                  <b>{t('cad.tool.offset')}</b>
+                  <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+                </div>
+                <div className="cad-field-row">
+                  <label>{t('cad.tool.offset')}</label>
+                  <div className="cad-unit-input">
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.01"
+                      value={offsetDist}
+                      onChange={(e) => setCadOffsetDistance(Number(e.target.value))}
+                    />
+                    <span>mm</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {cadTool === 'node' && (
+              <div className="cad-card">
+                <div className="cad-tool-banner">
+                  <b>{t('cad.tool.node')}</b>
+                  <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+                </div>
+                <div className="muted cad-small-hint">{t('cad.pro.nodeHint')}</div>
+                <div className="cad-btn-grid">
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={selectedNodes.length === 0}
+                    onClick={cadToggleSelectedNodeSmooth}
+                  >
+                    {t('cad.pro.toggleSmooth')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={selectedNodes.length !== 1}
+                    onClick={cadSplitPolylineAtSelectedNode}
+                  >
+                    {t('cad.pro.splitNode')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm danger-text"
+                    disabled={selectedNodes.length === 0}
+                    onClick={cadDeleteSelectedNode}
+                  >
+                    {t('cad.pro.deleteNode')}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="cad-card">
               <div className="cad-card-title">
                 {selectedEntities.length === 0
@@ -677,99 +787,36 @@ export function CadInspectorPanel() {
               </>
             )}
 
-            {/* 当前绘图/节点工具参数 */}
-            {cadTool === 'polygon' && (
+            {/* 家具/CNC 标准五金与参数化模板库（未选中具体图形时展示，避免干扰编辑） */}
+            {selectedEntities.length === 0 && (
               <div className="cad-card">
-                <div className="cad-card-title">{t('cad.tool.polygon')}</div>
-                <div className="cad-field-row">
-                  <label>{t('cad.pro.sides')}</label>
-                  <input
-                    type="number"
-                    min="3"
-                    max="64"
-                    value={polygonSides}
-                    onChange={(e) => cadSetPolygonSides(Number(e.target.value) || 6)}
-                  />
-                </div>
-              </div>
-            )}
-
-            {cadTool === 'chamfer' && (
-              <div className="cad-card">
-                <div className="cad-card-title">{t('cad.tool.chamfer')}</div>
-                <div className="cad-field-row">
-                  <label>{t('cad.pro.chamferDist')}</label>
-                  <div className="cad-unit-input">
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0.1"
-                      value={chamferDist}
-                      onChange={(e) => cadSetChamferDist(Number(e.target.value) || 3)}
-                    />
-                    <span>mm</span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {cadTool === 'node' && (
-              <div className="cad-card">
-                <div className="cad-card-title">{t('cad.tool.node')}</div>
-                <div className="muted cad-small-hint">{t('cad.pro.nodeHint')}</div>
-                <div className="cad-btn-grid">
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    disabled={selectedNodes.length === 0}
-                    onClick={cadToggleSelectedNodeSmooth}
-                  >
-                    {t('cad.pro.toggleSmooth')}
+                <div className="cad-card-title">{t('cad.pro.templatesTitle')}</div>
+                <div className="cad-tpl-grid">
+                  <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('camlock3in1')}>
+                    {t('cad.pro.tplCamlock')}
                   </button>
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    disabled={selectedNodes.length !== 1}
-                    onClick={cadSplitPolylineAtSelectedNode}
-                  >
-                    {t('cad.pro.splitNode')}
+                  <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('hinge35')}>
+                    {t('cad.pro.tplHinge35')}
                   </button>
-                  <button
-                    type="button"
-                    className="btn ghost sm danger-text"
-                    disabled={selectedNodes.length === 0}
-                    onClick={cadDeleteSelectedNode}
-                  >
-                    {t('cad.pro.deleteNode')}
+                  <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('roundedRect', { width: 120, height: 80, radius: 10 })}>
+                    {t('cad.pro.tplRoundedRect')}
+                  </button>
+                  <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('polygon', { sides: polygonSides, radius: 30 })}>
+                    {t('cad.pro.tplPolygon')}
                   </button>
                 </div>
               </div>
             )}
-
-            {/* 家具/CNC 标准五金与参数化模板库 */}
-            <div className="cad-card">
-              <div className="cad-card-title">{t('cad.pro.templatesTitle')}</div>
-              <div className="cad-tpl-grid">
-                <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('camlock3in1')}>
-                  {t('cad.pro.tplCamlock')}
-                </button>
-                <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('hinge35')}>
-                  {t('cad.pro.tplHinge35')}
-                </button>
-                <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('roundedRect', { width: 120, height: 80, radius: 10 })}>
-                  {t('cad.pro.tplRoundedRect')}
-                </button>
-                <button type="button" className="btn ghost sm" onClick={() => cadInsertTemplate('polygon', { sides: polygonSides, radius: 30 })}>
-                  {t('cad.pro.tplPolygon')}
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
-        {/* ─────────── TAB 2: CNC 角部/顶点处理 ─────────── */}
-        {tab === 'fillet' && (
+        {/* ─────────── 上下文工具视图：CNC 角部/顶点处理 ─────────── */}
+        {tab === 'props' && cadTool === 'fillet' && (
           <div className="cad-section">
+            <div className="cad-tool-banner">
+              <b>{t('cad.tool.fillet')}</b>
+              <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+            </div>
             <div className="cad-seg-row">
               <button
                 type="button"
@@ -933,9 +980,13 @@ export function CadInspectorPanel() {
           </div>
         )}
 
-        {/* ─────────── TAB 3: 阵列 ─────────── */}
-        {tab === 'array' && (
+        {/* ─────────── 上下文工具视图：矩形 / 环形阵列 ─────────── */}
+        {tab === 'props' && cadTool === 'array' && (
           <div className="cad-section">
+            <div className="cad-tool-banner">
+              <b>{t('cad.tool.array')}</b>
+              <button type="button" className="btn ghost sm" onClick={() => setCadTool('select')}>{t('cad.inspector.exitTool')}</button>
+            </div>
             <div className="cad-seg-row">
               <button
                 type="button"
@@ -1261,7 +1312,7 @@ export function CadInspectorPanel() {
               )}
             </div>
 
-            {/* CNC 板材画板预设与利用率 */}
+            {/* CNC 板材画板预设与利用率 + 自动排料 */}
             <div className="cad-card">
               <div className="cad-card-title">{t('cad.pro.sheetTitle')}</div>
               <label className="cad-checkbox">
@@ -1269,10 +1320,13 @@ export function CadInspectorPanel() {
                 <span>{t('cad.pro.sheetEnable')}</span>
               </label>
               <div className="cad-chip-row">
-                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 1220, height: 2440 })}>
+                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 1220, height: 2440, sheetCount: 1 })}>
                   1220×2440
                 </button>
-                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 600, height: 400 })}>
+                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 2440, height: 1220, sheetCount: 1 })}>
+                  2440×1220
+                </button>
+                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 600, height: 400, sheetCount: 1 })}>
                   600×400
                 </button>
               </div>
@@ -1289,7 +1343,33 @@ export function CadInspectorPanel() {
                   {t('cad.pro.sheetMargin')}
                   <input type="number" step="1" min="0" value={sheet.margin} onChange={(e) => cadSetSheet({ margin: Math.max(0, Number(e.target.value) || 0) })} />
                 </label>
+                <label>
+                  {t('cad.nest.gap')}
+                  <input type="number" step="1" min="0" value={nestGap} onChange={(e) => setNestGap(Math.max(0, Number(e.target.value) || 0))} />
+                </label>
               </div>
+              <div className="cad-chip-row">
+                {[4, 6, 8, 10].map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    className={cls('cad-chip', nestGap === g && 'active')}
+                    onClick={() => setNestGap(g)}
+                  >
+                    {g}mm
+                  </button>
+                ))}
+              </div>
+              <label className="cad-checkbox">
+                <input type="checkbox" checked={nestRot90} onChange={(e) => setNestRot90(e.target.checked)} />
+                <span>{t('cad.nest.allowRotate90')}</span>
+              </label>
+              {selectedEntities.length > 0 && (
+                <label className="cad-checkbox">
+                  <input type="checkbox" checked={nestOnlySel} onChange={(e) => setNestOnlySel(e.target.checked)} />
+                  <span>{t('cad.nest.onlySelection')}</span>
+                </label>
+              )}
               {sheetStats && (
                 <div className="cad-report-box">
                   <span>
@@ -1298,9 +1378,30 @@ export function CadInspectorPanel() {
                   </span>
                 </div>
               )}
-              <button type="button" className="btn ghost sm" onClick={cadAlignToSheet}>
-                {t('cad.pro.alignToSheet')}
-              </button>
+              {nestReport && nestReport.partCount > 0 && (
+                <div className="cad-report-box">
+                  <span>
+                    {t('cad.nest.report', {
+                      placed: nestReport.placedCount,
+                      total: nestReport.partCount,
+                      sheets: nestReport.sheetCount,
+                      pct: nestReport.utilizationPct.toFixed(1),
+                    })}
+                  </span>
+                </div>
+              )}
+              <div className="cad-btn-grid">
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  onClick={() => setNestReport(cadRunAutoNesting({ partGap: nestGap, allowRotate90: nestRot90, onlySelection: nestOnlySel }))}
+                >
+                  {t('cad.nest.run')}
+                </button>
+                <button type="button" className="btn ghost sm" onClick={cadAlignToSheet}>
+                  {t('cad.pro.alignToSheet')}
+                </button>
+              </div>
             </div>
 
             {/* 参考尺寸整图校准 */}

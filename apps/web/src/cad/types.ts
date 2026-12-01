@@ -179,6 +179,28 @@ export interface CadSheetConfig {
   width: number;
   height: number;
   margin: number;
+  sheetCount?: number;
+  sheetSpacing?: number;
+}
+
+export interface NestingOptions {
+  sheetWidth: number;
+  sheetHeight: number;
+  margin: number;
+  partGap: number;
+  allowRotate90: boolean;
+  sheetSpacing?: number;
+  onlySelection?: boolean;
+}
+
+export interface NestingResult {
+  partCount: number;
+  placedCount: number;
+  unplacedCount: number;
+  sheetCount: number;
+  utilizationPct: number;
+  usedArea: number;
+  totalSheetArea: number;
 }
 
 export interface MillabilityReport {
@@ -195,7 +217,19 @@ export interface SmartGuideLine {
   label?: string;
 }
 
-export type SnapKind2D = 'endpoint' | 'midpoint' | 'center' | 'quadrant' | 'intersection' | 'grid';
+export type SnapKind2D = 'endpoint' | 'midpoint' | 'center' | 'quadrant' | 'intersection' | 'tangent' | 'perpendicular' | 'grid';
+
+export type SketchConstraintKind =
+  | 'horizontal'
+  | 'vertical'
+  | 'tangent'
+  | 'parallel'
+  | 'perpendicular'
+  | 'concentric'
+  | 'coincident'
+  | 'collinear'
+  | 'equal'
+  | 'midpoint';
 
 export interface SnapResult {
   point: Vec2;

@@ -1,5 +1,5 @@
 import type { CadDocument } from './document';
-import { add, ccwSweep, dist, scaleV, segmentSegmentIntersection } from './geometry2d';
+import { add, ccwSweep, dist, normAngle, pointToSegmentDist, scaleV, segmentSegmentIntersection } from './geometry2d';
 import type { SnapKind2D, SnapResult, Vec2 } from './types';
 
 export function applyOrtho(cursor: Vec2, ref?: Vec2 | null): Vec2 {
@@ -44,6 +44,10 @@ export function findSnap(
           consider(e.start, 'endpoint', 1);
           consider(e.end, 'endpoint', 1);
           consider(scaleV(add(e.start, e.end), 0.5), 'midpoint', 2);
+          if (options.refPoint) {
+            const foot = pointToSegmentDist(options.refPoint, e.start, e.end);
+            if (foot.t > 0.01 && foot.t < 0.99) consider(foot.closest, 'perpendicular', 2);
+          }
           const minX = Math.min(e.start.x, e.end.x) - pad;
           const maxX = Math.max(e.start.x, e.end.x) + pad;
           const minY = Math.min(e.start.y, e.end.y) - pad;
@@ -64,6 +68,10 @@ export function findSnap(
             const b = e.vertices[(i + 1) % n];
             if (!a.bulge || Math.abs(a.bulge) < 1e-7) {
               consider({ x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }, 'midpoint', 2);
+              if (options.refPoint) {
+                const foot = pointToSegmentDist(options.refPoint, a, b);
+                if (foot.t > 0.01 && foot.t < 0.99) consider(foot.closest, 'perpendicular', 2);
+              }
               const minX = Math.min(a.x, b.x) - pad;
               const maxX = Math.max(a.x, b.x) + pad;
               const minY = Math.min(a.y, b.y) - pad;
@@ -81,14 +89,45 @@ export function findSnap(
           consider({ x: e.center.x - e.radius, y: e.center.y }, 'quadrant', 3);
           consider({ x: e.center.x, y: e.center.y + e.radius }, 'quadrant', 3);
           consider({ x: e.center.x, y: e.center.y - e.radius }, 'quadrant', 3);
+          if (options.refPoint) {
+            const dRef = dist(options.refPoint, e.center);
+            if (dRef > e.radius + 1e-4) {
+              const base = Math.atan2(options.refPoint.y - e.center.y, options.refPoint.x - e.center.x);
+              const alpha = Math.acos(Math.min(1, e.radius / dRef));
+              for (const ang of [base + alpha, base - alpha]) {
+                consider(
+                  { x: e.center.x + Math.cos(ang) * e.radius, y: e.center.y + Math.sin(ang) * e.radius },
+                  'tangent',
+                  2,
+                );
+              }
+            }
+          }
           break;
         }
         case 'ARC': {
           consider(e.center, 'center', 1);
           consider({ x: e.center.x + Math.cos(e.startAngle) * e.radius, y: e.center.y + Math.sin(e.startAngle) * e.radius }, 'endpoint', 1);
           consider({ x: e.center.x + Math.cos(e.endAngle) * e.radius, y: e.center.y + Math.sin(e.endAngle) * e.radius }, 'endpoint', 1);
-          const midA = e.startAngle + ccwSweep(e.startAngle, e.endAngle) * 0.5;
+          const sweep = ccwSweep(e.startAngle, e.endAngle);
+          const midA = e.startAngle + sweep * 0.5;
           consider({ x: e.center.x + Math.cos(midA) * e.radius, y: e.center.y + Math.sin(midA) * e.radius }, 'midpoint', 2);
+          if (options.refPoint) {
+            const dRef = dist(options.refPoint, e.center);
+            if (dRef > e.radius + 1e-4) {
+              const base = Math.atan2(options.refPoint.y - e.center.y, options.refPoint.x - e.center.x);
+              const alpha = Math.acos(Math.min(1, e.radius / dRef));
+              for (const ang of [base + alpha, base - alpha]) {
+                if (normAngle(ang - e.startAngle) <= sweep + 1e-4) {
+                  consider(
+                    { x: e.center.x + Math.cos(ang) * e.radius, y: e.center.y + Math.sin(ang) * e.radius },
+                    'tangent',
+                    2,
+                  );
+                }
+              }
+            }
+          }
           break;
         }
         case 'TEXT':

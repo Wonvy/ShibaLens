@@ -18,10 +18,12 @@ import {
   selectSimilar,
 } from './cncTools';
 import { resolveCommand } from './commands';
+import { applySelectionRelation, applySketchConstraint } from './constraints';
 import { CadDocument } from './document';
 import { CadEditorController } from './editorController';
 import { batchApplyFilletToPolylines, previewBatchFillet } from './fillet';
 import { entitiesBBox } from './geometry2d';
+import { applyAutoNesting } from './nesting';
 import { offsetEntity } from './offset';
 import { analyzeDuplicates, applyOverkill } from './overkill';
 import { convertPathToBiArcPolyline } from './pen';
@@ -37,10 +39,12 @@ import type {
   FilletBatchScope,
   FilletInteractionMode,
   MillabilityReport,
+  NestingResult,
   OverkillAnalysis,
   OverkillOptions,
   PolarArrayOptions,
   RectArrayOptions,
+  SketchConstraintKind,
   Vec2,
 } from './types';
 
@@ -90,17 +94,16 @@ export function setCadWorkMode(mode: CadWorkMode): void {
 
 export function setCadTool(tool: CadTool): void {
   const patch: Partial<ReturnType<typeof getState>> = { cadTool: tool, cadContextMenu: null, cadCmdBuffer: '' };
-  if (tool === 'fillet') patch.cadInspectorTab = 'fillet';
-  else if (tool === 'array') patch.cadInspectorTab = 'array';
+  if (['fillet', 'array', 'node', 'chamfer', 'polygon', 'offset'].includes(tool)) {
+    patch.cadInspectorTab = 'props';
+  }
   if (tool !== 'measure2d') patch.cadMeasureResult = null;
   setState(patch);
   syncControllerConfig();
 }
 
-export function setCadInspectorTab(tab: 'props' | 'fillet' | 'array' | 'check'): void {
+export function setCadInspectorTab(tab: 'props' | 'check'): void {
   setState({ cadInspectorTab: tab });
-  if (tab === 'fillet' && getState().cadTool !== 'fillet') setCadTool('fillet');
-  else if (tab === 'array' && getState().cadTool !== 'array') setCadTool('array');
 }
 
 export function setCadActiveLayer(name: string): void {
@@ -121,6 +124,10 @@ export function toggleCadOrtho(): void {
 export function toggleCadGrid(): void {
   setState((s) => ({ cadGridVisible: !s.cadGridVisible }));
   syncControllerConfig();
+}
+
+export function toggleCadToolbarCols(): void {
+  setState((s) => ({ cadToolbarCols: s.cadToolbarCols === 2 ? 1 : 2 }));
 }
 
 export function setCadGridStep(step: number): void {
@@ -247,6 +254,8 @@ export function enterCadEditMode(): void {
       },
       onToolChange: (t) => setCadTool(t),
       onToggleOrtho: () => toggleCadOrtho(),
+      onToggleSnap: () => toggleCadSnap(),
+      onToggleGrid: () => toggleCadGrid(),
       onSaveDxf: () => void saveCadDxf(),
       onContextMenu: (m) => setState({ cadContextMenu: m }),
       onPickPolarCenter: (pt) => {
@@ -742,7 +751,12 @@ export function cadApplyArray(): void {
 // ───────────────────────── 双模式 + 平面设计 & CNC 生产增强 ─────────────────────────
 
 export function runCadCommand(raw: string): void {
-  const input = raw.trim() || getState().cadLastCommand || '';
+  const trimmed = raw.trim();
+  if (trimmed && controller?.submitCommandInput(trimmed)) {
+    setState({ cadCmdBuffer: '' });
+    return;
+  }
+  const input = trimmed || getState().cadLastCommand || '';
   if (!input) return;
   const def = resolveCommand(input);
   if (!def) {
@@ -776,6 +790,9 @@ export function runCadCommand(raw: string): void {
       break;
     case 'overkill':
       setState({ cadInspectorTab: 'check' });
+      break;
+    case 'nest':
+      setState((cur) => ({ cadInspectorTab: 'check', panels: { ...cur.panels, info: true } }));
       break;
     case 'save':
       void saveCadDxf();
@@ -1041,4 +1058,69 @@ export async function cadExportPureMachiningDxf(): Promise<void> {
   const fileName = `${baseName}_cnc.dxf`;
   await getPlatform().saveFile(fileName, new Blob([dxfText], { type: 'application/dxf;charset=utf-8' }));
   toast('success', 'cad.pureDxfExported', { name: fileName });
+}
+
+export function cadApplyConstraint(kind: SketchConstraintKind): void {
+  if (!controller) return;
+  const ids = getState().cadSelectedIds;
+  if (applySketchConstraint(controller.doc, ids, kind)) {
+    controller.notifyDocMutated();
+    toast('success', 'cad.constraint.applied');
+  }
+}
+
+export function cadSetSelectionRelation(value: number): void {
+  if (!controller) return;
+  const ids = getState().cadSelectedIds;
+  if (applySelectionRelation(controller.doc, ids, value)) {
+    controller.notifyDocMutated();
+  }
+}
+
+export function cadRunAutoNesting(opts: {
+  partGap: number;
+  allowRotate90: boolean;
+  onlySelection: boolean;
+}): NestingResult | null {
+  if (!controller) return null;
+  const s = getState();
+  const sheet = s.cadSheet;
+  const res = applyAutoNesting(
+    controller.doc,
+    {
+      sheetWidth: sheet.width,
+      sheetHeight: sheet.height,
+      margin: sheet.margin,
+      partGap: opts.partGap,
+      allowRotate90: opts.allowRotate90,
+      sheetSpacing: 80,
+      onlySelection: opts.onlySelection,
+    },
+    s.cadSelectedIds,
+  );
+  if (res.partCount === 0) {
+    toast('warn', 'cad.nest.empty');
+    return res;
+  }
+  setState({
+    cadSheet: { ...sheet, enabled: true, sheetCount: Math.max(1, res.sheetCount), sheetSpacing: 80 },
+  });
+  syncControllerConfig();
+  controller.notifyDocMutated();
+  controller.fitAll();
+  if (res.unplacedCount > 0) {
+    toast('warn', 'cad.nest.partial', {
+      placed: res.placedCount,
+      unplaced: res.unplacedCount,
+      sheets: res.sheetCount,
+      pct: res.utilizationPct.toFixed(1),
+    });
+  } else {
+    toast('success', 'cad.nest.done', {
+      count: res.placedCount,
+      sheets: res.sheetCount,
+      pct: res.utilizationPct.toFixed(1),
+    });
+  }
+  return res;
 }

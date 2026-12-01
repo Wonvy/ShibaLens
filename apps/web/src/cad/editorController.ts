@@ -71,6 +71,31 @@ import type {
   Vec2,
 } from './types';
 
+const makeSvgCursor = (svg: string, hx: number, hy: number, fallback = 'crosshair') =>
+  `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hx} ${hy}, ${fallback}`;
+
+const CURSOR_PEN = makeSvgCursor(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 4l13 5-5 3-3 5-5-13z" fill="#0f172a" stroke="#f8fafc" stroke-width="1.6" stroke-linejoin="round"/><circle cx="4" cy="4" r="1.5" fill="#38bdf8"/></svg>',
+  4,
+  4,
+);
+const CURSOR_TRIM = makeSvgCursor(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><circle cx="7" cy="17" r="3" stroke="#f8fafc" stroke-width="1.6"/><circle cx="17" cy="17" r="3" stroke="#f8fafc" stroke-width="1.6"/><path d="M8.5 14.5L17 4M15.5 14.5L7 4" stroke="#ef4444" stroke-width="2" stroke-linecap="round"/></svg>',
+  12,
+  10,
+);
+const CURSOR_MATCH = makeSvgCursor(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 20l4-1 9-9-3-3-9 9-1 4z" fill="#38bdf8" stroke="#0f172a" stroke-width="1.4"/><path d="M13 6l5 5" stroke="#f8fafc" stroke-width="2" stroke-linecap="round"/></svg>',
+  4,
+  20,
+);
+const CURSOR_ROTATE = makeSvgCursor(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M19 10a7 7 0 1 0-2.5 5.4" stroke="#38bdf8" stroke-width="2" stroke-linecap="round"/><path d="M16 7l3.5 3.2-4.2.8" fill="#38bdf8"/></svg>',
+  12,
+  12,
+  'grab',
+);
+
 export interface CadEditorSyncState {
   tool: CadTool;
   activeLayer: string;
@@ -112,6 +137,8 @@ export interface CadEditorCallbacks {
   onStateChange(patch: Partial<CadEditorSyncState>): void;
   onToolChange(tool: CadTool): void;
   onToggleOrtho(): void;
+  onToggleSnap?(): void;
+  onToggleGrid?(): void;
   onSaveDxf(): void;
   onContextMenu(menu: { x: number; y: number; cadX: number; cadY: number } | null): void;
   onPickPolarCenter?(pt: Vec2): void;
@@ -172,6 +199,10 @@ export class CadEditorController {
   private chamferPreview: ChamferPreview | null = null;
   private matchSourceLayer: string | null = null;
   private cmdBuffer = '';
+  private pointerScreen: Vec2 | null = null;
+  private pointerOverUi = false;
+  private hoveredEntityId: number | null = null;
+  private lastMiddleDownTs = 0;
 
   private transformStep:
     | { kind: 'move' | 'copy' | 'rotate' | 'mirror' | 'scale'; pts: Vec2[] }
@@ -213,6 +244,7 @@ export class CadEditorController {
     this.unsubCamera = this.viewer.events.on('camera', () => this.scheduleDraw());
 
     this.container.addEventListener('pointerdown', this.onPointerDown, { capture: true });
+    this.container.addEventListener('pointerleave', this.onPointerLeave);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
     this.container.addEventListener('dblclick', this.onDoubleClick);
@@ -220,6 +252,7 @@ export class CadEditorController {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
 
+    this.updateCanvasCursor();
     this.scheduleDraw();
   }
 
@@ -229,12 +262,14 @@ export class CadEditorController {
     this.unsubCamera();
     this.resizeObserver.disconnect();
     this.container.removeEventListener('pointerdown', this.onPointerDown, { capture: true });
+    this.container.removeEventListener('pointerleave', this.onPointerLeave);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.container.removeEventListener('dblclick', this.onDoubleClick);
     this.container.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    this.container.style.cursor = '';
     this.canvas.remove();
   }
 
@@ -259,6 +294,7 @@ export class CadEditorController {
       this.filletPreview = null;
       this.callbacks.onStateChange({ filletHint: null });
     }
+    this.updateCanvasCursor();
     this.scheduleDraw();
   }
 
@@ -849,12 +885,119 @@ export class CadEditorController {
     }
   }
 
+  private readonly onPointerLeave = (): void => {
+    this.pointerScreen = null;
+    this.hoveredEntityId = null;
+    this.container.style.cursor = '';
+    this.scheduleDraw();
+  };
+
+  private updateCanvasCursor(shiftKey = false, altKey = false): void {
+    if (this.pointerOverUi) {
+      this.container.style.cursor = '';
+      return;
+    }
+    if (this.panDrag) {
+      this.container.style.cursor = 'grabbing';
+      return;
+    }
+    if (this.spaceDown) {
+      this.container.style.cursor = 'grab';
+      return;
+    }
+    if (this.config.workMode === 'cad') {
+      // CAD 工程模式下使用高精自绘十字光标 + 拾取框，隐藏系统箭头
+      this.container.style.cursor = 'none';
+      return;
+    }
+
+    const pt = this.effectiveCursor;
+    const tol = 7 / Math.max(this.viewer.cadPixelsPerUnit(), 1e-6);
+
+    switch (this.config.tool) {
+      case 'select': {
+        if (this.dragState?.kind === 'moveSelection') {
+          this.container.style.cursor = altKey ? 'copy' : 'move';
+          return;
+        }
+        if (this.dragState?.kind === 'transformBox') {
+          const m = this.dragState.mode;
+          if (m === 'rot') this.container.style.cursor = CURSOR_ROTATE;
+          else if (m === 'nw' || m === 'se') this.container.style.cursor = 'nwse-resize';
+          else if (m === 'ne' || m === 'sw') this.container.style.cursor = 'nesw-resize';
+          else if (m === 'n' || m === 's') this.container.style.cursor = 'ns-resize';
+          else this.container.style.cursor = 'ew-resize';
+          return;
+        }
+        if (pt && this.selectedIds.size > 0 && !shiftKey) {
+          const box = entitiesBBox(this.doc.getEntities(this.selectedIds));
+          if (box) {
+            for (const h of this.getTransformHandles(box)) {
+              if (dist(pt, h.pt) <= tol * 1.15) {
+                if (h.mode === 'rot') this.container.style.cursor = CURSOR_ROTATE;
+                else if (h.mode === 'nw' || h.mode === 'se') this.container.style.cursor = 'nwse-resize';
+                else if (h.mode === 'ne' || h.mode === 'sw') this.container.style.cursor = 'nesw-resize';
+                else if (h.mode === 'n' || h.mode === 's') this.container.style.cursor = 'ns-resize';
+                else this.container.style.cursor = 'ew-resize';
+                return;
+              }
+            }
+          }
+          if (this.findGripAt(pt)) {
+            this.container.style.cursor = 'pointer';
+            return;
+          }
+        }
+        if (this.hoveredEntityId !== null && this.selectedIds.has(this.hoveredEntityId)) {
+          this.container.style.cursor = altKey ? 'copy' : 'move';
+          return;
+        }
+        this.container.style.cursor = 'default';
+        return;
+      }
+      case 'node':
+        this.container.style.cursor = altKey || shiftKey ? 'copy' : this.hoveredEntityId !== null ? 'pointer' : 'default';
+        return;
+      case 'pen':
+        this.container.style.cursor = CURSOR_PEN;
+        return;
+      case 'trim':
+        this.container.style.cursor = CURSOR_TRIM;
+        return;
+      case 'matchProp':
+        this.container.style.cursor = CURSOR_MATCH;
+        return;
+      case 'text':
+        this.container.style.cursor = 'text';
+        return;
+      case 'move':
+        this.container.style.cursor = 'move';
+        return;
+      case 'copy':
+        this.container.style.cursor = 'copy';
+        return;
+      default:
+        this.container.style.cursor = 'crosshair';
+    }
+  }
+
   private readonly onPointerDown = (e: PointerEvent): void => {
     // 忽略浮在画布上的面板/菜单点击
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar')) return;
+    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .cad-sub-flyout')) return;
 
     this.callbacks.onContextMenu(null);
+
+    if (e.button === 1) {
+      const now = performance.now();
+      if (now - this.lastMiddleDownTs < 340) {
+        this.lastMiddleDownTs = 0;
+        this.fitAll();
+      } else {
+        this.lastMiddleDownTs = now;
+      }
+      return;
+    }
 
     if (e.button === 2) {
       this.rightDown = { x: e.clientX, y: e.clientY };
@@ -866,6 +1009,7 @@ export class CadEditorController {
     if (this.spaceDown) {
       this.panDrag = { lastX: e.clientX, lastY: e.clientY };
       this.spacePanMoved = true;
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
       return;
     }
 
@@ -1016,6 +1160,21 @@ export class CadEditorController {
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
+    const target = e.target as HTMLElement | null;
+    this.pointerOverUi = !!(target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .cad-sub-flyout'));
+
+    const rect = this.container.getBoundingClientRect();
+    if (
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom
+    ) {
+      this.pointerScreen = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    } else {
+      this.pointerScreen = null;
+    }
+
     if (this.panDrag) {
       const dx = e.clientX - this.panDrag.lastX;
       const dy = e.clientY - this.panDrag.lastY;
@@ -1023,12 +1182,18 @@ export class CadEditorController {
       this.panDrag.lastX = e.clientX;
       this.panDrag.lastY = e.clientY;
       this.viewer.panByScreenDelta(dx, dy);
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
       this.scheduleDraw();
       return;
     }
 
     const pt = this.resolveCursor(e.clientX, e.clientY, e.shiftKey);
-    if (!pt) return;
+    if (!pt) {
+      this.hoveredEntityId = null;
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
+      this.scheduleDraw();
+      return;
+    }
 
     if (this.config.tool === 'pen' && this.penDraggingLastNode && this.penNodes.length > 0) {
       const last = this.penNodes[this.penNodes.length - 1];
@@ -1042,13 +1207,14 @@ export class CadEditorController {
           last.smooth = false;
         }
       }
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
       this.scheduleDraw();
       return;
     }
 
     if (this.dragState) {
+      this.hoveredEntityId = null;
       if (this.dragState.kind === 'marquee') {
-        const rect = this.container.getBoundingClientRect();
         this.dragState.curClient = { x: e.clientX - rect.left, y: e.clientY - rect.top };
         this.dragState.curCad = pt;
       } else if (this.dragState.kind === 'moveSelection') {
@@ -1076,8 +1242,18 @@ export class CadEditorController {
       } else {
         this.dragState.curCad = pt;
       }
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
       this.scheduleDraw();
       return;
+    }
+
+    // 悬停图元预高亮
+    const hoverTools = ['select', 'node', 'move', 'copy', 'rotate', 'mirror', 'scale', 'offset', 'matchProp'];
+    if (!this.pointerOverUi && hoverTools.includes(this.config.tool)) {
+      const hTol = 7 / Math.max(this.viewer.cadPixelsPerUnit(), 1e-6);
+      this.hoveredEntityId = this.doc.hitTest(this.rawCursor ?? pt, hTol)?.id ?? null;
+    } else {
+      this.hoveredEntityId = null;
     }
 
     if (this.config.tool === 'fillet' && this.config.filletMode === 'manual' && this.rawCursor) {
@@ -1089,6 +1265,7 @@ export class CadEditorController {
       this.extendPreview = null;
       this.chamferPreview = null;
     }
+    this.updateCanvasCursor(e.shiftKey, e.altKey);
     this.scheduleDraw();
   };
 
@@ -1289,7 +1466,7 @@ export class CadEditorController {
     }
 
     if (e.code === 'Space') {
-      if (this.config.workMode === 'cad' && this.cmdBuffer.length > 0) {
+      if (this.cmdBuffer.length > 0) {
         e.preventDefault();
         const cmd = this.cmdBuffer;
         this.cmdBuffer = '';
@@ -1300,6 +1477,7 @@ export class CadEditorController {
       if (!e.repeat) {
         this.spaceDown = true;
         this.spacePanMoved = false;
+        this.updateCanvasCursor(e.shiftKey, e.altKey);
       }
       e.preventDefault();
       return;
@@ -1360,6 +1538,16 @@ export class CadEditorController {
       return;
     }
 
+    if (e.key === 'F3') {
+      e.preventDefault();
+      this.callbacks.onToggleSnap?.();
+      return;
+    }
+    if (e.key === 'F7') {
+      e.preventDefault();
+      this.callbacks.onToggleGrid?.();
+      return;
+    }
     if (e.key === 'F8') {
       e.preventDefault();
       this.callbacks.onToggleOrtho();
@@ -1371,7 +1559,7 @@ export class CadEditorController {
       return;
     }
     if (e.key === 'Enter') {
-      if (this.config.workMode === 'cad' && this.cmdBuffer.length > 0) {
+      if (this.cmdBuffer.length > 0) {
         e.preventDefault();
         const cmd = this.cmdBuffer;
         this.cmdBuffer = '';
@@ -1434,10 +1622,21 @@ export class CadEditorController {
 
     if (mod || e.altKey) return;
 
+    // 绘图/变换过程中直接在画布敲数字/坐标实现 AutoCAD 直接距离输入（DDE）
+    const isActiveStep = this.drawPoints.length > 0 || (this.transformStep !== null && this.transformStep.kind !== 'offset');
+    if (isActiveStep && (/^[0-9.,@<-]$/.test(e.key) || (e.key === '<' && e.shiftKey))) {
+      e.preventDefault();
+      this.cmdBuffer = (this.cmdBuffer + e.key).slice(0, 20);
+      this.callbacks.onCmdBufferChange?.(this.cmdBuffer);
+      this.scheduleDraw();
+      return;
+    }
+
     if (this.config.workMode === 'cad' && /^[a-z]$/.test(key)) {
       e.preventDefault();
       this.cmdBuffer = (this.cmdBuffer + key.toUpperCase()).slice(0, 12);
       this.callbacks.onCmdBufferChange?.(this.cmdBuffer);
+      this.scheduleDraw();
       return;
     }
 
@@ -1465,6 +1664,7 @@ export class CadEditorController {
       const wasQuickTap = this.spaceDown && !this.spacePanMoved && !this.panDrag;
       this.spaceDown = false;
       this.panDrag = null;
+      this.updateCanvasCursor(e.shiftKey, e.altKey);
       if (wasQuickTap && this.config.workMode === 'cad') {
         if (this.config.tool === 'polyline' && this.drawPoints.length >= 2) {
           this.finishPolyline(false);
@@ -1856,29 +2056,55 @@ export class CadEditorController {
     const toScr = (x: number, y: number) => this.viewer.cad2DToScreen(x, y);
     const ppu = this.viewer.cadPixelsPerUnit();
 
-    // 1. 网格与坐标轴
+    // 1. 网格与世界原点 UCS 标识（默认无网格，仅在原点显示简洁红绿轴角标）
     if (this.config.gridVisible) {
       this.drawGrid(ctx, cssW, cssH, ppu, lightBg, toScr);
+    } else {
+      const [ox, oy] = toScr(0, 0);
+      if (ox >= -40 && ox <= cssW + 40 && oy >= -40 && oy <= cssH + 40) {
+        ctx.save();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox + 22, oy);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.72)';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox, oy - 22);
+        ctx.stroke();
+        ctx.strokeStyle = lightBg ? 'rgba(15, 23, 42, 0.45)' : 'rgba(255, 255, 255, 0.45)';
+        ctx.strokeRect(ox - 2.5, oy - 2.5, 5, 5);
+        ctx.restore();
+      }
     }
 
-    // 1.5. 板材画板（CNC 下料有效区域）
+    // 1.5. 板材画板（CNC 下料有效区域，支持排料多板展示）
     if (this.config.sheet.enabled) {
       const { width, height, margin } = this.config.sheet;
-      const [x0, y0] = toScr(0, height);
-      const [x1, y1] = toScr(width, 0);
+      const count = Math.max(1, this.config.sheet.sheetCount ?? 1);
+      const spacing = Math.max(10, this.config.sheet.sheetSpacing ?? 80);
       ctx.save();
-      ctx.strokeStyle = lightBg ? 'rgba(14, 165, 233, 0.7)' : 'rgba(56, 189, 248, 0.65)';
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-      if (margin > 0 && margin * 2 < Math.min(width, height)) {
-        const [mx0, my0] = toScr(margin, height - margin);
-        const [mx1, my1] = toScr(width - margin, margin);
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
-        ctx.setLineDash([6, 4]);
-        ctx.strokeRect(mx0, my0, mx1 - mx0, my1 - my0);
+      for (let sIdx = 0; sIdx < count; sIdx++) {
+        const xOff = sIdx * (width + spacing);
+        const [x0, y0] = toScr(xOff, height);
+        const [x1, y1] = toScr(xOff + width, 0);
+        ctx.strokeStyle = lightBg ? 'rgba(14, 165, 233, 0.7)' : 'rgba(56, 189, 248, 0.65)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([]);
+        ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        if (margin > 0 && margin * 2 < Math.min(width, height)) {
+          const [mx0, my0] = toScr(xOff + margin, height - margin);
+          const [mx1, my1] = toScr(xOff + width - margin, margin);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(mx0, my0, mx1 - mx0, my1 - my0);
+        }
+        ctx.setLineDash([]);
+        const label = count > 1 ? `#${sIdx + 1} · ${width}×${height} mm` : `${width}×${height} mm`;
+        this.drawDimLabel(ctx, x0 + 62, y0 - 12, label);
       }
-      ctx.setLineDash([]);
-      this.drawDimLabel(ctx, x0 + 54, y0 - 12, `${width}×${height} mm`);
       ctx.restore();
     }
 
@@ -1912,10 +2138,11 @@ export class CadEditorController {
 
     for (const e of visibleList) {
       const selected = this.selectedIds.has(e.id);
+      const hovered = !selected && this.hoveredEntityId === e.id && !isMoving;
       const isDup = !!dupSet?.has(e.id);
       const baseColor = this.layerColorHex(e.layer, lightBg);
-      const stroke = isDup ? '#f59e0b' : selected ? '#3b82f6' : baseColor;
-      const lineWidth = isDup ? 2.4 : selected ? 2.2 : 1.35;
+      const stroke = isDup ? '#f59e0b' : selected ? '#3b82f6' : hovered ? '#38bdf8' : baseColor;
+      const lineWidth = isDup ? 2.4 : selected || hovered ? 2.2 : 1.35;
 
       // Alt+拖拽复制时先画原图保留原地
       if (selected && ds?.kind === 'moveSelection' && ds.dupCopy) {
@@ -2233,7 +2460,27 @@ export class CadEditorController {
       ctx.restore();
     }
 
-    // 10. OSNAP 捕捉标识
+    // 10. 正交极轴追踪线与 OSNAP 捕捉标识
+    const refPt = this.getRefPoint();
+    if (this.config.ortho && refPt && this.effectiveCursor) {
+      const [rx, ry] = toScr(refPt.x, refPt.y);
+      const [cx, cy] = toScr(this.effectiveCursor.x, this.effectiveCursor.y);
+      const dx = cx - rx;
+      const dy = cy - ry;
+      if (Math.hypot(dx, dy) > 4) {
+        const inv = 1 / Math.hypot(dx, dy);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(cx + dx * inv * 1200, cy + dy * inv * 1200);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     if (this.snap && this.config.tool !== 'fillet') {
       const [sx, sy] = toScr(this.snap.point.x, this.snap.point.y);
       ctx.save();
@@ -2252,6 +2499,20 @@ export class CadEditorController {
         ctx.beginPath();
         ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
         ctx.stroke();
+      } else if (this.snap.kind === 'tangent') {
+        ctx.beginPath();
+        ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+        ctx.moveTo(sx - 6, sy - 6);
+        ctx.lineTo(sx + 6, sy - 6);
+        ctx.stroke();
+      } else if (this.snap.kind === 'perpendicular') {
+        ctx.beginPath();
+        ctx.moveTo(sx - 6, sy + 5);
+        ctx.lineTo(sx + 6, sy + 5);
+        ctx.moveTo(sx, sy + 5);
+        ctx.lineTo(sx, sy - 6);
+        ctx.strokeRect(sx, sy + 1, 4, 4);
+        ctx.stroke();
       } else {
         ctx.beginPath();
         ctx.moveTo(sx - 5, sy - 5);
@@ -2259,6 +2520,74 @@ export class CadEditorController {
         ctx.moveTo(sx + 5, sy - 5);
         ctx.lineTo(sx - 5, sy + 5);
         ctx.stroke();
+      }
+      const snapLabel: Record<SnapResult['kind'], string> = {
+        endpoint: 'END',
+        midpoint: 'MID',
+        center: 'CEN',
+        quadrant: 'QUAD',
+        intersection: 'INT',
+        tangent: 'TAN',
+        perpendicular: 'PERP',
+        grid: 'GRID',
+      };
+      ctx.font = '600 9.5px ui-monospace, monospace';
+      ctx.fillStyle = this.snap.kind === 'grid' ? '#a855f7' : '#22c55e';
+      ctx.fillText(snapLabel[this.snap.kind], sx + 9, sy - 7);
+      ctx.restore();
+    }
+
+    // 11. CAD 工程模式：AutoCAD 十字准星 + 拾取靶框 + 动态输入浮窗
+    if (this.config.workMode === 'cad' && this.pointerScreen && !this.pointerOverUi && !this.spaceDown && !this.panDrag) {
+      const px = Math.round(this.pointerScreen.x) + 0.5;
+      const py = Math.round(this.pointerScreen.y) + 0.5;
+      const arm = 44;
+      const pickTools = ['select', 'node', 'trim', 'extend', 'chamfer', 'fillet', 'offset', 'matchProp'];
+      const showPickbox = pickTools.includes(this.config.tool) && this.drawPoints.length === 0;
+      const gap = showPickbox ? 5 : 0;
+
+      ctx.save();
+      ctx.strokeStyle = lightBg ? 'rgba(15, 23, 42, 0.88)' : 'rgba(241, 245, 249, 0.88)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px - arm, py);
+      ctx.lineTo(px - gap, py);
+      ctx.moveTo(px + gap, py);
+      ctx.lineTo(px + arm, py);
+      ctx.moveTo(px, py - arm);
+      ctx.lineTo(px, py - gap);
+      ctx.moveTo(px, py + gap);
+      ctx.lineTo(px, py + arm);
+      if (showPickbox) {
+        ctx.strokeRect(px - 5, py - 5, 10, 10);
+      }
+      ctx.stroke();
+
+      // 动态坐标或当前命令/直接距离输入胶囊
+      let dynText = '';
+      if (this.cmdBuffer) {
+        dynText = `> ${this.cmdBuffer}`;
+      } else if (this.drawPoints.length > 0 && this.effectiveCursor) {
+        const last = this.drawPoints[this.drawPoints.length - 1];
+        const d = dist(last, this.effectiveCursor);
+        const ang = (Math.atan2(this.effectiveCursor.y - last.y, this.effectiveCursor.x - last.x) * 180) / Math.PI;
+        dynText = `${d.toFixed(2)}  ∠${ang.toFixed(1)}°`;
+      } else if (this.effectiveCursor) {
+        dynText = `${this.effectiveCursor.x.toFixed(1)}, ${this.effectiveCursor.y.toFixed(1)}`;
+      }
+      if (dynText) {
+        ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const tw = ctx.measureText(dynText).width + 12;
+        const bx = Math.min(cssW - tw - 6, px + 14);
+        const by = Math.min(cssH - 22, py + 14);
+        ctx.fillStyle = this.cmdBuffer ? 'rgba(37, 99, 235, 0.92)' : 'rgba(15, 23, 42, 0.84)';
+        ctx.fillRect(bx, by, tw, 18);
+        ctx.strokeStyle = this.cmdBuffer ? '#93c5fd' : 'rgba(148, 163, 184, 0.35)';
+        ctx.strokeRect(bx, by, tw, 18);
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(dynText, bx + 6, by + 9);
       }
       ctx.restore();
     }

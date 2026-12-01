@@ -48,6 +48,7 @@ import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
 import { CadContextMenu } from './components/cad/CadContextMenu';
+import { CadConstraintBar } from './components/cad/CadConstraintBar';
 import { CadHudBar } from './components/cad/CadHudBar';
 import { CadInspectorPanel } from './components/cad/CadInspectorPanel';
 import { CadLayerPanel } from './components/cad/CadLayerPanel';
@@ -283,6 +284,7 @@ export function App() {
       {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
       {!model && !loading && <EmptyState />}
       {model && (cadEditMode ? <CadHudBar /> : <StatusBar />)}
+      {model && cadEditMode && <CadConstraintBar />}
       {model && cadEditMode && <CadContextMenu />}
       <LoadingOverlay />
       {dragging && <DropOverlay />}
