@@ -1,6 +1,6 @@
 [package]
 name = "shibalens"
-version = "0.1.11"
+version = "0.1.12"
 description = "ShibaLens — multi-format 3D viewer"
 authors = ["Wonvy"]
 license = "GPL-3.0-or-later"
