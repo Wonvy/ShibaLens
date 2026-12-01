@@ -1,11 +1,12 @@
-import { Bookmark, ChevronDown, CircleHelp, Download, Folder, FolderPlus, KeyRound, Palette, Pencil, RefreshCw, RotateCcw, Save, ScanSearch, Search, Trash, Upload, X } from 'lucide-react';
-import { hasTextures, PRESET_MATERIALS, type MaterialCategory, type MaterialDef, type MaterialPattern, type TreeNode } from '@shibalens/core';
+import { Bookmark, ChevronDown, CircleHelp, Download, Folder, FolderPlus, KeyRound, Layers, Palette, Pencil, RefreshCw, RotateCcw, Save, ScanSearch, Search, Trash, Upload, X } from 'lucide-react';
+import { hasTextures, isWoodPattern, PRESET_MATERIALS, WOOD_PATTERNS, type MaterialCategory, type MaterialDef, type TreeNode, type WoodPattern } from '@shibalens/core';
 import { getPlatform, type DetectedFolder } from '@shibalens/platform';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDetectedLibrary,
   detectLibraries,
   addLibrary,
+  applyMaterialToMatchingSelection,
   applyMaterialToSelection,
   exportMaterials,
   getSelectedMaterial,
@@ -29,8 +30,8 @@ import { nodeLabel } from './ModelTree';
 import { cls, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented, SliderField } from './ui';
 
 type Filter = 'all' | Exclude<MaterialCategory, 'custom' | 'library'>;
-const FILTERS: Filter[] = ['all', 'metal', 'plastic', 'glass', 'paint', 'other'];
-const PATTERNS: MaterialPattern[] = ['none', 'brushed', 'wood', 'carbon'];
+const FILTERS: Filter[] = ['all', 'metal', 'plastic', 'glass', 'paint', 'wood', 'other'];
+const PATTERNS: ('none' | 'brushed' | 'wood' | 'carbon')[] = ['none', 'brushed', 'wood', 'carbon'];
 const PAGE = 120;
 
 /** 材质库选择：预设 / 我的材质 / 引用的文件夹 */
@@ -75,18 +76,19 @@ function useThumbnail(def: MaterialDef | null): string {
   return thumb;
 }
 
-function MaterialTile({ def, thumb, loading, t, active, onRemove, onRename }: { def: MaterialDef; thumb: string; loading?: boolean; t: TFunction; active: boolean; onRemove?: () => void; onRename?: () => void }) {
+function MaterialTile({ def, thumb, loading, t, active, onApply, onRemove, onRename }: { def: MaterialDef; thumb: string; loading?: boolean; t: TFunction; active: boolean; onApply: (m: MaterialDef) => void; onRemove?: () => void; onRename?: () => void }) {
   const name = materialName(def, t);
   return (
     <div
       className={cls('mat-tile', active && 'active')}
+      data-mat-id={def.id}
       draggable
       title={`${name} — ${t('material.dragHint')}`}
       onDragStart={(e) => {
         e.dataTransfer.setData(MATERIAL_MIME, JSON.stringify(def));
         e.dataTransfer.effectAllowed = 'copy';
       }}
-      onClick={() => applyMaterialToSelection(def)}
+      onClick={() => onApply(def)}
     >
       <span className={cls('mat-thumb', !thumb && loading && 'loading')}>{thumb && <img src={thumb} alt="" draggable={false} />}</span>
       <span className="mat-name">{name}</span>
@@ -176,10 +178,33 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
           onChange={(v) => set({ textureScale: v })}
         />
       ) : (
-        <div className="setting-row">
-          <span className="slider-label">{t('material.pattern')}</span>
-          <Segmented size="sm" value={draft.pattern ?? 'none'} onChange={(p) => set({ pattern: p })} options={PATTERNS.map((p) => ({ value: p, label: t(`pattern.${p}`) }))} />
-        </div>
+        <>
+          <div className="setting-row">
+            <span className="slider-label">{t('material.pattern')}</span>
+            <Segmented
+              size="sm"
+              value={isWoodPattern(draft.pattern) ? 'wood' : (draft.pattern ?? 'none')}
+              onChange={(p) => set({ pattern: p === 'wood' ? (isWoodPattern(draft.pattern) ? draft.pattern : 'wood-oak') : p })}
+              options={PATTERNS.map((p) => ({ value: p, label: t(`pattern.${p}`) }))}
+            />
+          </div>
+          {isWoodPattern(draft.pattern) && (
+            <div className="setting-row">
+              <span className="slider-label">{t('material.woodGrain')}</span>
+              <select
+                className="text-input mat-wood-select"
+                value={draft.pattern === 'wood' ? 'wood-oak' : draft.pattern}
+                onChange={(e) => set({ pattern: e.target.value as WoodPattern })}
+              >
+                {WOOD_PATTERNS.map(({ pattern, nameKey }) => (
+                  <option key={pattern} value={pattern}>
+                    {t(nameKey as never)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </>
       )}
       <div className="save-row">
         <input className="text-input" value={name} placeholder={t('material.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
@@ -199,29 +224,72 @@ function MaterialEditor({ def, t }: { def: MaterialDef; t: TFunction }) {
   );
 }
 
-function MaterialGrid({ list, t, activeId, canLoad = true, onRemove, onRename }: { list: MaterialDef[]; t: TFunction; activeId?: string; canLoad?: boolean; onRemove?: (m: MaterialDef) => void; onRename?: (m: MaterialDef) => void }) {
+function MaterialGrid({ list, t, activeId, canLoad = true, onApply = applyMaterialToSelection, onRemove, onRename }: { list: MaterialDef[]; t: TFunction; activeId?: string; canLoad?: boolean; onApply?: (m: MaterialDef) => void; onRemove?: (m: MaterialDef) => void; onRename?: (m: MaterialDef) => void }) {
   const [limit, setLimit] = useState(PAGE);
   useEffect(() => setLimit(PAGE), [list]);
   const visible = useMemo(() => list.slice(0, limit), [list, limit]);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [observed, setObserved] = useState<Set<string>>(() => new Set());
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
 
   useEffect(() => {
+    const grid = gridRef.current;
+    const seed = new Set(visible.slice(0, 12).map((m) => m.id));
+    setObserved(seed);
+    if (!grid || typeof IntersectionObserver === 'undefined') {
+      setObserved(new Set(visible.map((m) => m.id)));
+      return;
+    }
+    const root = grid.closest('.info-body');
+    const io = new IntersectionObserver(
+      (entries) => {
+        const added: string[] = [];
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const id = (e.target as HTMLElement).dataset.matId;
+          if (id) added.push(id);
+          io.unobserve(e.target);
+        }
+        if (added.length) {
+          setObserved((prev) => {
+            let changed = false;
+            const next = new Set(prev);
+            for (const id of added) {
+              if (!next.has(id)) {
+                next.add(id);
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+      },
+      { root, rootMargin: '160px 0px' },
+    );
+    for (const child of Array.from(grid.children)) io.observe(child);
+    return () => io.disconnect();
+  }, [visible]);
+
+  useEffect(() => {
     const initial: Record<string, string> = {};
     const missing: MaterialDef[] = [];
+    let observedTotal = 0;
     for (const m of visible) {
       const hit = peekMaterialThumbnail(m);
       if (hit) initial[m.id] = hit;
-      else missing.push(m);
+      if (observed.has(m.id)) {
+        observedTotal++;
+        if (!hit) missing.push(m);
+      }
     }
-    setThumbs(initial);
+    setThumbs((prev) => ({ ...prev, ...initial }));
     if (!canLoad || !missing.length) {
       setProgress(null);
       return;
     }
-    const total = visible.length;
-    let doneCount = total - missing.length;
-    setProgress({ done: doneCount, total });
+    let doneCount = observedTotal - missing.length;
+    setProgress({ done: doneCount, total: observedTotal });
     const controller = new AbortController();
     void (async () => {
       await nextPaint();
@@ -231,12 +299,12 @@ function MaterialGrid({ list, t, activeId, canLoad = true, onRemove, onRename }:
         if (controller.signal.aborted) return;
         doneCount++;
         setThumbs((prev) => (url ? { ...prev, [m.id]: url } : prev));
-        setProgress(doneCount < total ? { done: doneCount, total } : null);
+        setProgress(doneCount < observedTotal ? { done: doneCount, total: observedTotal } : null);
       }
       if (!controller.signal.aborted) setProgress(null);
     })();
     return () => controller.abort();
-  }, [visible, canLoad]);
+  }, [visible, observed, canLoad]);
 
   const pct = progress ? Math.round((progress.done / Math.max(progress.total, 1)) * 100) : 100;
 
@@ -252,15 +320,16 @@ function MaterialGrid({ list, t, activeId, canLoad = true, onRemove, onRename }:
           </div>
         </div>
       )}
-      <div className="mat-grid">
+      <div className="mat-grid" ref={gridRef}>
         {visible.map((m) => (
           <MaterialTile
             key={m.id}
             def={m}
             thumb={thumbs[m.id] ?? peekMaterialThumbnail(m) ?? ''}
-            loading={canLoad}
+            loading={canLoad && observed.has(m.id)}
             t={t}
             active={activeId === m.id}
+            onApply={onApply}
             onRemove={onRemove ? () => onRemove(m) : undefined}
             onRename={onRename ? () => onRename(m) : undefined}
           />
@@ -276,7 +345,7 @@ function MaterialGrid({ list, t, activeId, canLoad = true, onRemove, onRename }:
 }
 
 /** 一个引用的材质文件夹 */
-function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?: string }) {
+function LibraryView({ id, t, activeId, onApply }: { id: string; t: TFunction; activeId?: string; onApply: (m: MaterialDef) => void }) {
   const lib = useStore((s) => s.libraries.find((l) => l.id === id));
   const scan = useStore((s) => s.libraryScans[id]);
   const access = useStore((s) => s.libraryAccess[id]);
@@ -338,7 +407,7 @@ function LibraryView({ id, t, activeId }: { id: string; t: TFunction; activeId?:
               </button>
             ))}
           </div>
-          <MaterialGrid list={list} t={t} activeId={activeId} canLoad={!!access} />
+          <MaterialGrid list={list} t={t} activeId={activeId} canLoad={!!access} onApply={onApply} />
         </>
       )}
       {scan && scan.materials.length === 0 && scanning === undefined && <p className="hint">{t('lib.empty')}</p>}
@@ -441,6 +510,8 @@ export function MaterialContent() {
   const libraryScans = useStore((s) => s.libraryScans);
   const [source, setSource] = useState<Source>('presets');
   const [filter, setFilter] = useState<Filter>('all');
+  const [applySame, setApplySame] = useState(false);
+  const onApply = applySame ? applyMaterialToMatchingSelection : applyMaterialToSelection;
 
   useEffect(() => void refreshLibraries(), []);
   // 选中的材质库被移除后回到预设
@@ -616,6 +687,15 @@ export function MaterialContent() {
           />
         )}
 
+        {target && (
+          <div className="mat-batch-row">
+            <button type="button" className={cls('toggle-chip', applySame && 'on')} onClick={() => setApplySame((v) => !v)}>
+              <Layers size={12} />
+              {t('material.applySame')}
+            </button>
+          </div>
+        )}
+
         {source === 'presets' && (
           <>
             <div className="chip-tabs">
@@ -625,7 +705,7 @@ export function MaterialContent() {
                 </button>
               ))}
             </div>
-            <MaterialGrid list={presets} t={t} activeId={current?.id} />
+            <MaterialGrid list={presets} t={t} activeId={current?.id} onApply={onApply} />
           </>
         )}
 
@@ -636,6 +716,7 @@ export function MaterialContent() {
                 list={custom}
                 t={t}
                 activeId={current?.id}
+                onApply={onApply}
                 onRemove={(m) => removeCustomMaterial(m.id)}
                 onRename={(m) => {
                   const name = window.prompt(t('lib.rename'), m.name ?? '');
@@ -658,7 +739,7 @@ export function MaterialContent() {
           </>
         )}
 
-        {source !== 'presets' && source !== 'mine' && <LibraryView id={source} t={t} activeId={current?.id} />}
+        {source !== 'presets' && source !== 'mine' && <LibraryView id={source} t={t} activeId={current?.id} onApply={onApply} />}
 
         {source === 'presets' && <p className="hint">{canReference ? t('lib.addHint') : t('lib.addHintCopy')}</p>}
       </section>

@@ -80,6 +80,8 @@ function guess(path: string): { category: MaterialCategory; metalness: number; r
   // 「car」要整词匹配，不然 carbon、cardboard 都会被当成车漆
   if (/paint|(^|[^a-z])car([^a-z]|$)|漆/.test(p)) return { category: 'paint', metalness: 0.3, roughness: 0.4 };
   if (/plastic|rubber|silicon|carbon|塑料|橡胶|碳纤/.test(p)) return { category: 'plastic', metalness: 0, roughness: 0.45 };
+  if (/wood|oak|walnut|maple|cherry|pine|teak|mahogany|ebony|birch|ash|plywood|timber|bamboo|lumber|veneer|木|胡桃|橡|樱桃|枫|白蜡|松|柚|红木|花梨|乌木|檀|桦|胶合板|竹/.test(p))
+    return { category: 'wood', metalness: 0, roughness: 0.55 };
   return { category: 'other', metalness: 0, roughness: 0.6 };
 }
 

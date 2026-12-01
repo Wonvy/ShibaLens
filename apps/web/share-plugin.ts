@@ -173,14 +173,42 @@ function cookieToken(req: IncomingMessage): string {
 const MAX_SHARED_BYTES = 500 * 1024 * 1024;
 const MAX_SHARED_MODELS = 4;
 
+const VIRTUAL_NIC_RE =
+  /tun|tap|utun|wg|wireguard|tailscale|zerotier|clash|singbox|mihomo|vethernet|wsl|hyper-v|docker|br-|veth|virbr|vbox|vmware|vmnet|npcap|loopback|hamachi|radmin/i;
+
+function lanScore(name: string, ip: string): number {
+  let score = 0;
+  if (VIRTUAL_NIC_RE.test(name)) score += 100;
+  if (ip.startsWith('192.168.')) score += 0;
+  else if (ip.startsWith('10.')) score += 1;
+  else if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) score += 2;
+  else if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) score += 80;
+  else score += 10;
+  return score;
+}
+
+/** 对局域网 IPv4 地址按可用性排序：真实 Wi-Fi / 以太网优先，代理与虚拟网卡放后面 */
+export function sortLanInterfaces(entries: { name: string; address: string }[]): string[] {
+  const best = new Map<string, number>();
+  for (const { name, address } of entries) {
+    if (!address || address.startsWith('127.') || address.startsWith('169.254.')) continue;
+    const score = lanScore(name, address);
+    const prev = best.get(address);
+    if (prev === undefined || score < prev) best.set(address, score);
+  }
+  return Array.from(best.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([ip]) => ip);
+}
+
 function lanAddresses(): string[] {
-  const out: string[] = [];
-  for (const list of Object.values(networkInterfaces())) {
+  const entries: { name: string; address: string }[] = [];
+  for (const [name, list] of Object.entries(networkInterfaces())) {
     for (const ni of list ?? []) {
-      if (ni.family === 'IPv4' && !ni.internal) out.push(ni.address);
+      if (ni.family === 'IPv4' && !ni.internal) entries.push({ name, address: ni.address });
     }
   }
-  return out;
+  return sortLanInterfaces(entries);
 }
 
 /** 请求是不是来自运行服务的这台电脑本身（经隧道转发进来的不算） */

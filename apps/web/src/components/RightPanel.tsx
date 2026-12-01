@@ -1,9 +1,9 @@
 import { Aperture, Info, Palette, X } from 'lucide-react';
-import { setState, useStore, useT } from '../store';
+import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
 import { InfoContent } from './InfoPanel';
 import { MaterialContent } from './MaterialPanel';
 import { RenderContent } from './RenderPanel';
-import { cls, IconButton } from './ui';
+import { cls, IconButton, ResizeHandle } from './ui';
 
 const TABS = [
   { id: 'info', icon: Info, key: 'tab.info' },
@@ -20,8 +20,18 @@ export function RightPanel() {
   const stored = useStore((s) => s.rightTab);
   const tab = tabs.some((x) => x.id === stored) ? stored : 'info';
   const panels = useStore((s) => s.panels);
+  const panelWidths = useStore((s) => s.panelWidths);
   return (
-    <aside className="panel side-panel right">
+    <aside className="panel side-panel right" style={{ width: panelWidths.right }}>
+      <ResizeHandle
+        side="right"
+        value={panelWidths.right}
+        defaultValue={DEFAULT_PANEL_WIDTHS.right}
+        min={260}
+        max={560}
+        label={t('panel.resize')}
+        onChange={(right) => setState({ panelWidths: { ...panelWidths, right } })}
+      />
       <div className="panel-head tabs-head">
         {tabs.map(({ id, icon: Icon, key }) => (
           <button key={id} type="button" className={cls('tab', tab === id && 'active')} onClick={() => setState({ rightTab: id })}>

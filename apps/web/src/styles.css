@@ -251,6 +251,20 @@ p {
   padding: 0 14px 0 9px;
 }
 
+.brand.clickable {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.14s,
+    border-color 0.14s;
+}
+
+.brand.clickable:hover {
+  border-color: var(--accent);
+}
+
 .brand-text {
   display: flex;
   flex-direction: column;
@@ -642,7 +656,49 @@ p {
 
 .side-panel.right {
   right: 12px;
-  width: 272px;
+  width: 300px;
+}
+
+.resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.resize-handle.left {
+  right: 0;
+}
+
+.resize-handle.right {
+  left: 0;
+}
+
+.resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.resize-handle.left::after {
+  right: 1px;
+}
+
+.resize-handle.right::after {
+  left: 1px;
+}
+
+.resize-handle:hover::after,
+.resize-handle[data-dragging='1']::after {
+  background: var(--accent);
 }
 
 @keyframes panel-in {
@@ -963,6 +1019,56 @@ p {
   box-shadow: 0 1px 5px rgba(0, 0, 0, 0.3);
 }
 
+.export-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--input-bg);
+}
+
+.export-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.export-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.page-preview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+}
+
+.page-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 46px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--chrome-color);
+  flex: none;
+}
+
+.page-preview-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  display: block;
+  background: #fff;
+}
+
 /* ═══════════════════════════ 状态栏 ═══════════════════════════ */
 
 .status-bar {
@@ -987,6 +1093,22 @@ p {
   height: 3px;
   border-radius: 50%;
   background: var(--text-3);
+}
+
+.status-toggle {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  padding: 2px 6px;
+  margin: 0 -4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.status-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 /* ═══════════════════════════ 空状态 ═══════════════════════════ */
@@ -1630,6 +1752,13 @@ p {
   flex-wrap: wrap;
 }
 
+.mat-wood-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 170px;
+  cursor: pointer;
+}
+
 .shortcuts {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -2019,7 +2148,7 @@ input[type='color']::-webkit-color-swatch {
 
 .mat-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
   gap: 8px;
 }
 
@@ -2083,6 +2212,41 @@ input[type='color']::-webkit-color-swatch {
 
 .mat-loading-bar .render-progress {
   margin-top: 0;
+}
+
+.mat-batch-row {
+  display: flex;
+  margin-bottom: 8px;
+}
+
+.bookmark-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.bookmark-row .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.bookmark-remove {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  flex: none;
+}
+
+.bookmark-remove:hover {
+  background: var(--hover);
+  color: var(--danger);
 }
 
 .mat-name {
@@ -2771,6 +2935,12 @@ body {
   color: var(--text-2);
 }
 
+.phone-qr-ips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 /* ═══════════════════════════ 在线访客 ═══════════════════════════ */
 
 .presence-bar {
@@ -2917,8 +3087,12 @@ body {
   .side-panel.right {
     left: 8px;
     right: 8px;
-    width: auto;
+    width: auto !important;
     bottom: 52px;
+  }
+
+  .resize-handle {
+    display: none;
   }
 
   .status-bar {
@@ -2963,7 +3137,7 @@ body {
 
 /* 右侧面板打开时让到面板左边 */
 .viewcube.shifted {
-  right: 324px;
+  right: calc(var(--right-panel-w, 300px) + 24px);
 }
 
 .viewcube.hidden {

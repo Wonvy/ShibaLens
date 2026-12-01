@@ -1,14 +1,17 @@
-import { Aperture, Camera, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Rotate3d, Ruler, Settings, SlidersHorizontal, Sparkles, Sun, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Redo2, Rotate3d, Ruler, Scissors, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
 import {
+  applyBookmark,
   closeModel,
   copyImage,
   copySvg,
   DISPLAY_MODES,
   exportPdf,
-  exportStaticPage,
   fitAll,
   pickAndOpen,
+  redo,
+  removeBookmark,
+  saveBookmark,
   saveSvg,
   screenshot,
   setDisplayMode,
@@ -22,6 +25,7 @@ import {
   togglePanel,
   togglePartsMode,
   toggleRightTab,
+  undo,
 } from '../actions';
 import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
@@ -51,19 +55,39 @@ export function TopBar() {
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
   const layout = useStore((s) => s.layout);
+  const canUndo = useStore((s) => s.canUndo);
+  const canRedo = useStore((s) => s.canRedo);
+  const bookmarksMap = useStore((s) => s.bookmarks);
+  const modelBookmarks = model ? bookmarksMap[model.name] ?? [] : [];
   /** 二维图纸（DXF / DWG）：只留和图纸有关的按钮 */
   const drawing = !!model?.flat;
   const ThemeIcon = THEME_ICONS[themePref];
 
+  const brandBody = (
+    <>
+      <Logo />
+      <div className="brand-text">
+        <b>ShibaLens</b>
+        <span>{t('app.tagline')}</span>
+      </div>
+    </>
+  );
+
   return (
     <header className="topbar">
-      <div className="panel topbar-group brand">
-        <Logo />
-        <div className="brand-text">
-          <b>ShibaLens</b>
-          <span>{t('app.tagline')}</span>
-        </div>
-      </div>
+      {model ? (
+        <button
+          type="button"
+          className="panel topbar-group brand clickable"
+          onClick={closeModel}
+          title={t('toolbar.home')}
+          aria-label={t('toolbar.home')}
+        >
+          {brandBody}
+        </button>
+      ) : (
+        <div className="panel topbar-group brand">{brandBody}</div>
+      )}
 
       <div className="panel topbar-group">
         <button type="button" className="btn primary" onClick={() => void pickAndOpen()} data-tip={t('toolbar.openTip')}>
@@ -159,6 +183,44 @@ export function TopBar() {
                 <MenuLabel>{t('view.upAxis')}</MenuLabel>
                 <MenuItem label={t('view.upY')} checked={model.upAxis === 'Y'} onClick={() => setUpAxis('Y')} />
                 <MenuItem label={t('view.upZ')} checked={model.upAxis === 'Z'} onClick={() => setUpAxis('Z')} />
+                <MenuSeparator />
+                <MenuLabel>{t('bookmark.title')}</MenuLabel>
+                {modelBookmarks.map((bm) => (
+                  <div key={bm.id} className="bookmark-row">
+                    <button
+                      type="button"
+                      className="menu-item"
+                      onClick={() => {
+                        applyBookmark(bm);
+                        close();
+                      }}
+                    >
+                      <span className="menu-icon">
+                        <Bookmark size={14} />
+                      </span>
+                      <span className="menu-text">{bm.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bookmark-remove"
+                      aria-label={t('bookmark.remove')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeBookmark(bm.id);
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+                <MenuItem
+                  icon={<BookmarkPlus size={14} />}
+                  label={t('bookmark.save')}
+                  onClick={() => {
+                    saveBookmark();
+                    close();
+                  }}
+                />
               </>
             )}
           </Menu>
@@ -175,6 +237,9 @@ export function TopBar() {
               <IconButton label={t('toolbar.explode')} active={panels.explode} onClick={() => togglePanel('explode')}>
                 <ExplodeIcon />
               </IconButton>
+              <IconButton label={t('toolbar.clip')} active={panels.clip} onClick={() => togglePanel('clip')}>
+                <Scissors size={17} />
+              </IconButton>
               <IconButton label={t('toolbar.parts')} active={panels.parts} onClick={togglePartsMode}>
                 <PartsIcon />
               </IconButton>
@@ -182,6 +247,13 @@ export function TopBar() {
           )}
           <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
             <Ruler size={18} />
+          </IconButton>
+          <div className="divider-v hide-narrow" />
+          <IconButton label={t('toolbar.undo')} disabled={!canUndo} onClick={undo} className="hide-narrow">
+            <Undo2 size={17} />
+          </IconButton>
+          <IconButton label={t('toolbar.redo')} disabled={!canRedo} onClick={redo} className="hide-narrow">
+            <Redo2 size={17} />
           </IconButton>
         </div>
       )}
@@ -360,7 +432,7 @@ function ExportMenu() {
           <MenuItem icon={<FileDown size={16} />} label={t('export.pdf')} onClick={run(close, () => void exportPdf())} />
           <div className="menu-note">{t('export.pdfHint')}</div>
           <MenuSeparator />
-          <MenuItem icon={<PanelsTopLeft size={16} />} label={t('page.export')} onClick={run(close, () => void exportStaticPage())} />
+          <MenuItem icon={<PanelsTopLeft size={16} />} label={t('page.export')} onClick={run(close, () => setState({ exportPageOpen: true }))} />
           <div className="menu-note">{t('page.exportHint')}</div>
         </>
       )}

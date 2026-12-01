@@ -195,3 +195,66 @@ export function Toggle({ label, checked, onChange }: { label: string; checked: b
     </label>
   );
 }
+
+/** 侧边栏边缘拖拽调整宽度手柄（双击恢复默认宽度） */
+export function ResizeHandle({
+  side,
+  value,
+  defaultValue,
+  min,
+  max,
+  label,
+  onChange,
+}: {
+  side: 'left' | 'right';
+  value: number;
+  defaultValue: number;
+  min: number;
+  max: number;
+  label: string;
+  onChange: (width: number) => void;
+}) {
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    const startW = value;
+    el.dataset.dragging = '1';
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const next = Math.min(max, Math.max(min, Math.round(startW + (side === 'left' ? dx : -dx))));
+      onChange(next);
+    };
+    const cleanup = () => {
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', cleanup);
+      el.removeEventListener('pointercancel', cleanup);
+      delete el.dataset.dragging;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', cleanup);
+    el.addEventListener('pointercancel', cleanup);
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuenow={value}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      title={label}
+      className={cls('resize-handle', side)}
+      onPointerDown={onPointerDown}
+      onDoubleClick={() => onChange(defaultValue)}
+    />
+  );
+}

@@ -7,6 +7,7 @@ import { setState, useStore, useT } from '../store';
 import { Logo } from './icons';
 import { RecentGrid } from './Recent';
 import { QrImage } from './ShareDialog';
+import { cls } from './ui';
 
 const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
   { key: 'sample.cabin', file: 'cabin.skp', format: 'SKP' },
@@ -18,8 +19,10 @@ const SAMPLES: { key: MessageKey; file: string; format: string }[] = [
 ];
 
 /** 在运行服务的电脑上打开时，欢迎页直接给出局域网二维码，手机一扫就能打开 */
-function PhoneQr({ url }: { url: string }) {
+function PhoneQr({ urls, index, onSelect }: { urls: string[]; index: number; onSelect: (i: number) => void }) {
   const t = useT();
+  const url = urls[Math.min(index, urls.length - 1)];
+  if (!url) return null;
   return (
     <div className="phone-qr">
       <QrImage text={url} size={92} />
@@ -29,6 +32,15 @@ function PhoneQr({ url }: { url: string }) {
           {t('empty.phoneTitle')}
         </div>
         <p className="hint">{t('empty.phoneHint')}</p>
+        {urls.length > 1 && (
+          <div className="phone-qr-ips" title={t('empty.switchLan')}>
+            {urls.map((u, i) => (
+              <button key={u} type="button" className={cls('chip-tab', i === index && 'active')} onClick={() => onSelect(i)}>
+                {new URL(u).hostname}
+              </button>
+            ))}
+          </div>
+        )}
         <code>{url}</code>
         <button type="button" className="link-btn" onClick={() => setState({ shareOpen: true })}>
           {t('empty.moreShare')}
@@ -42,13 +54,14 @@ export function EmptyState() {
   const t = useT();
   const base = import.meta.env.BASE_URL;
   const hiddenSamples = useStore((s) => s.hiddenSamples);
-  const [lanUrl, setLanUrl] = useState<string | null>(null);
+  const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [lanIndex, setLanIndex] = useState(0);
 
   useEffect(() => {
     let alive = true;
     void fetchShareInfo().then((info) => {
       if (!alive) return;
-      setLanUrl(info?.isHost ? info.lan[0] ?? null : null);
+      setLanUrls(info?.isHost ? info.lan : []);
     });
     return () => {
       alive = false;
@@ -110,7 +123,7 @@ export function EmptyState() {
           </div>
         )}
 
-        <div className={`empty-section empty-footer${lanUrl ? ' has-qr' : ''}`}>
+        <div className={`empty-section empty-footer${lanUrls.length ? ' has-qr' : ''}`}>
           <div className="empty-formats">
             <div className="section-label">{t('empty.formats')}</div>
             <div className="format-chips">
@@ -129,7 +142,7 @@ export function EmptyState() {
               )}
             </div>
           </div>
-          {lanUrl && <PhoneQr url={lanUrl} />}
+          {lanUrls.length > 0 && <PhoneQr urls={lanUrls} index={lanIndex} onSelect={setLanIndex} />}
         </div>
       </div>
     </div>

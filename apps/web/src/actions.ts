@@ -2,13 +2,14 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { optimizeLineArt, Viewer, type DisplayMode, type LineArt, type ExplodeMode, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { DEFAULT_CLIP, optimizeLineArt, Viewer, type ClipState, type DisplayMode, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPdf } from './export/bom';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
 import { buildStaticPage, PLAYER_URL } from './export/page';
+import type { PlayerBookmark, PlayerFeatures } from './player/types';
 import { lineArtToSvg } from './export/svg';
 import { formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
@@ -16,7 +17,7 @@ import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { reportModel } from './presence';
 import { getShare } from './share';
-import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore } from './store';
+import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore, type CameraBookmark } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 
 let viewer: Viewer | null = null;
@@ -24,6 +25,101 @@ let viewCube: ViewCube | null = null;
 let currentLoad: AbortController | null = null;
 /** 当前模型的来源（共享时用） */
 let currentSource: { files?: File[]; url?: string; sharedPath?: string } = {};
+
+// ───────────────────────── 撤销 / 重做历史栈 ─────────────────────────
+
+const MAX_HISTORY = 50;
+type HistoryEntry =
+  | { kind: 'visibility'; before: Map<number, boolean>; after: Map<number, boolean> }
+  | { kind: 'material'; before: Map<number, MaterialDef | null>; after: Map<number, MaterialDef | null> };
+
+let undoStack: HistoryEntry[] = [];
+let redoStack: HistoryEntry[] = [];
+let pendingMatEdit: { before: Map<number, MaterialDef | null>; timer: number } | null = null;
+
+function syncHistoryFlags(): void {
+  setState({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0 });
+}
+
+function mapsEqual<T>(a: Map<number, T>, b: Map<number, T>, eq: (x: T, y: T) => boolean): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (!b.has(k) || !eq(v, b.get(k)!)) return false;
+  }
+  return true;
+}
+
+function pushHistory(entry: HistoryEntry): void {
+  undoStack.push(entry);
+  if (undoStack.length > MAX_HISTORY) undoStack.shift();
+  redoStack = [];
+  syncHistoryFlags();
+}
+
+function flushPendingMaterialEdit(): void {
+  if (!pendingMatEdit) return;
+  window.clearTimeout(pendingMatEdit.timer);
+  const before = pendingMatEdit.before;
+  pendingMatEdit = null;
+  if (!viewer) return;
+  const after = viewer.getMaterialSnapshot();
+  if (!mapsEqual(before, after, (x, y) => JSON.stringify(x) === JSON.stringify(y))) {
+    pushHistory({ kind: 'material', before, after });
+  }
+}
+
+function clearHistory(): void {
+  if (pendingMatEdit) {
+    window.clearTimeout(pendingMatEdit.timer);
+    pendingMatEdit = null;
+  }
+  undoStack = [];
+  redoStack = [];
+  syncHistoryFlags();
+}
+
+function withVisibilityHistory(fn: () => void): void {
+  if (!viewer) return;
+  flushPendingMaterialEdit();
+  const before = viewer.getVisibilitySnapshot();
+  fn();
+  const after = viewer.getVisibilitySnapshot();
+  if (!mapsEqual(before, after, (x, y) => x === y)) {
+    pushHistory({ kind: 'visibility', before, after });
+  }
+}
+
+function withMaterialHistory<T>(fn: () => T): T | undefined {
+  if (!viewer) return undefined;
+  flushPendingMaterialEdit();
+  const before = viewer.getMaterialSnapshot();
+  const res = fn();
+  const after = viewer.getMaterialSnapshot();
+  if (!mapsEqual(before, after, (x, y) => JSON.stringify(x) === JSON.stringify(y))) {
+    pushHistory({ kind: 'material', before, after });
+  }
+  return res;
+}
+
+export function undo(): void {
+  flushPendingMaterialEdit();
+  if (!viewer || !undoStack.length) return;
+  const entry = undoStack.pop()!;
+  redoStack.push(entry);
+  if (entry.kind === 'visibility') viewer.applyVisibilitySnapshot(entry.before);
+  else viewer.applyMaterialSnapshot(entry.before);
+  syncHistoryFlags();
+}
+
+export function redo(): void {
+  flushPendingMaterialEdit();
+  if (!viewer || !redoStack.length) return;
+  const entry = redoStack.pop()!;
+  undoStack.push(entry);
+  if (entry.kind === 'visibility') viewer.applyVisibilitySnapshot(entry.after);
+  else viewer.applyMaterialSnapshot(entry.after);
+  syncHistoryFlags();
+}
 
 export function getViewer(): Viewer | null {
   return viewer;
@@ -71,15 +167,17 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
 
   const offs = [
     v.events.on('model', (info) => {
-      // 换了模型：零件清单作废，退出零件模式
+      // 换了模型：零件清单和撤销栈作废，退出零件模式与剖切模式
       partsRequest++;
+      clearHistory();
       setState((st) => ({
         model: info,
         stats: v.getStats(),
         selection: v.getSelection(),
         partsReport: null,
         partsAnalyzing: null,
-        panels: st.panels.parts ? { ...st.panels, parts: false } : st.panels,
+        clip: { ...DEFAULT_CLIP },
+        panels: st.panels.parts || st.panels.clip ? { ...st.panels, parts: false, clip: false } : st.panels,
       }));
       updateFormatter();
       // 平面图纸默认正交俯视
@@ -100,6 +198,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     v.events.on('material', () => setState((st) => ({ materialVersion: st.materialVersion + 1 }))),
     v.events.on('renderSamples', (n) => setState({ renderSamples: n })),
     v.events.on('renderMode', (m) => setState({ renderMode: m })),
+    v.events.on('projection', (p) => setState({ projection: p })),
     v.events.on('tile', (f) => setState({ tile: f })),
     // 改了材质，相同零件的分组可能变了：重新取清单，已经平铺的话按新清单重新摆
     v.events.on('parts', () => {
@@ -283,7 +382,7 @@ function isNarrow(): boolean {
   return window.innerWidth < 760;
 }
 
-export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure'): void {
+export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'clip'): void {
   const { panels } = getState();
   // 零件清单占着左边：点模型树按钮就退出零件模式、回到模型树
   if (panel === 'tree' && panels.parts) {
@@ -294,13 +393,23 @@ export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure'): voi
   setPanel(panel, !panels[panel]);
 }
 
-/** 爆炸图和测量面板都在底部，同一时间只开一个；测量面板开着时处于测量模式 */
-export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure', open: boolean): void {
+/** 爆炸图、测量和剖切面板都在底部，同一时间只开一个；测量面板开着时处于测量模式 */
+export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'clip', open: boolean): void {
   const panels = { ...getState().panels, [panel]: open };
-  if (open && panel === 'explode') panels.measure = false;
-  if (open && panel === 'measure') panels.explode = false;
-  // 爆炸和平铺不能同时进行
-  if (open && panel === 'explode' && panels.parts) {
+  if (open && panel === 'explode') {
+    panels.measure = false;
+    panels.clip = false;
+  }
+  if (open && panel === 'measure') {
+    panels.explode = false;
+    panels.clip = false;
+  }
+  if (open && panel === 'clip') {
+    panels.explode = false;
+    panels.measure = false;
+  }
+  // 爆炸 / 剖切和平铺不能同时进行
+  if (open && (panel === 'explode' || panel === 'clip') && panels.parts) {
     panels.parts = false;
     viewer?.setTiled(false);
   }
@@ -312,7 +421,17 @@ export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure', open: b
   if (open && isNarrow() && panel === 'tree') panels.info = false;
   if (open && isNarrow() && panel === 'info') panels.tree = false;
   setState({ panels });
+  if (open && panel === 'clip' && !getState().clip.enabled) setClip({ enabled: true });
   viewer?.setMeasureTool(panels.measure ? getState().measureTool : null);
+}
+
+export function setClip(patch: Partial<ClipState>): void {
+  viewer?.setClip(patch);
+  setState((s) => ({ clip: viewer?.getClip() ?? { ...s.clip, ...patch } }));
+}
+
+export function resetClip(): void {
+  setClip({ ...DEFAULT_CLIP, enabled: true });
 }
 
 // ───────────────────────── 零件清单 & 平铺 ─────────────────────────
@@ -481,23 +600,27 @@ export function focusObject(id: number): void {
 }
 
 export function setVisible(id: number, visible: boolean): void {
-  viewer?.setVisible(id, visible);
+  withVisibilityHistory(() => viewer?.setVisible(id, visible));
 }
 
 export function isolate(id: number): void {
-  viewer?.isolate(id);
-  viewer?.fitObject(id);
+  withVisibilityHistory(() => {
+    viewer?.isolate(id);
+    viewer?.fitObject(id);
+  });
 }
 
 export function showAll(): void {
-  viewer?.showAll();
+  withVisibilityHistory(() => viewer?.showAll());
 }
 
 export function hideSelected(): void {
   const id = getState().selection;
   if (id === null) return;
-  viewer?.setVisible(id, false);
-  viewer?.select(null);
+  withVisibilityHistory(() => {
+    viewer?.setVisible(id, false);
+    viewer?.select(null);
+  });
 }
 
 export function isolateSelected(): void {
@@ -615,29 +738,58 @@ export async function exportPdf(): Promise<void> {
 /** 展示页面超过这个大小时提醒（手机打开会比较慢） */
 const LARGE_PAGE = 60 * 1024 * 1024;
 
+export interface ExportPageOptions {
+  title?: string;
+  subtitle?: string;
+  includeBookmarks?: boolean;
+  features?: PlayerFeatures;
+  quality?: ExportQuality;
+}
+
 /**
- * 导出展示页面：当前看到的模型（GLB）和精简查看器写进一个 HTML，客户离线双击打开，只能操作视图。
+ * 生成可离线打开的交互式 HTML Blob：保留当前显示风格、相机投影、爆炸比例、书签与模型。
  */
-export async function exportStaticPage(): Promise<void> {
+export async function buildExportPageBlob(options: ExportPageOptions = {}): Promise<{ blob: Blob; name: string } | null> {
   const v = viewer;
   const st = getState();
-  if (!v || !st.model) return;
+  if (!v || !st.model) return null;
   toast('info', 'page.exporting');
+  const quality: ExportQuality = options.quality ?? 'balanced';
   try {
     const [glb, player] = await Promise.all([
-      v.exportGlb(),
+      v.exportGlb({ resetExplode: true, quality }),
       fetch(PLAYER_URL, { cache: 'no-store' }).then((r) => {
         if (!r.ok) throw new Error(`player ${r.status}`);
         return r.text();
       }),
     ]);
     const t = getT();
+    const rawBookmarks = options.includeBookmarks === false ? [] : st.bookmarks[st.model.name] ?? [];
+    const bookmarks: PlayerBookmark[] = rawBookmarks.map((b) => ({
+      id: b.id,
+      name: b.name,
+      camera: b.camera,
+      explode: v.getExplode(),
+      displayMode: v.getDisplayMode(),
+    }));
     const blob = await buildStaticPage({
-      name: st.model.name,
+      name: options.title?.trim() || st.model.name,
+      subtitle: options.subtitle?.trim() || undefined,
       lang: st.lang,
       glb,
+      compressLevel: quality === 'compact' ? 9 : 6,
       player,
       camera: v.getCameraState(),
+      axesQuaternion: v.getAxesQuaternion(),
+      displayMode: v.getDisplayMode(),
+      illustration: v.getIllustration(),
+      theme: st.resolvedTheme === 'dark' ? 'dark' : 'light',
+      environment: st.renderSettings.environment === 'custom' ? 'neutral' : st.renderSettings.environment,
+      environmentIntensity: st.renderSettings.environmentIntensity,
+      explodeMode: v.getExplodeMode(),
+      initialExplode: v.getExplode(),
+      features: options.features,
+      bookmarks,
       labels: {
         loading: t('page.loading'),
         failed: t('page.failed'),
@@ -651,9 +803,104 @@ export async function exportStaticPage(): Promise<void> {
         edges: t('page.edges'),
         fullscreen: t('page.fullscreen'),
         madeWith: t('page.madeWith'),
+        perspective: t('view.perspective'),
+        orthographic: t('view.orthographic'),
+        vcFront: t('viewcube.front'),
+        vcBack: t('viewcube.back'),
+        vcLeft: t('viewcube.left'),
+        vcRight: t('viewcube.right'),
+        vcTop: t('viewcube.top'),
+        vcBottom: t('viewcube.bottom'),
+        vcHome: t('viewcube.home'),
+        explode: t('toolbar.explode'),
+        explodePlay: t('page.explodePlay'),
+        explodePause: t('page.explodePause'),
+        explodeReset: t('explode.collapse'),
+        explodeHierarchical: t('explode.hierarchical'),
+        explodeRadial: t('explode.radial'),
+        explodeAxisX: t('explode.axisX'),
+        explodeAxisY: t('explode.axisY'),
+        explodeAxisZ: t('explode.axisZ'),
+        style: t('page.style'),
+        modeShaded: t('mode.shaded'),
+        modeShadedEdges: t('mode.shadedEdges'),
+        modeIllustration: t('mode.illustration'),
+        modeHiddenLine: t('mode.hiddenLine'),
+        modeXray: t('mode.xray'),
+        modeWireframe: t('mode.wireframe'),
+        screenshot: t('toolbar.screenshot'),
+        copyPng: t('export.copyPng'),
+        savePng: t('export.savePng'),
+        includePins: t('page.includePins'),
+        copied: t('page.copied'),
+        copyFallback: t('page.copyFallback'),
+        annotations: t('page.annotations'),
+        addPin: t('page.addPin'),
+        pinHint: t('page.pinHint'),
+        pinTitle: t('page.pinTitle'),
+        pinTitlePh: t('page.pinTitlePh'),
+        pinBody: t('page.pinBody'),
+        pinBodyPh: t('page.pinBodyPh'),
+        pinSave: t('page.pinSave'),
+        pinCancel: t('page.pinCancel'),
+        pinDelete: t('page.pinDelete'),
+        pinEmpty: t('page.pinEmpty'),
+        kindNote: t('page.kindNote'),
+        kindChange: t('page.kindChange'),
+        kindApproved: t('page.kindApproved'),
+        exportReport: t('page.exportReport'),
+        exportReportBtn: t('page.exportReportBtn'),
+        exportPdf: t('page.exportPdf'),
+        exportHtml: t('page.exportHtml'),
+        exportMd: t('page.exportMd'),
+        copyMd: t('page.copyMd'),
+        collapseDrawer: t('page.collapseDrawer'),
+        reportExporting: t('page.reportExporting'),
+        reportReady: t('page.reportReady'),
+        pdfOverview: t('page.pdfOverview'),
+        pdfPage: t('page.pdfPage'),
+        pdfPart: t('page.pdfPart'),
+        pdfExplode: t('page.pdfExplode'),
+        pdfNoPins: t('page.pdfNoPins'),
+        tourPrev: t('page.tourPrev'),
+        tourNext: t('page.tourNext'),
+        tourPlay: t('page.tourPlay'),
+        tourPause: t('page.tourPause'),
+        tourStep: t('page.tourStep'),
+        parts: t('parts.title'),
+        partsSearch: t('parts.search'),
+        focusPart: t('tree.focus'),
+        hidePart: t('tree.hide'),
+        pinPart: t('page.pinPart'),
+        showAllHidden: t('tree.showAll'),
+        resetView: t('page.resetView'),
+        guideTitle: t('page.guideTitle'),
+        guideSkip: t('page.guideSkip'),
+        guideNext: t('page.guideNext'),
+        guidePrev: t('page.guidePrev'),
+        guideDone: t('page.guideDone'),
+        guideHelp: t('page.guideHelp'),
+        guideStep1Title: t('page.guideStep1Title'),
+        guideStep1Body: t('page.guideStep1Body'),
+        guideStep1Touch: t('page.guideStep1Touch'),
+        guideStep2Title: t('page.guideStep2Title'),
+        guideStep2Body: t('page.guideStep2Body'),
+        guideStep3Title: t('page.guideStep3Title'),
+        guideStep3Body: t('page.guideStep3Body'),
+        guideStep4Title: t('page.guideStep4Title'),
+        guideStep4Body: t('page.guideStep4Body'),
       },
     });
-    const name = `${exportName()}.html`;
+    return { blob, name: `${exportName()}.html` };
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+    console.error(err);
+    return null;
+  }
+}
+
+export async function saveExportedPage(blob: Blob, name: string): Promise<void> {
+  try {
     await getPlatform().saveFile(name, blob);
     const mb = (blob.size / 1048576).toFixed(1);
     toast('success', 'page.saved', { name, size: mb });
@@ -662,6 +909,11 @@ export async function exportStaticPage(): Promise<void> {
     toast('error', 'export.failed', { detail: errorDetail(err) });
     console.error(err);
   }
+}
+
+export async function exportStaticPage(options: ExportPageOptions = {}): Promise<void> {
+  const built = await buildExportPageBlob(options);
+  if (built) await saveExportedPage(built.blob, built.name);
 }
 
 // ───────────────────────── 四视图 ─────────────────────────
@@ -856,7 +1108,7 @@ export function getSelectedMaterial(): MaterialDef | null {
 }
 
 function applyMaterialTo(id: number, def: MaterialDef): void {
-  viewer?.assignMaterial(id, { ...def });
+  withMaterialHistory(() => viewer?.assignMaterial(id, { ...def }));
   const target = viewer?.getObjectInfo(id);
   toast('success', 'material.applied', { material: materialLabel(def), target: target?.name || '—' });
 }
@@ -869,6 +1121,22 @@ export function applyMaterialToSelection(def: MaterialDef): void {
     return;
   }
   applyMaterialTo(id, def);
+}
+
+/** 点击材质库（批量）：应用到与当前选中对象同材质的所有零件 */
+export function applyMaterialToMatchingSelection(def: MaterialDef): void {
+  const id = getState().selection;
+  if (id === null) {
+    toast('info', 'material.needSelection');
+    return;
+  }
+  const count = withMaterialHistory(() => viewer?.assignMaterialToMatching(id, { ...def }) ?? 0) ?? 0;
+  if (count <= 1) {
+    const target = viewer?.getObjectInfo(id);
+    toast('success', 'material.applied', { material: materialLabel(def), target: target?.name || '—' });
+  } else {
+    toast('success', 'material.appliedBatch', { material: materialLabel(def), count });
+  }
 }
 
 /** 把材质拖到视口里：应用到鼠标下的零件 */
@@ -887,12 +1155,16 @@ export function previewMaterialTarget(point: { clientX: number; clientY: number 
 
 export function updateSelectedMaterial(def: MaterialDef): void {
   const id = getState().selection;
-  if (id !== null) viewer?.updateMaterial(id, def);
+  if (id === null || !viewer) return;
+  if (!pendingMatEdit) pendingMatEdit = { before: viewer.getMaterialSnapshot(), timer: 0 };
+  window.clearTimeout(pendingMatEdit.timer);
+  viewer.updateMaterial(id, def);
+  pendingMatEdit.timer = window.setTimeout(flushPendingMaterialEdit, 450);
 }
 
 export function resetSelectedMaterial(): void {
   const id = getState().selection;
-  if (id !== null) viewer?.resetMaterial(id);
+  if (id !== null) withMaterialHistory(() => viewer?.resetMaterial(id));
 }
 
 export function saveCustomMaterial(def: MaterialDef, name: string): void {
@@ -957,11 +1229,51 @@ export async function importEnvironment(): Promise<void> {
 }
 
 export async function setRenderMode(mode: RenderMode): Promise<void> {
+  const loading = mode === 'pathtrace' && getState().renderMode !== 'pathtrace';
+  if (loading) {
+    setState({ renderLoading: true });
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
+  }
   try {
     await viewer?.setRenderMode(mode);
   } catch (err) {
     toast('error', 'render.failed', { detail: err instanceof Error ? err.message : String(err) });
+  } finally {
+    if (loading) setState({ renderLoading: false });
   }
+}
+
+// ───────────────────────── 视角书签 ─────────────────────────
+
+export function saveBookmark(name?: string): void {
+  const modelName = getState().model?.name;
+  if (!viewer || !modelName) return;
+  const camera = viewer.getCameraState();
+  const list = getState().bookmarks[modelName] ?? [];
+  const label = name?.trim() || getT()('bookmark.defaultName', { index: list.length + 1 });
+  const entry: CameraBookmark = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    name: label,
+    camera,
+  };
+  setState((s) => ({ bookmarks: { ...s.bookmarks, [modelName]: [...(s.bookmarks[modelName] ?? []), entry] } }));
+  toast('success', 'bookmark.saved', { name: label });
+}
+
+export function applyBookmark(bookmark: CameraBookmark): void {
+  viewer?.setCameraState(bookmark.camera, true);
+}
+
+export function removeBookmark(id: string): void {
+  const modelName = getState().model?.name;
+  if (!modelName) return;
+  setState((s) => {
+    const next = (s.bookmarks[modelName] ?? []).filter((b) => b.id !== id);
+    const bookmarks = { ...s.bookmarks };
+    if (next.length) bookmarks[modelName] = next;
+    else delete bookmarks[modelName];
+    return { bookmarks };
+  });
 }
 
 let renderAbort: AbortController | null = null;

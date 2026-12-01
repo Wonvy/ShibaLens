@@ -12,6 +12,7 @@ export function RenderContent() {
   const settings = useStore((s) => s.renderSettings);
   const mode = useStore((s) => s.renderMode);
   const samples = useStore((s) => s.renderSamples);
+  const renderLoading = useStore((s) => s.renderLoading);
   const rendering = useStore((s) => s.rendering);
   const [scale, setScale] = useState('2');
   const [quality, setQuality] = useState('256');
@@ -30,7 +31,12 @@ export function RenderContent() {
             { value: 'pathtrace', label: t('render.pathtrace') },
           ]}
         />
-        {mode === 'pathtrace' ? (
+        {renderLoading ? (
+          <p className="hint with-spinner">
+            <span className="spinner small" />
+            {t('render.loading')}
+          </p>
+        ) : mode === 'pathtrace' ? (
           <p className="hint">
             <Aperture size={13} className="inline-icon" /> {t('render.samples', { count: nf.format(samples) })}
           </p>

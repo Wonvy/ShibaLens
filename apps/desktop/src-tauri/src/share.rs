@@ -200,23 +200,79 @@ fn truncate(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// 本机的局域网 IPv4 地址
+fn is_virtual_nic(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "singbox",
+        "mihomo",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "npcap",
+        "loopback",
+        "hamachi",
+        "radmin",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn lan_score(name: &str, v4: std::net::Ipv4Addr) -> u32 {
+    let mut score = if is_virtual_nic(name) { 100 } else { 0 };
+    let [a, b, _, _] = v4.octets();
+    score += if a == 192 && b == 168 {
+        0
+    } else if a == 10 {
+        1
+    } else if a == 172 && (16..=31).contains(&b) {
+        2
+    } else if a == 100 && (64..=127).contains(&b) {
+        80
+    } else {
+        10
+    };
+    score
+}
+
+/// 本机的局域网 IPv4 地址（真实局域网网卡优先，虚拟 / 代理网卡排后面）
 fn lan_addresses() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut best: HashMap<String, u32> = HashMap::new();
     if let Ok(list) = local_ip_address::list_afinet_netifas() {
-        for (_, ip) in list {
+        for (name, ip) in list {
             if let IpAddr::V4(v4) = ip {
                 if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
                     continue;
                 }
                 let s = v4.to_string();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
+                let score = lan_score(&name, v4);
+                best.entry(s)
+                    .and_modify(|prev| {
+                        if score < *prev {
+                            *prev = score;
+                        }
+                    })
+                    .or_insert(score);
             }
         }
     }
-    out
+    let mut pairs: Vec<(String, u32)> = best.into_iter().collect();
+    pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.into_iter().map(|(ip, _)| ip).collect()
 }
 
 /// 文件名放进 URL 路径：保留字母数字和 -_.~，其余按 UTF-8 百分号编码

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { ExportQuality } from './types';
 
 /**
  * 模型约定（所有格式的解析器最终都产出符合这些约定的 three.js 对象树）：
@@ -137,11 +138,25 @@ const _b = new THREE.Vector3();
 const _c = new THREE.Vector3();
 const _d = new THREE.Vector3();
 
+const _areaCache = new WeakMap<THREE.Mesh, { geometry: THREE.BufferGeometry; m: Float32Array; area: number; volume: number }>();
+
 /** 网格的表面积和有符号体积（世界坐标）；体积只有封闭网格才有意义 */
 export function areaAndVolume(mesh: THREE.Mesh): { area: number; volume: number } {
   const g = mesh.geometry;
   const pos = g.getAttribute('position');
   if (!pos) return { area: 0, volume: 0 };
+  const elems = mesh.matrixWorld.elements;
+  const cached = _areaCache.get(mesh);
+  if (cached && cached.geometry === g) {
+    let same = true;
+    for (let i = 0; i < 16; i++) {
+      if (cached.m[i] !== elems[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return { area: cached.area, volume: cached.volume };
+  }
   const index = g.index;
   const count = index ? index.count : pos.count;
   const m = mesh.matrixWorld;
@@ -157,7 +172,9 @@ export function areaAndVolume(mesh: THREE.Mesh): { area: number; volume: number 
     volume += _a.dot(_d.copy(_b).cross(_c)) / 6;
     area += _b.sub(_a).cross(_c.sub(_a)).length() / 2;
   }
-  return { area, volume };
+  const result = { area, volume };
+  _areaCache.set(mesh, { geometry: g, m: Float32Array.from(elems), ...result });
+  return result;
 }
 
 export function triangleCount(geometry: THREE.BufferGeometry): number {
@@ -314,16 +331,318 @@ export function disposeObject(root: THREE.Object3D): void {
   }
 }
 
+const TEX_FIELDS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'aoMap',
+  'emissiveMap',
+  'bumpMap',
+  'alphaMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+  'sheenColorMap',
+  'sheenRoughnessMap',
+  'transmissionMap',
+  'thicknessMap',
+  'specularColorMap',
+  'specularIntensityMap',
+] as const;
+
+function materialHasTextures(mat: THREE.Material | THREE.Material[]): boolean {
+  const list = Array.isArray(mat) ? mat : [mat];
+  for (const m of list) {
+    const rec = m as unknown as Record<string, unknown>;
+    for (const k of TEX_FIELDS) {
+      if (rec[k]) return true;
+    }
+  }
+  return false;
+}
+
+interface QuantizePassOptions {
+  posSteps: number;
+  normSteps: number;
+  uvSteps: number;
+  keepUv: boolean;
+  keepColor: boolean;
+  colorSize: number;
+  posAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+  normAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+  uvAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null;
+  colorAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null;
+  index: THREE.BufferAttribute | null;
+  groups: { start: number; count: number; materialIndex?: number }[];
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxDim: number;
+}
+
+function runQuantizePass(opts: QuantizePassOptions): THREE.BufferGeometry | null {
+  const {
+    posSteps,
+    normSteps,
+    uvSteps,
+    keepUv,
+    keepColor,
+    colorSize,
+    posAttr,
+    normAttr,
+    uvAttr,
+    colorAttr,
+    index,
+    groups,
+    minX,
+    minY,
+    minZ,
+    maxDim,
+  } = opts;
+  const step = maxDim / posSteps;
+  const invStep = posSteps / maxDim;
+  const halfNorm = normSteps * 0.5;
+
+  const map = new Map<string, number>();
+  const outPos: number[] = [];
+  const outNorm: number[] = [];
+  const outUv: number[] = [];
+  const outColor: number[] = [];
+  const outIndices: number[] = [];
+  const outGroups: { start: number; count: number; materialIndex: number }[] = [];
+
+  const qv = (vi: number) => {
+    const qx = Math.round((posAttr.getX(vi) - minX) * invStep);
+    const qy = Math.round((posAttr.getY(vi) - minY) * invStep);
+    const qz = Math.round((posAttr.getZ(vi) - minZ) * invStep);
+    const qnx = Math.round((Math.max(-1, Math.min(1, normAttr.getX(vi))) + 1) * halfNorm);
+    const qny = Math.round((Math.max(-1, Math.min(1, normAttr.getY(vi))) + 1) * halfNorm);
+    const qnz = Math.round((Math.max(-1, Math.min(1, normAttr.getZ(vi))) + 1) * halfNorm);
+    let key = `${qx},${qy},${qz}|${qnx},${qny},${qnz}`;
+    let qu = 0;
+    let qvCoord = 0;
+    if (keepUv && uvAttr) {
+      qu = Math.round(uvAttr.getX(vi) * uvSteps);
+      qvCoord = Math.round(uvAttr.getY(vi) * uvSteps);
+      key += `|${qu},${qvCoord}`;
+    }
+    let cr = 0;
+    let cg = 0;
+    let cb = 0;
+    let ca = 255;
+    if (keepColor && colorAttr) {
+      cr = Math.round(colorAttr.getX(vi) * 255);
+      cg = Math.round(colorAttr.getY(vi) * 255);
+      cb = Math.round(colorAttr.getZ(vi) * 255);
+      ca = colorSize >= 4 ? Math.round(colorAttr.getW(vi) * 255) : 255;
+      key += colorSize >= 4 ? `|${cr},${cg},${cb},${ca}` : `|${cr},${cg},${cb}`;
+    }
+    return { key, qx, qy, qz, qnx, qny, qnz, qu, qvCoord, cr, cg, cb, ca };
+  };
+
+  type QVert = ReturnType<typeof qv>;
+  let nextId = 0;
+  const emit = (q: QVert): number => {
+    const hit = map.get(q.key);
+    if (hit !== undefined) return hit;
+    const id = nextId++;
+    map.set(q.key, id);
+    outPos.push(minX + q.qx * step, minY + q.qy * step, minZ + q.qz * step);
+    let nx = (q.qnx / normSteps) * 2 - 1;
+    let ny = (q.qny / normSteps) * 2 - 1;
+    let nz = (q.qnz / normSteps) * 2 - 1;
+    const nLen = Math.hypot(nx, ny, nz);
+    if (nLen > 1e-6) {
+      nx /= nLen;
+      ny /= nLen;
+      nz /= nLen;
+    } else {
+      nx = 0;
+      ny = 1;
+      nz = 0;
+    }
+    outNorm.push(nx, ny, nz);
+    if (keepUv && uvAttr) {
+      outUv.push(q.qu / uvSteps, q.qvCoord / uvSteps);
+    }
+    if (keepColor && colorAttr) {
+      if (colorSize >= 4) outColor.push(q.cr / 255, q.cg / 255, q.cb / 255, q.ca / 255);
+      else outColor.push(q.cr / 255, q.cg / 255, q.cb / 255);
+    }
+    return id;
+  };
+
+  for (const g of groups) {
+    const startOut = outIndices.length;
+    const end = g.start + g.count;
+    for (let k = g.start; k + 2 < end; k += 3) {
+      const i0 = index ? index.getX(k) : k;
+      const i1 = index ? index.getX(k + 1) : k + 1;
+      const i2 = index ? index.getX(k + 2) : k + 2;
+      const q0 = qv(i0);
+      const q1 = qv(i1);
+      const q2 = qv(i2);
+      if (q0.key === q1.key || q1.key === q2.key || q0.key === q2.key) continue;
+      // 同一空间坐标（即使法线不同）也不构成有效三角形，跳过零面积退化面
+      if (
+        (q0.qx === q1.qx && q0.qy === q1.qy && q0.qz === q1.qz) ||
+        (q1.qx === q2.qx && q1.qy === q2.qy && q1.qz === q2.qz) ||
+        (q0.qx === q2.qx && q0.qy === q2.qy && q0.qz === q2.qz)
+      ) {
+        continue;
+      }
+      outIndices.push(emit(q0), emit(q1), emit(q2));
+    }
+    if (outIndices.length > startOut) {
+      outGroups.push({ start: startOut, count: outIndices.length - startOut, materialIndex: g.materialIndex ?? 0 });
+    }
+  }
+
+  if (outIndices.length === 0) return null;
+
+  const result = new THREE.BufferGeometry();
+  result.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+  result.setAttribute('normal', new THREE.Float32BufferAttribute(outNorm, 3));
+  if (keepUv && uvAttr) result.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+  if (keepColor && colorAttr) result.setAttribute('color', new THREE.Float32BufferAttribute(outColor, colorSize >= 4 ? 4 : 3));
+  const idxArray = nextId <= 65535 ? new Uint16Array(outIndices) : new Uint32Array(outIndices);
+  result.setIndex(new THREE.BufferAttribute(idxArray, 1));
+  if (outGroups.length > 1 || (groups.length === 1 && (groups[0].materialIndex ?? 0) !== 0)) {
+    for (const g of outGroups) result.addGroup(g.start, g.count, g.materialIndex);
+  }
+  return result;
+}
+
+/**
+ * 导出前非破坏式优化几何体（始终返回新几何体，不改动视口中的原始网格）：
+ * - 去掉无贴图材质用不到的 UV / 切线属性
+ * - 按质量档位进行 O(N) 空间网格焊接与浮点量化，消除重复顶点并显著提升 gzip 压缩率
+ * - 顶点数 ≤ 65535 时将索引降为 Uint16Array 减半体积
+ */
+export function optimizeGeometryForExport(
+  geo: THREE.BufferGeometry,
+  options: { quality: ExportQuality; keepUv: boolean },
+): THREE.BufferGeometry {
+  if (Object.keys(geo.morphAttributes).length > 0 || geo.getAttribute('skinIndex')) {
+    return geo.clone();
+  }
+  const posAttr = geo.getAttribute('position');
+  if (!posAttr || posAttr.count === 0) return geo.clone();
+
+  let tmpNormalGeo: THREE.BufferGeometry | null = null;
+  let normAttr = geo.getAttribute('normal');
+  if (!normAttr) {
+    tmpNormalGeo = geo.clone();
+    tmpNormalGeo.computeVertexNormals();
+    normAttr = tmpNormalGeo.getAttribute('normal');
+  }
+
+  try {
+    const uvAttr = options.keepUv ? geo.getAttribute('uv') ?? null : null;
+    const colorAttr = geo.getAttribute('color') ?? null;
+    const index = geo.getIndex();
+    const totalCount = index ? index.count : posAttr.count;
+    const triCount = Math.floor(totalCount / 3);
+    if (triCount === 0) return geo.clone();
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const y = posAttr.getY(i);
+      const z = posAttr.getZ(i);
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (z > maxZ) maxZ = z;
+    }
+    const maxDim = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-6);
+
+    let posSteps: number;
+    let normSteps: number;
+    let uvSteps: number;
+    if (options.quality === 'high') {
+      posSteps = 65535;
+      normSteps = 127;
+      uvSteps = 16383;
+    } else if (options.quality === 'balanced') {
+      posSteps = triCount > 4000 ? 1200 : 4095;
+      normSteps = 31;
+      uvSteps = 2047;
+    } else {
+      posSteps = triCount > 1500 ? 320 : 1023;
+      normSteps = 15;
+      uvSteps = 1023;
+    }
+
+    const groups = geo.groups.length > 0 ? geo.groups : [{ start: 0, count: totalCount, materialIndex: 0 }];
+    const baseOpts: QuantizePassOptions = {
+      posSteps,
+      normSteps,
+      uvSteps,
+      keepUv: Boolean(uvAttr),
+      keepColor: Boolean(colorAttr),
+      colorSize: colorAttr?.itemSize ?? 3,
+      posAttr,
+      normAttr,
+      uvAttr,
+      colorAttr,
+      index,
+      groups,
+      minX,
+      minY,
+      minZ,
+      maxDim,
+    };
+
+    let result = runQuantizePass(baseOpts);
+    if (!result && posSteps < 4095) {
+      // 细长薄片在粗糙网格下若全部退化，退回高精度量化以免零件丢失
+      result = runQuantizePass({ ...baseOpts, posSteps: 4095, normSteps: 63 });
+    }
+    return result ?? geo.clone();
+  } finally {
+    tmpNormalGeo?.dispose();
+  }
+}
+
+export interface CloneForExportOptions {
+  quality?: ExportQuality;
+  cache?: Map<string, THREE.BufferGeometry>;
+  owned?: THREE.BufferGeometry[];
+}
+
 /**
  * 复制一份用来导出（GLB）的对象树：只要模型内容（不要边线这类内部辅助对象），
- * 网格用文件本身 / 指定的材质（不是显示模式临时换上的材质），几何体共享不复制。
+ * 网格用文件本身 / 指定的材质（不是显示模式临时换上的材质）。传入 quality 时会优化并缓存几何体。
  */
-export function cloneForExport(o: THREE.Object3D): THREE.Object3D {
+export function cloneForExport(o: THREE.Object3D, options?: CloneForExportOptions): THREE.Object3D {
   let out: THREE.Object3D;
   const mesh = o as THREE.Mesh;
   const line = o as THREE.LineSegments;
   if (mesh.isMesh) {
-    out = new THREE.Mesh(mesh.geometry, (o.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[]);
+    const material = (o.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[];
+    let geometry = mesh.geometry;
+    if (options?.quality && geometry) {
+      const keepUv = materialHasTextures(material);
+      const cacheKey = `${geometry.uuid}:${options.quality}:${keepUv ? 1 : 0}`;
+      const cached = options.cache?.get(cacheKey);
+      if (cached) {
+        geometry = cached;
+      } else {
+        geometry = optimizeGeometryForExport(geometry, { quality: options.quality, keepUv });
+        options.cache?.set(cacheKey, geometry);
+        options.owned?.push(geometry);
+      }
+    }
+    out = new THREE.Mesh(geometry, material);
   } else if (line.isLine) {
     const material = (o.userData.slOrig ?? line.material) as THREE.Material | THREE.Material[];
     out = line.isLineSegments ? new THREE.LineSegments(line.geometry, material) : new THREE.Line(line.geometry, material);
@@ -331,12 +650,15 @@ export function cloneForExport(o: THREE.Object3D): THREE.Object3D {
     out = new THREE.Group();
   }
   out.name = o.name;
-  // glTF 读回来时会改名字（空格变下划线、重名加后缀），原样的名字另存一份（写进 glTF 的 extras）
-  if (o.name) out.userData = { name: o.name };
+  // glTF 读回来时会改名字（空格变下划线、重名加后缀），原样的名字与零件标记另存进 userData（写进 glTF 的 extras）
+  const ud: Record<string, unknown> = {};
+  if (o.name) ud.name = o.name;
+  if (o.userData.slPart === true) ud.slPart = true;
+  if (Object.keys(ud).length) out.userData = ud;
   out.position.copy(o.position);
   out.quaternion.copy(o.quaternion);
   out.scale.copy(o.scale);
   out.visible = o.visible;
-  for (const child of o.children) if (!isInternal(child)) out.add(cloneForExport(child));
+  for (const child of o.children) if (!isInternal(child)) out.add(cloneForExport(child, options));
   return out;
 }

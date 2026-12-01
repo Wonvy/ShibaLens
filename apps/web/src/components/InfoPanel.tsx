@@ -29,13 +29,13 @@ export function InfoContent() {
   const model = useStore((s) => s.model);
   const stats = useStore((s) => s.stats);
   const selection = useStore((s) => s.selection);
-  const treeVersion = useStore((s) => s.treeVersion);
+  const materialVersion = useStore((s) => s.materialVersion);
   const nf = useMemo(() => new Intl.NumberFormat(lang), [lang]);
 
   const info = useMemo(
     () => (selection !== null ? getViewer()?.getObjectInfo(selection) ?? null : null),
-    // treeVersion：可见性变化后重新取（尺寸不变，但保持一致）
-    [selection, treeVersion],
+    // 材质修改时刷新材质名；显隐切换不触发几何统计重算
+    [selection, materialVersion],
   );
 
   if (!model) return null;

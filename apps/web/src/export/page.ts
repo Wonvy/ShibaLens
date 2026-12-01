@@ -1,46 +1,56 @@
 /**
- * 展示页面：一个 HTML 文件 = 精简查看器（src/player/player.ts 打包后的脚本）+ 嵌入的模型（GLB，base64）。
- * 客户双击就能离线打开，只能旋转、缩放、切换视图查看细节。
+ * 展示页面：一个 HTML 文件 = 交互式查看器（src/player/player.ts 打包后的脚本）+ 嵌入的模型（GLB，gzip + base64）。
+ * 完整保留设计师当前显示风格、相机投影、爆炸状态与书签；客户双击即可离线打开、拆解、批注并二次导出 PDF/HTML/Markdown。
  */
-import type { CameraState } from '@shibalens/core';
-import type { PlayerConfig, PlayerLabel } from '../player/player';
+import { gzipSync } from 'fflate';
+import type { PlayerConfig } from '../player/types';
 
 /** 查看器脚本的位置（和 player-plugin.ts 里的 PLAYER_PATH 一致） */
 export const PLAYER_URL = `${import.meta.env.BASE_URL}player/shibalens-player.js`;
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const url = String(reader.result);
-      resolve(url.slice(url.indexOf(',') + 1));
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
+function bufferToBase64(data: ArrayBuffer | Uint8Array): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    const cleanBuf = data instanceof Uint8Array ? data.slice().buffer : data;
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const url = String(reader.result);
+        resolve(url.slice(url.indexOf(',') + 1));
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([cleanBuf]));
+    });
+  }
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return Promise.resolve(btoa(bin));
 }
 
 const escapeHtml = (s: string) => s.replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]!);
 
-export async function buildStaticPage(options: {
-  name: string;
-  lang: string;
+export interface BuildStaticPageOptions extends Omit<PlayerConfig, 'generator'> {
   glb: ArrayBuffer;
   player: string;
-  camera?: CameraState;
-  labels: Record<PlayerLabel, string>;
-}): Promise<Blob> {
+  /** gzip 压缩等级（0 = 不压缩，1..9，默认 6） */
+  compressLevel?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+}
+
+export async function buildStaticPage(options: BuildStaticPageOptions): Promise<Blob> {
+  const { glb, player, compressLevel = 6, ...rest } = options;
+  const ver = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
   const config: PlayerConfig = {
-    name: options.name,
-    lang: options.lang,
-    labels: options.labels,
-    camera: options.camera,
-    generator: `ShibaLens ${__APP_VERSION__}`,
+    ...rest,
+    generator: `ShibaLens ${ver}`,
   };
   // 写在 <script> 里的内容不能出现 </script>
   const json = JSON.stringify(config).replace(/</g, '\\u003c');
-  const script = options.player.replace(/<\/script/gi, '<\\/script');
-  const model = await blobToBase64(new Blob([options.glb]));
+  const script = player.replace(/<\/script/gi, '<\\/script');
+  const raw = new Uint8Array(glb);
+  const payload = compressLevel > 0 ? gzipSync(raw, { level: compressLevel }) : raw;
+  const model = await bufferToBase64(payload);
   const head = [
     '<!doctype html>',
     `<html lang="${escapeHtml(options.lang)}">`,
@@ -54,5 +64,5 @@ export async function buildStaticPage(options: {
     `<script type="application/json" id="sl-config">${json}</script>`,
     '<script type="application/octet-stream" id="sl-model">',
   ].join('\n');
-  return new Blob([head, model, '</script>\n<script>', script, '</script>\n</body>\n</html>\n'], { type: 'text/html' });
+  return new Blob([head, model, '</script>\n<script id="sl-player">', script, '</script>\n</body>\n</html>\n'], { type: 'text/html' });
 }

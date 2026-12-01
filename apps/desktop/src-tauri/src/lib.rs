@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager};
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
+use tauri::Manager;
 
 mod share;
 

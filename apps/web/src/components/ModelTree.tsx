@@ -3,8 +3,8 @@ import type { TreeNode } from '@shibalens/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { focusObject, select, setVisible, showAll } from '../actions';
 import type { TFunction } from '../i18n';
-import { useStore, useT } from '../store';
-import { cls, IconButton } from './ui';
+import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
+import { cls, IconButton, ResizeHandle } from './ui';
 
 interface Row {
   node: TreeNode;
@@ -29,9 +29,13 @@ export function ModelTree() {
   const drawing = useStore((s) => !!s.model?.flat);
   const tree = useStore((s) => s.tree);
   const selection = useStore((s) => s.selection);
+  const panelWidths = useStore((s) => s.panelWidths);
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewHeight, setViewHeight] = useState(500);
+  const rowHeight = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches ? 40 : 28;
 
   const parents = useMemo(() => {
     const map = new Map<number, number>();
@@ -50,18 +54,15 @@ export function ModelTree() {
     setQuery('');
   }, [rootId]);
 
-  // 在视口里点选零件时：展开它的上级并滚动到可见位置
   useEffect(() => {
-    if (selection === null) return;
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      for (let p = parents.get(selection); p !== undefined; p = parents.get(p)) next.add(p);
-      return next;
-    });
-    requestAnimationFrame(() => {
-      listRef.current?.querySelector(`[data-node-id="${selection}"]`)?.scrollIntoView({ block: 'nearest' });
-    });
-  }, [selection, parents]);
+    const el = listRef.current;
+    if (!el) return;
+    const update = () => setViewHeight(el.clientHeight || 500);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tree]);
 
   const rows = useMemo(() => {
     const out: Row[] = [];
@@ -86,7 +87,41 @@ export function ModelTree() {
     return out;
   }, [tree, expanded, query, t]);
 
+  // 在视口里点选零件时：展开它的上级并滚动到可见位置（兼容虚拟列表）
+  useEffect(() => {
+    if (selection === null) return;
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (let p = parents.get(selection); p !== undefined; p = parents.get(p)) next.add(p);
+      return next;
+    });
+  }, [selection, parents]);
+
+  useEffect(() => {
+    if (selection === null) return;
+    requestAnimationFrame(() => {
+      const el = listRef.current;
+      if (!el) return;
+      const domRow = el.querySelector(`[data-node-id="${selection}"]`);
+      if (domRow) {
+        domRow.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      const idx = rows.findIndex((r) => r.node.id === selection);
+      if (idx < 0) return;
+      const top = idx * rowHeight;
+      if (top < el.scrollTop) el.scrollTop = top;
+      else if (top + rowHeight > el.scrollTop + el.clientHeight) el.scrollTop = top + rowHeight - el.clientHeight;
+    });
+  }, [selection, rows, rowHeight]);
+
   if (!tree) return null;
+
+  const virtualized = rows.length > 80;
+  const overscan = 12;
+  const start = virtualized ? Math.max(0, Math.floor(scrollTop / rowHeight) - overscan) : 0;
+  const end = virtualized ? Math.min(rows.length, Math.ceil((scrollTop + viewHeight) / rowHeight) + overscan) : rows.length;
+  const visibleRows = virtualized ? rows.slice(start, end) : rows;
 
   const toggle = (id: number) =>
     setExpanded((prev) => {
@@ -107,7 +142,16 @@ export function ModelTree() {
   };
 
   return (
-    <aside className="panel side-panel left">
+    <aside className="panel side-panel left" style={{ width: panelWidths.left }}>
+      <ResizeHandle
+        side="left"
+        value={panelWidths.left}
+        defaultValue={DEFAULT_PANEL_WIDTHS.left}
+        min={220}
+        max={520}
+        label={t('panel.resize')}
+        onChange={(left) => setState({ panelWidths: { ...panelWidths, left } })}
+      />
       <div className="panel-head">
         {drawing ? <Layers size={16} /> : <ListTree size={16} />}
         <b>{drawing ? t('tree.layers') : t('tree.title')}</b>
@@ -132,59 +176,63 @@ export function ModelTree() {
           </button>
         )}
       </div>
-      <div className="tree-list" ref={listRef} role="tree">
+      <div className="tree-list" ref={listRef} role="tree" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
         {rows.length === 0 && <div className="empty-hint">{t('tree.noMatch')}</div>}
-        {rows.map(({ node, depth, expanded: isOpen, effectiveVisible }) => {
-          const hasChildren = node.children.length > 0;
-          const label = nodeLabel(node, t);
-          return (
-            <div
-              key={node.id}
-              role="treeitem"
-              aria-selected={selection === node.id}
-              aria-expanded={hasChildren ? isOpen : undefined}
-              data-node-id={node.id}
-              className={cls('tree-row', selection === node.id && 'selected', !effectiveVisible && 'is-hidden')}
-              style={{ paddingLeft: 6 + depth * 14 }}
-              onClick={() => select(node.id)}
-              onDoubleClick={() => focusObject(node.id)}
-              title={label}
-            >
-              <button
-                type="button"
-                className="twisty"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (hasChildren) toggle(node.id);
-                }}
-              >
-                {hasChildren && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
-              </button>
-              {node.color ? (
-                // 图纸图层：显示图层颜色（7 号色跟随主题）
-                <span className={cls('layer-swatch', node.color === 'auto' && 'auto')} style={node.color === 'auto' ? undefined : { background: node.color }} />
-              ) : node.kind === 'part' ? (
-                <Box size={14} className="kind-icon" />
-              ) : (
-                <Boxes size={14} className="kind-icon" />
-              )}
-              <span className="tree-label">{label}</span>
-              {hasChildren && <span className="tree-count">{node.children.length}</span>}
-              <button
-                type="button"
-                className={cls('eye', !node.visible && 'off')}
-                aria-label={node.visible ? t('tree.hide') : t('tree.show')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setVisible(node.id, !node.visible);
-                }}
-              >
-                {node.visible ? <Eye size={14} /> : <EyeOff size={14} />}
-              </button>
-            </div>
-          );
-        })}
+        <div style={virtualized ? { height: rows.length * rowHeight, position: 'relative' } : undefined}>
+          <div style={virtualized ? { transform: `translateY(${start * rowHeight}px)` } : undefined}>
+            {visibleRows.map(({ node, depth, expanded: isOpen, effectiveVisible }) => {
+              const hasChildren = node.children.length > 0;
+              const label = nodeLabel(node, t);
+              return (
+                <div
+                  key={node.id}
+                  role="treeitem"
+                  aria-selected={selection === node.id}
+                  aria-expanded={hasChildren ? isOpen : undefined}
+                  data-node-id={node.id}
+                  className={cls('tree-row', selection === node.id && 'selected', !effectiveVisible && 'is-hidden')}
+                  style={{ paddingLeft: 6 + depth * 14 }}
+                  onClick={() => select(node.id)}
+                  onDoubleClick={() => focusObject(node.id)}
+                  title={label}
+                >
+                  <button
+                    type="button"
+                    className="twisty"
+                    tabIndex={-1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (hasChildren) toggle(node.id);
+                    }}
+                  >
+                    {hasChildren && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
+                  </button>
+                  {node.color ? (
+                    // 图纸图层：显示图层颜色（7 号色跟随主题）
+                    <span className={cls('layer-swatch', node.color === 'auto' && 'auto')} style={node.color === 'auto' ? undefined : { background: node.color }} />
+                  ) : node.kind === 'part' ? (
+                    <Box size={14} className="kind-icon" />
+                  ) : (
+                    <Boxes size={14} className="kind-icon" />
+                  )}
+                  <span className="tree-label">{label}</span>
+                  {hasChildren && <span className="tree-count">{node.children.length}</span>}
+                  <button
+                    type="button"
+                    className={cls('eye', !node.visible && 'off')}
+                    aria-label={node.visible ? t('tree.hide') : t('tree.show')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setVisible(node.id, !node.visible);
+                    }}
+                  >
+                    {node.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </aside>
   );

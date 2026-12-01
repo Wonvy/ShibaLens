@@ -36,8 +36,10 @@ import {
 } from './model';
 import type {
   CameraState,
+  ClipState,
   DisplayMode,
   ExplodeMode,
+  ExportQuality,
   IllustrationSettings,
   MaterialDef,
   NavBinding,
@@ -98,6 +100,7 @@ export const DEFAULT_VIEWER_THEME: ViewerTheme = {
 };
 
 export const DEFAULT_ILLUSTRATION: IllustrationSettings = { fill: 'shaded', lineWidth: 1.5, tangentEdges: true, simplify: 'auto' };
+export const DEFAULT_CLIP: ClipState = { enabled: false, axis: 'y', position: 0.5, flip: false, showPlane: true };
 
 /** 说明书视图：白纸、黑线，不跟随界面主题（看到的就是打印出来的） */
 const PAPER = '#ffffff';
@@ -278,6 +281,9 @@ export class Viewer {
   private tileFactor = 0;
   private tileAnim: { from: number; to: number; start: number; duration: number } | null = null;
   private readonly measure: MeasureController;
+  private clip: ClipState = { ...DEFAULT_CLIP };
+  private readonly clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
+  private clipHelper: { group: THREE.Group; fill: THREE.Mesh; frame: THREE.LineLoop } | null = null;
   private readonly raycaster = new THREE.Raycaster();
   private readonly resizeObserver: ResizeObserver;
 
@@ -308,6 +314,7 @@ export class Viewer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.localClippingEnabled = true;
     const canvas = this.renderer.domElement;
     Object.assign(canvas.style, { display: 'block', width: '100%', height: '100%', touchAction: 'none', outline: 'none' });
     container.appendChild(canvas);
@@ -415,6 +422,7 @@ export class Viewer {
 
   clearModel(): void {
     if (!this.model) return;
+    this.clip = { ...DEFAULT_CLIP };
     this.tile.reset();
     this.tileAnim = null;
     if (this.tileFactor !== 0) {
@@ -446,6 +454,7 @@ export class Viewer {
     this.illusCache.clear();
     this.model = null;
     this.info = null;
+    this.updateClipPlane();
     this.events.emit('model', null);
     this.events.emit('tree', null);
     this.needsRender = true;
@@ -474,6 +483,7 @@ export class Viewer {
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
     if (factor > 0) this.applyExplode(factor);
     this.updateGround();
+    if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.events.emit('model', this.info);
     this.fitAll(true);
@@ -526,6 +536,10 @@ export class Viewer {
     this.mats.lineSelected.color.copy(sel);
     this.mats.selectOverlay.color.copy(sel);
     this.mats.illusSelected.color.set(PAPER).lerp(sel, 0.4);
+    if (this.clipHelper) {
+      (this.clipHelper.fill.material as THREE.MeshBasicMaterial).color.copy(sel);
+      (this.clipHelper.frame.material as THREE.LineBasicMaterial).color.copy(sel);
+    }
     this.applyEnvironmentIntensity();
     this.measure.setColor(theme.measure);
     this.applyAutoColors();
@@ -759,6 +773,7 @@ export class Viewer {
     this.pathTracer?.setCamera(this.camera);
     this.applyNavigation();
     this.needsRender = true;
+    this.events.emit('projection', projection);
   }
 
   getProjection(): Projection {
@@ -856,7 +871,10 @@ export class Viewer {
     const cube = new ViewCube(
       {
         camera: () => this.camera,
-        lookFrom: (d) => this.lookFrom(d),
+        lookFrom: (d) => {
+          this.setProjection('orthographic');
+          this.lookFrom(d);
+        },
         orbit: (az, polar) => this.orbit(az, polar),
       },
       size,
@@ -899,6 +917,12 @@ export class Viewer {
     return this.explodeMode;
   }
 
+  /** 模型整体朝向（例如 Z-up 模型转成 Y-up 的旋转四元数） */
+  getAxesQuaternion(): [number, number, number, number] {
+    const q = this.wrapper.quaternion;
+    return [q.x, q.y, q.z, q.w];
+  }
+
   /** factor: 0 = 未爆炸，1 = 完全展开 */
   setExplode(factor: number, animate = false): void {
     const f = THREE.MathUtils.clamp(factor, 0, 1);
@@ -920,6 +944,7 @@ export class Viewer {
     if (factor > 0 && this.tile.active) this.stopTile();
     this.explode.apply(this.model, this.explodeMode, factor, this.wrapper.quaternion);
     this.explodeFactor = factor;
+    if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('explode', factor);
@@ -1064,6 +1089,7 @@ export class Viewer {
     this.tileFactor = factor;
     // 完全收回：恢复原始变换，释放平铺状态
     if (factor <= 0 && !this.tileAnim) this.tile.reset();
+    if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('tile', factor);
@@ -1159,24 +1185,191 @@ export class Viewer {
     return (!!def.pattern && def.pattern !== 'none') || hasTextures(def);
   }
 
-  /** 给对象（零件或组件下的所有网格）指定材质；同一次指定共用一个材质实例 */
-  assignMaterial(id: number, def: MaterialDef): void {
-    const target = this.getObject(id);
-    if (!target) return;
-    const material = createPhysicalMaterial(def, this.modelSize());
-    this.attachTextures(material, def);
+  private setObjectMaterial(target: THREE.Object3D, def: MaterialDef | null, sharedMat?: THREE.MeshPhysicalMaterial): void {
+    if (def === null) {
+      forEachMesh(target, (mesh) => {
+        if (!('slImported' in mesh.userData)) return;
+        mesh.userData.slOrig = mesh.userData.slImported;
+        delete mesh.userData.slImported;
+        delete mesh.userData.slMaterialDef;
+      });
+      return;
+    }
+    const material = sharedMat ?? createPhysicalMaterial(def, this.modelSize());
+    if (!sharedMat) this.attachTextures(material, def);
     forEachMesh(target, (mesh) => {
       if (!('slImported' in mesh.userData)) mesh.userData.slImported = mesh.userData.slOrig;
       // 几何体按面分了组（例如 STEP 的分色面）时，用同一个材质填满材质数组，光线追踪按组取材质
       const groups = mesh.geometry.groups.length;
       mesh.userData.slOrig = groups > 1 ? Array.from({ length: groups }, () => material) : material;
-      mesh.userData.slMaterialDef = def;
+      mesh.userData.slMaterialDef = { ...def };
       if (this.needsUVs(def)) ensureBoxUVs(mesh.geometry, this.modelSize() / 6);
     });
+  }
+
+  /** 给对象（零件或组件下的所有网格）指定材质；同一次指定共用一个材质实例 */
+  assignMaterial(id: number, def: MaterialDef): void {
+    const target = this.getObject(id);
+    if (!target) return;
+    this.setObjectMaterial(target, def);
     this.refreshMaterials();
     this.markSceneDirty();
     this.events.emit('material', id);
     this.invalidateParts();
+  }
+
+  /** 把材质应用到所有和目标对象使用相同材质的零件，返回受影响的零件数 */
+  assignMaterialToMatching(id: number, def: MaterialDef): number {
+    const target = this.getObject(id);
+    if (!target || !this.model) return 0;
+    const refDef = this.getMaterial(id);
+    const sigOf = (o: THREE.Object3D) => {
+      const refs = new Set<THREE.Material>();
+      const keys = new Set<string>();
+      forEachMesh(o, (m) => {
+        const orig = m.userData.slOrig as THREE.Material | THREE.Material[];
+        for (const mat of Array.isArray(orig) ? orig : [orig]) {
+          refs.add(mat);
+          const color = (mat as THREE.MeshStandardMaterial).color?.getHexString?.() ?? '';
+          if (mat.name || color) keys.add(`${mat.name}|${color}`);
+        }
+      });
+      return { refs, keys };
+    };
+    const targetSig = refDef ? null : sigOf(target);
+    const matches = collectParts(this.model).filter((part) => {
+      if (part === target || isAncestorOrSelf(target, part)) return true;
+      if (refDef) return this.getMaterial(part.id)?.id === refDef.id;
+      const sig = sigOf(part);
+      for (const r of sig.refs) if (targetSig!.refs.has(r)) return true;
+      for (const k of sig.keys) if (targetSig!.keys.has(k)) return true;
+      return false;
+    });
+    const targets = matches.length ? matches : [target];
+    const material = createPhysicalMaterial(def, this.modelSize());
+    this.attachTextures(material, def);
+    for (const part of targets) this.setObjectMaterial(part, def, material);
+    this.refreshMaterials();
+    this.markSceneDirty();
+    this.events.emit('material', id);
+    this.invalidateParts();
+    return targets.length;
+  }
+
+  getMaterialSnapshot(): Map<number, MaterialDef | null> {
+    const snap = new Map<number, MaterialDef | null>();
+    if (!this.model) return snap;
+    for (const part of collectParts(this.model)) {
+      const def = this.getMaterial(part.id);
+      snap.set(part.id, def ? { ...def } : null);
+    }
+    return snap;
+  }
+
+  applyMaterialSnapshot(snap: Map<number, MaterialDef | null>): void {
+    if (!this.model) return;
+    let changed = false;
+    for (const [id, def] of snap) {
+      const target = this.getObject(id);
+      if (!target) continue;
+      const cur = this.getMaterial(id);
+      if (JSON.stringify(cur) === JSON.stringify(def)) continue;
+      this.setObjectMaterial(target, def);
+      changed = true;
+    }
+    if (!changed) return;
+    this.refreshMaterials();
+    this.markSceneDirty();
+    this.events.emit('material', this.selectedId ?? 0);
+    this.invalidateParts();
+  }
+
+  // ───────────────────────── 剖切面 ─────────────────────────
+
+  getClip(): ClipState {
+    return { ...this.clip };
+  }
+
+  setClip(patch: Partial<ClipState>): void {
+    this.clip = { ...this.clip, ...patch };
+    if (patch.position !== undefined) this.clip.position = THREE.MathUtils.clamp(this.clip.position, 0, 1);
+    this.updateClipPlane();
+    this.needsRender = true;
+  }
+
+  private ensureClipHelper() {
+    if (this.clipHelper) return this.clipHelper;
+    const group = new THREE.Group();
+    group.userData.slInternal = true;
+    const fill = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
+        color: this.theme.selection,
+        transparent: true,
+        opacity: 0.1,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    fill.userData.slInternal = true;
+    fill.raycast = () => {};
+    const pts = new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]);
+    const frameGeo = new THREE.BufferGeometry();
+    frameGeo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+    const frame = new THREE.LineLoop(frameGeo, new THREE.LineBasicMaterial({ color: this.theme.selection, transparent: true, opacity: 0.75 }));
+    frame.userData.slInternal = true;
+    frame.raycast = () => {};
+    group.add(fill, frame);
+    group.visible = false;
+    this.scene.add(group);
+    this.clipHelper = { group, fill, frame };
+    return this.clipHelper;
+  }
+
+  private updateClipPlane(): void {
+    if (!this.clip.enabled || !this.model) {
+      this.renderer.clippingPlanes = [];
+      if (this.clipHelper) this.clipHelper.group.visible = false;
+      this.auxPending = true;
+      return;
+    }
+    const box = boxOf(this.model);
+    if (box.isEmpty()) {
+      this.renderer.clippingPlanes = [];
+      if (this.clipHelper) this.clipHelper.group.visible = false;
+      return;
+    }
+    const axis = this.clip.axis;
+    const minVal = box.min[axis];
+    const maxVal = box.max[axis];
+    const span = Math.max(maxVal - minVal, 1e-4);
+    const margin = Math.max(span * 0.02, 1e-4);
+    const coord = THREE.MathUtils.lerp(minVal - margin, maxVal + margin, this.clip.position);
+    const sign = this.clip.flip ? 1 : -1;
+    const normal = this.clipPlane.normal.set(axis === 'x' ? sign : 0, axis === 'y' ? sign : 0, axis === 'z' ? sign : 0);
+    const point = box.getCenter(new THREE.Vector3());
+    point[axis] = coord;
+    this.clipPlane.constant = -normal.dot(point);
+    this.renderer.clippingPlanes = [this.clipPlane];
+
+    const helper = this.ensureClipHelper();
+    helper.group.visible = this.clip.showPlane;
+    if (this.clip.showPlane) {
+      const size = box.getSize(new THREE.Vector3());
+      const eps = Math.max(this.radius * 0.001, 1e-4);
+      helper.group.position.copy(point).addScaledVector(normal, eps);
+      if (axis === 'x') {
+        helper.group.rotation.set(0, Math.PI / 2, 0);
+        helper.group.scale.set(Math.max(size.z * 1.15, 1e-3), Math.max(size.y * 1.15, 1e-3), 1);
+      } else if (axis === 'y') {
+        helper.group.rotation.set(-Math.PI / 2, 0, 0);
+        helper.group.scale.set(Math.max(size.x * 1.15, 1e-3), Math.max(size.z * 1.15, 1e-3), 1);
+      } else {
+        helper.group.rotation.set(0, 0, 0);
+        helper.group.scale.set(Math.max(size.x * 1.15, 1e-3), Math.max(size.y * 1.15, 1e-3), 1);
+      }
+    }
+    this.auxPending = true;
   }
 
   /** 实时修改已指定的材质（材质编辑器拖滑块时调用） */
@@ -1537,6 +1730,32 @@ export class Viewer {
     this.events.emit('tree', null);
   }
 
+  getVisibilitySnapshot(): Map<number, boolean> {
+    const snap = new Map<number, boolean>();
+    if (!this.model) return snap;
+    const visit = (o: THREE.Object3D) => {
+      if (isInternal(o)) return;
+      snap.set(o.id, o.visible);
+      for (const c of o.children) visit(c);
+    };
+    visit(this.model);
+    return snap;
+  }
+
+  applyVisibilitySnapshot(snap: Map<number, boolean>): void {
+    if (!this.model) return;
+    const visit = (o: THREE.Object3D) => {
+      if (isInternal(o)) return;
+      const v = snap.get(o.id);
+      if (v !== undefined) o.visible = v;
+      for (const c of o.children) visit(c);
+    };
+    visit(this.model);
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tree', null);
+  }
+
   private setAllVisible(visible: boolean): void {
     if (!this.model) return;
     const visit = (o: THREE.Object3D) => {
@@ -1713,19 +1932,37 @@ export class Viewer {
 
   /**
    * 当前看到的模型导出成 GLB（展示页面用）：只要看得见的零件，用文件本身 / 指定的材质，
-   * 保留当前的爆炸 / 平铺位置。外面套一层和视口一样的上方向旋转，所以 getCameraState() 的相机坐标可以直接用。
+   * 保留当前的爆炸 / 平铺位置（传入 resetExplode 时会导出未爆炸装配体，配合配置中的 initialExplode 实现可还原拆解）。
    */
-  async exportGlb(): Promise<ArrayBuffer> {
+  async exportGlb(options?: { resetExplode?: boolean; quality?: ExportQuality }): Promise<ArrayBuffer> {
     if (!this.model || !this.info) throw new Error('no model');
     const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
+    const restoreExplode = options?.resetExplode && this.explodeFactor > 0 ? this.explodeFactor : null;
+    if (restoreExplode !== null) {
+      this.explode.apply(this.model, this.explodeMode, 0, this.wrapper.quaternion);
+    }
+    const owned: THREE.BufferGeometry[] = [];
+    const cache = new Map<string, THREE.BufferGeometry>();
+    const quality = options?.quality;
     const root = new THREE.Group();
-    root.name = this.info.name;
-    root.quaternion.copy(this.wrapper.quaternion);
-    root.add(cloneForExport(this.model));
-    root.updateMatrixWorld(true);
-    const out = await new GLTFExporter().parseAsync(root, { binary: true, onlyVisible: true });
-    if (!(out instanceof ArrayBuffer)) throw new Error('GLB export failed');
-    return out;
+    try {
+      root.name = this.info.name;
+      root.quaternion.copy(this.wrapper.quaternion);
+      root.add(cloneForExport(this.model, quality ? { quality, cache, owned } : undefined));
+      root.updateMatrixWorld(true);
+    } finally {
+      if (restoreExplode !== null) {
+        this.explode.apply(this.model, this.explodeMode, restoreExplode, this.wrapper.quaternion);
+      }
+    }
+    const maxTextureSize = quality === 'compact' ? 512 : quality === 'balanced' ? 1024 : quality === 'high' ? 2048 : Infinity;
+    try {
+      const out = await new GLTFExporter().parseAsync(root, { binary: true, onlyVisible: true, maxTextureSize });
+      if (!(out instanceof ArrayBuffer)) throw new Error('GLB export failed');
+      return out;
+    } finally {
+      for (const g of owned) g.dispose();
+    }
   }
 
   /**
@@ -1997,6 +2234,8 @@ export class Viewer {
     r.toneMappingExposure = this.renderer.toneMappingExposure;
     r.shadowMap.enabled = this.renderer.shadowMap.enabled;
     r.shadowMap.type = this.renderer.shadowMap.type;
+    r.localClippingEnabled = true;
+    r.clippingPlanes = this.renderer.clippingPlanes;
     const paper = this.displayMode === 'illustration' && this.renderMode === 'raster';
     r.setClearColor(paper ? PAPER : 0x000000, paper && !transparent ? 1 : 0);
     // 头灯临时挂到这个视图的相机上，光照不跟着主视口变
@@ -2343,6 +2582,14 @@ export class Viewer {
     this.viewCube?.dispose();
     this.outline?.dispose();
     this.quick.dispose();
+    if (this.clipHelper) {
+      this.scene.remove(this.clipHelper.group);
+      this.clipHelper.fill.geometry.dispose();
+      (this.clipHelper.fill.material as THREE.Material).dispose();
+      this.clipHelper.frame.geometry.dispose();
+      (this.clipHelper.frame.material as THREE.Material).dispose();
+      this.clipHelper = null;
+    }
     this.setAuxViews(null);
     this.controls.dispose();
     Object.values(this.mats).forEach((m: THREE.Material) => m.dispose());

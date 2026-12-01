@@ -140,13 +140,20 @@ function materialFolderPatterns(home: string, docs: string): { app: string; kind
   return [{ app: 'Blender', kind: 'assets', pattern: `${docs}/Blender/Assets` }];
 }
 
-/** 展开带 * 的路径：逐级列目录，按段匹配（不区分大小写） */
+/** 展开带 * 的路径：固定段直接拼接，只有含 * 的段才列目录匹配（不区分大小写） */
 async function expandPattern(pattern: string): Promise<string[]> {
   const sep = pattern.includes('\\') ? '\\' : '/';
   const parts = pattern.split(sep);
   let current = [parts[0] === '' ? sep : `${parts[0]}${sep}`];
+  const joinDir = (dir: string, seg: string) => (dir.endsWith(sep) ? `${dir}${seg}` : `${dir}${sep}${seg}`);
+  let hadWildcard = false;
   for (const part of parts.slice(1)) {
     if (!part) continue;
+    if (!part.includes('*')) {
+      current = current.map((dir) => joinDir(dir, part));
+      continue;
+    }
+    hadWildcard = true;
     const re = new RegExp(`^${part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i');
     const next: string[] = [];
     for (const dir of current) {
@@ -156,10 +163,22 @@ async function expandPattern(pattern: string): Promise<string[]> {
       } catch {
         continue;
       }
-      for (const e of entries) if (e.isDirectory && re.test(e.name)) next.push(dir.endsWith(sep) ? `${dir}${e.name}` : `${dir}${sep}${e.name}`);
+      for (const e of entries) if (e.isDirectory && re.test(e.name)) next.push(joinDir(dir, e.name));
     }
     current = next.slice(0, 20);
     if (!current.length) break;
+  }
+  if (!hadWildcard || !parts[parts.length - 1]?.includes('*')) {
+    const existing: string[] = [];
+    for (const dir of current) {
+      try {
+        await readDir(dir);
+        existing.push(dir);
+      } catch {
+        /* 目录不存在或无权限 */
+      }
+    }
+    return existing;
   }
   return current;
 }

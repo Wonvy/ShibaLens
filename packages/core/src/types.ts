@@ -43,6 +43,20 @@ export type StandardView = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom
 export type Projection = 'perspective' | 'orthographic';
 export type UpAxis = 'Y' | 'Z';
 export type LengthUnit = 'mm' | 'cm' | 'm' | 'inch' | 'unknown';
+export type ClipAxis = 'x' | 'y' | 'z';
+
+/** 导出 HTML/GLB 时的模型压缩质量档位 */
+export type ExportQuality = 'compact' | 'balanced' | 'high';
+
+/** 剖切面状态 */
+export interface ClipState {
+  enabled: boolean;
+  axis: ClipAxis;
+  /** 0..1 沿模型包围盒范围的位置 */
+  position: number;
+  flip: boolean;
+  showPlane: boolean;
+}
 
 /** 3D 视口里和主题相关的颜色（UI 主题切换时传进来） */
 export interface ViewerTheme {
@@ -229,6 +243,8 @@ export interface ViewerEventMap {
   parts: null;
   /** 相机动了（拖动、缩放、切换视图、动画过程中每帧触发） */
   camera: null;
+  /** 投影方式变化 */
+  projection: Projection;
 }
 
 /** 相机状态（画面同步用）：世界坐标下的相机位置和观察目标 */
@@ -243,7 +259,7 @@ export interface CameraState {
 
 // ───────────────────────── 材质与渲染 ─────────────────────────
 
-export type MaterialCategory = 'metal' | 'plastic' | 'glass' | 'paint' | 'other' | 'custom' | 'library';
+export type MaterialCategory = 'metal' | 'plastic' | 'glass' | 'paint' | 'wood' | 'other' | 'custom' | 'library';
 
 /** 指向材质库里的一张贴图（不保存图片本身，用到时再读） */
 export interface MaterialTextureRef {
@@ -257,7 +273,21 @@ export type MaterialTextureSlot = 'color' | 'normal' | 'roughness' | 'metalness'
 
 /** 读取贴图：由 UI 提供（网页 / 桌面版读取文件的方式不同） */
 export type TextureResolver = (ref: MaterialTextureRef) => Promise<Blob | null>;
-export type MaterialPattern = 'none' | 'brushed' | 'wood' | 'carbon';
+export type WoodPattern =
+  | 'wood'
+  | 'wood-oak'
+  | 'wood-walnut'
+  | 'wood-cherry'
+  | 'wood-maple'
+  | 'wood-ash'
+  | 'wood-pine'
+  | 'wood-teak'
+  | 'wood-mahogany'
+  | 'wood-ebony'
+  | 'wood-smoked-oak'
+  | 'wood-plywood'
+  | 'wood-bamboo';
+export type MaterialPattern = 'none' | 'brushed' | 'carbon' | WoodPattern;
 
 /** 可序列化的材质定义（材质库、导入导出都用它） */
 export interface MaterialDef {

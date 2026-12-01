@@ -1,11 +1,11 @@
-export { Viewer, DEFAULT_VIEWER_THEME, DEFAULT_RENDER_SETTINGS, DEFAULT_ILLUSTRATION, DEFAULT_NAVIGATION } from './Viewer';
+export { Viewer, DEFAULT_CLIP, DEFAULT_VIEWER_THEME, DEFAULT_RENDER_SETTINGS, DEFAULT_ILLUSTRATION, DEFAULT_NAVIGATION } from './Viewer';
 export type { ViewCube, ViewCubeColors, ViewCubeLabels } from './viewcube';
 export { optimizeLineArt } from './lineart';
 export type { LineArt, LineArtOptimizeOptions, LineArtPath, LineArtView, LineKind } from './lineart';
-export { PRESET_MATERIALS, clearLibraryTextureCache, hasTextures } from './materials';
+export { PRESET_MATERIALS, WOOD_PATTERNS, clearLibraryTextureCache, hasTextures, isWoodPattern } from './materials';
 export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';
-export { normalizeModel, isPart, isInternal } from './model';
+export { normalizeModel, isPart, isInternal, optimizeGeometryForExport } from './model';
 export { circleFrom3 } from './measure';
 export { groupCode } from './parts';
 export type * from './types';

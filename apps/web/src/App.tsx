@@ -11,6 +11,7 @@ import {
   isolateSelected,
   MATERIAL_MIME,
   previewMaterialTarget,
+  redo,
   refreshRecent,
   runViewCommand,
   mountViewer,
@@ -25,10 +26,13 @@ import {
   togglePanel,
   togglePartsMode,
   toggleProjection,
+  undo,
 } from './actions';
 import { AccessGate } from './components/AccessGate';
+import { ClipPanel } from './components/ClipPanel';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
+import { ExportPageDialog } from './components/ExportPageDialog';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
 import { PartsPanel } from './components/PartsPanel';
@@ -70,6 +74,17 @@ function useShortcuts() {
         void pickAndOpen();
         return;
       }
+      if (mod && e.key.toLowerCase() === 'z' && getState().model) {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'y' && getState().model) {
+        e.preventDefault();
+        redo();
+        return;
+      }
       if (mod || e.altKey || !getState().model) return;
       const key = e.key.toLowerCase();
       const n = Number(e.key);
@@ -77,6 +92,7 @@ function useShortcuts() {
       if (!drawing && n >= 1 && n <= DISPLAY_MODES.length) return setDisplayMode(DISPLAY_MODES[n - 1]);
       if (key === 'f') return fitAll();
       if (key === 'e' && !drawing) return togglePanel('explode');
+      if (key === 'c' && !drawing) return togglePanel('clip');
       if (key === 'l' && !drawing) return togglePartsMode();
       if (key === 'm') return togglePanel('measure');
       if (key === 'p') return toggleProjection();
@@ -95,7 +111,7 @@ function useShortcuts() {
  * 四视图的可用区域：避开顶栏、左右面板和底部状态栏（面板是浮在视口上的，四视图不应该被挡住）。
  * 结果写成 CSS 变量，四个格子的位置在 styles.css 里用 calc 算。
  */
-function useQuadInsets(active: boolean, left: false | number, info: boolean): CSSProperties | undefined {
+function useQuadInsets(active: boolean, left: false | number, right: false | number): CSSProperties | undefined {
   const [top, setTop] = useState(70);
   const [narrow, setNarrow] = useState(() => window.innerWidth < 760);
   useEffect(() => {
@@ -119,7 +135,7 @@ function useQuadInsets(active: boolean, left: false | number, info: boolean): CS
   return {
     ['--qa-top' as string]: `${top}px`,
     ['--qa-left' as string]: `${side(left)}px`,
-    ['--qa-right' as string]: `${side(info && 300)}px`,
+    ['--qa-right' as string]: `${side(right)}px`,
     ['--qa-bottom' as string]: narrow ? '48px' : '52px',
   };
 }
@@ -178,8 +194,13 @@ export function App() {
   const quad = layout === 'quad' && !!model && !model.flat;
   const loading = useStore((s) => s.loading);
   const panels = useStore((s) => s.panels);
+  const panelWidths = useStore((s) => s.panelWidths);
   const shareAuth = useStore((s) => s.shareAuth);
-  const quadInsets = useQuadInsets(quad, panels.parts ? 320 : panels.tree && 288, panels.info);
+  const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
+  const appStyle: CSSProperties = {
+    ...quadInsets,
+    ['--right-panel-w' as string]: `${panelWidths.right}px`,
+  };
   const dragging = useFileDrop();
   useShortcuts();
 
@@ -204,7 +225,7 @@ export function App() {
   }, []);
 
   return (
-    <div className={cls('app', quad && 'quad')} style={quadInsets}>
+    <div className={cls('app', quad && 'quad')} style={appStyle}>
       <div
         className="viewport"
         ref={viewportRef}
@@ -239,6 +260,7 @@ export function App() {
       {model && panels.parts && !model.flat && <PartsPanel />}
       {model && panels.info && <RightPanel />}
       {model && panels.explode && !model.flat && <ExplodePanel />}
+      {model && panels.clip && !model.flat && <ClipPanel />}
       {model && panels.measure && <MeasurePanel />}
       {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
       {!model && !loading && <EmptyState />}
@@ -247,6 +269,7 @@ export function App() {
       {dragging && <DropOverlay />}
       <SettingsDialog />
       <ShareDialog />
+      <ExportPageDialog />
       {shareAuth === 'required' && <AccessGate />}
       <Toasts />
     </div>

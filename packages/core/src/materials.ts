@@ -1,5 +1,24 @@
 import * as THREE from 'three';
-import type { MaterialDef, MaterialPattern, MaterialTextureRef, MaterialTextureSlot, TextureResolver } from './types';
+import type { MaterialDef, MaterialPattern, MaterialTextureRef, MaterialTextureSlot, TextureResolver, WoodPattern } from './types';
+
+export const WOOD_PATTERNS: { pattern: WoodPattern; nameKey: string }[] = [
+  { pattern: 'wood-oak', nameKey: 'mat.woodOak' },
+  { pattern: 'wood-walnut', nameKey: 'mat.woodWalnut' },
+  { pattern: 'wood-cherry', nameKey: 'mat.woodCherry' },
+  { pattern: 'wood-maple', nameKey: 'mat.woodMaple' },
+  { pattern: 'wood-ash', nameKey: 'mat.woodAsh' },
+  { pattern: 'wood-pine', nameKey: 'mat.woodPine' },
+  { pattern: 'wood-teak', nameKey: 'mat.woodTeak' },
+  { pattern: 'wood-mahogany', nameKey: 'mat.woodMahogany' },
+  { pattern: 'wood-ebony', nameKey: 'mat.woodEbony' },
+  { pattern: 'wood-smoked-oak', nameKey: 'mat.woodSmokedOak' },
+  { pattern: 'wood-plywood', nameKey: 'mat.woodPlywood' },
+  { pattern: 'wood-bamboo', nameKey: 'mat.woodBamboo' },
+];
+
+export function isWoodPattern(pattern?: MaterialPattern): pattern is WoodPattern {
+  return !!pattern && (pattern === 'wood' || pattern.startsWith('wood-'));
+}
 
 /**
  * 材质库：预设材质 + 由 MaterialDef 生成 MeshPhysicalMaterial。
@@ -35,9 +54,21 @@ export const PRESET_MATERIALS: MaterialDef[] = [
   { id: 'car-paint-blue', nameKey: 'mat.carPaintBlue', category: 'paint', color: '#163f9c', metalness: 0.55, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.03 },
   { id: 'pearl-white', nameKey: 'mat.pearlWhite', category: 'paint', color: '#f4f1ea', metalness: 0.1, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, iridescence: 0.6 },
   { id: 'matte-paint', nameKey: 'mat.mattePaint', category: 'paint', color: '#4a5c4b', metalness: 0, roughness: 0.62 },
+  // 木材
+  { id: 'wood-oak', nameKey: 'mat.woodOak', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.58, clearcoat: 0.15, clearcoatRoughness: 0.35, pattern: 'wood-oak' },
+  { id: 'wood-walnut', nameKey: 'mat.woodWalnut', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.45, clearcoat: 0.28, clearcoatRoughness: 0.25, pattern: 'wood-walnut' },
+  { id: 'wood-cherry', nameKey: 'mat.woodCherry', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.42, clearcoat: 0.32, clearcoatRoughness: 0.22, pattern: 'wood-cherry' },
+  { id: 'wood-maple', nameKey: 'mat.woodMaple', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.46, clearcoat: 0.22, clearcoatRoughness: 0.28, pattern: 'wood-maple' },
+  { id: 'wood-ash', nameKey: 'mat.woodAsh', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.56, clearcoat: 0.16, clearcoatRoughness: 0.35, pattern: 'wood-ash' },
+  { id: 'wood-pine', nameKey: 'mat.woodPine', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.65, clearcoat: 0.08, clearcoatRoughness: 0.42, pattern: 'wood-pine' },
+  { id: 'wood-teak', nameKey: 'mat.woodTeak', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.48, clearcoat: 0.25, clearcoatRoughness: 0.28, pattern: 'wood-teak' },
+  { id: 'wood-mahogany', nameKey: 'mat.woodMahogany', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.32, clearcoat: 0.65, clearcoatRoughness: 0.12, pattern: 'wood-mahogany' },
+  { id: 'wood-ebony', nameKey: 'mat.woodEbony', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.34, clearcoat: 0.45, clearcoatRoughness: 0.16, pattern: 'wood-ebony' },
+  { id: 'wood-smoked-oak', nameKey: 'mat.woodSmokedOak', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.62, clearcoat: 0.1, clearcoatRoughness: 0.4, pattern: 'wood-smoked-oak' },
+  { id: 'wood-plywood', nameKey: 'mat.woodPlywood', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.72, clearcoat: 0.05, clearcoatRoughness: 0.45, pattern: 'wood-plywood' },
+  { id: 'wood-bamboo', nameKey: 'mat.woodBamboo', category: 'wood', color: '#ffffff', metalness: 0, roughness: 0.44, clearcoat: 0.28, clearcoatRoughness: 0.25, pattern: 'wood-bamboo' },
   // 其他
   { id: 'ceramic', nameKey: 'mat.ceramic', category: 'other', color: '#f6f4ef', metalness: 0, roughness: 0.08, clearcoat: 1, clearcoatRoughness: 0.02 },
-  { id: 'wood', nameKey: 'mat.wood', category: 'other', color: '#ffffff', metalness: 0, roughness: 0.55, clearcoat: 0.25, clearcoatRoughness: 0.3, pattern: 'wood' },
   { id: 'carbon-fiber', nameKey: 'mat.carbonFiber', category: 'other', color: '#ffffff', metalness: 0.3, roughness: 0.35, clearcoat: 1, clearcoatRoughness: 0.04, pattern: 'carbon' },
   { id: 'fabric', nameKey: 'mat.fabric', category: 'other', color: '#56698a', metalness: 0, roughness: 0.95, sheen: 1, sheenColor: '#b8c6e0' },
   { id: 'emissive', nameKey: 'mat.emissive', category: 'other', color: '#ffffff', metalness: 0, roughness: 0.5, emissive: '#ffd27a', emissiveIntensity: 3 },
@@ -57,6 +88,413 @@ function canvasTexture(size: number, draw: (ctx: CanvasRenderingContext2D, size:
   tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.anisotropy = 8;
   return tex;
+}
+
+function canvasFromData(size: number, data: Uint8ClampedArray, srgb: boolean): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  img.data.set(data);
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/** 整数格点确定性哈希（用于可无缝平铺的周期性噪声） */
+function hash2(ix: number, iy: number, seed: number): number {
+  let h = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+  h = (h ^ (h >>> 13)) | 0;
+  h = Math.imul(h, 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/** 周期性 2D 值噪声，u,v 在 [0,1) 范围内首尾无缝连接 */
+function tileNoise2D(u: number, v: number, px: number, py: number, seed: number): number {
+  const x = u * px;
+  const y = v * py;
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const ix0 = ((x0 % px) + px) % px;
+  const iy0 = ((y0 % py) + py) % py;
+  const ix1 = (ix0 + 1) % px;
+  const iy1 = (iy0 + 1) % py;
+  const n00 = hash2(ix0, iy0, seed);
+  const n10 = hash2(ix1, iy0, seed);
+  const n01 = hash2(ix0, iy1, seed);
+  const n11 = hash2(ix1, iy1, seed);
+  const nx0 = n00 + (n10 - n00) * sx;
+  const nx1 = n01 + (n11 - n01) * sx;
+  return nx0 + (nx1 - nx0) * sy;
+}
+
+type Rgb = readonly [number, number, number];
+
+interface WoodSpec {
+  base: Rgb;
+  dark: Rgb;
+  pore: Rgb;
+  ringFreq: number;
+  ringPower: number;
+  warpAmp: number;
+  warpFreqX: number;
+  warpFreqY: number;
+  fiberAmp: number;
+  poreStrength: number;
+  streakAmp: number;
+  rayStrength: number;
+  knots: number;
+  roughBase: number;
+  roughVar: number;
+  seed: number;
+}
+
+const WOOD_SPECS: Record<Exclude<WoodPattern, 'wood-bamboo'>, WoodSpec> = {
+  wood: {
+    base: [204, 165, 114],
+    dark: [132, 90, 48],
+    pore: [88, 56, 28],
+    ringFreq: 8,
+    ringPower: 2.0,
+    warpAmp: 0.42,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.16,
+    poreStrength: 0.25,
+    streakAmp: 0.12,
+    rayStrength: 0.08,
+    knots: 2,
+    roughBase: 0.86,
+    roughVar: 0.16,
+    seed: 11,
+  },
+  'wood-oak': {
+    base: [214, 184, 142],
+    dark: [152, 114, 70],
+    pore: [102, 72, 40],
+    ringFreq: 8,
+    ringPower: 2.1,
+    warpAmp: 0.4,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.18,
+    poreStrength: 0.42,
+    streakAmp: 0.1,
+    rayStrength: 0.16,
+    knots: 1,
+    roughBase: 0.88,
+    roughVar: 0.16,
+    seed: 101,
+  },
+  'wood-walnut': {
+    base: [116, 79, 54],
+    dark: [54, 32, 20],
+    pore: [34, 19, 12],
+    ringFreq: 7,
+    ringPower: 1.9,
+    warpAmp: 0.52,
+    warpFreqX: 4,
+    warpFreqY: 2,
+    fiberAmp: 0.15,
+    poreStrength: 0.3,
+    streakAmp: 0.25,
+    rayStrength: 0,
+    knots: 1,
+    roughBase: 0.84,
+    roughVar: 0.2,
+    seed: 202,
+  },
+  'wood-cherry': {
+    base: [188, 108, 68],
+    dark: [124, 58, 32],
+    pore: [86, 38, 20],
+    ringFreq: 10,
+    ringPower: 2.0,
+    warpAmp: 0.34,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.12,
+    poreStrength: 0.16,
+    streakAmp: 0.14,
+    rayStrength: 0,
+    knots: 0,
+    roughBase: 0.82,
+    roughVar: 0.16,
+    seed: 303,
+  },
+  'wood-maple': {
+    base: [232, 213, 182],
+    dark: [198, 171, 132],
+    pore: [172, 144, 106],
+    ringFreq: 9,
+    ringPower: 1.7,
+    warpAmp: 0.38,
+    warpFreqX: 4,
+    warpFreqY: 3,
+    fiberAmp: 0.12,
+    poreStrength: 0.12,
+    streakAmp: 0.08,
+    rayStrength: 0.05,
+    knots: 0,
+    roughBase: 0.83,
+    roughVar: 0.14,
+    seed: 404,
+  },
+  'wood-ash': {
+    base: [224, 209, 180],
+    dark: [150, 120, 82],
+    pore: [116, 90, 58],
+    ringFreq: 7,
+    ringPower: 2.6,
+    warpAmp: 0.48,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.18,
+    poreStrength: 0.38,
+    streakAmp: 0.12,
+    rayStrength: 0.04,
+    knots: 1,
+    roughBase: 0.88,
+    roughVar: 0.18,
+    seed: 505,
+  },
+  'wood-pine': {
+    base: [224, 192, 130],
+    dark: [176, 126, 64],
+    pore: [120, 76, 34],
+    ringFreq: 6,
+    ringPower: 2.3,
+    warpAmp: 0.46,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.16,
+    poreStrength: 0.14,
+    streakAmp: 0.1,
+    rayStrength: 0,
+    knots: 3,
+    roughBase: 0.9,
+    roughVar: 0.18,
+    seed: 606,
+  },
+  'wood-teak': {
+    base: [162, 110, 60],
+    dark: [96, 60, 30],
+    pore: [56, 34, 16],
+    ringFreq: 11,
+    ringPower: 2.1,
+    warpAmp: 0.22,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.15,
+    poreStrength: 0.28,
+    streakAmp: 0.22,
+    rayStrength: 0,
+    knots: 0,
+    roughBase: 0.82,
+    roughVar: 0.18,
+    seed: 707,
+  },
+  'wood-mahogany': {
+    base: [128, 50, 36],
+    dark: [72, 24, 16],
+    pore: [48, 14, 10],
+    ringFreq: 11,
+    ringPower: 1.8,
+    warpAmp: 0.2,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.14,
+    poreStrength: 0.32,
+    streakAmp: 0.2,
+    rayStrength: 0,
+    knots: 0,
+    roughBase: 0.78,
+    roughVar: 0.16,
+    seed: 808,
+  },
+  'wood-ebony': {
+    base: [42, 36, 34],
+    dark: [18, 15, 14],
+    pore: [78, 58, 46],
+    ringFreq: 12,
+    ringPower: 2.0,
+    warpAmp: 0.18,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.15,
+    poreStrength: 0.24,
+    streakAmp: 0.26,
+    rayStrength: 0,
+    knots: 0,
+    roughBase: 0.8,
+    roughVar: 0.2,
+    seed: 909,
+  },
+  'wood-smoked-oak': {
+    base: [112, 99, 88],
+    dark: [66, 57, 49],
+    pore: [42, 36, 31],
+    ringFreq: 8,
+    ringPower: 2.1,
+    warpAmp: 0.4,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.18,
+    poreStrength: 0.42,
+    streakAmp: 0.12,
+    rayStrength: 0.16,
+    knots: 1,
+    roughBase: 0.9,
+    roughVar: 0.16,
+    seed: 1010,
+  },
+  'wood-plywood': {
+    base: [222, 201, 164],
+    dark: [190, 162, 120],
+    pore: [165, 138, 100],
+    ringFreq: 4,
+    ringPower: 1.8,
+    warpAmp: 0.82,
+    warpFreqX: 3,
+    warpFreqY: 2,
+    fiberAmp: 0.16,
+    poreStrength: 0.12,
+    streakAmp: 0.14,
+    rayStrength: 0,
+    knots: 2,
+    roughBase: 0.94,
+    roughVar: 0.12,
+    seed: 1111,
+  },
+};
+
+function generateWoodMaps(spec: WoodSpec): { map: THREE.Texture; roughnessMap: THREE.Texture } {
+  const n = 512;
+  const r = rng(spec.seed);
+  const knots = Array.from({ length: spec.knots }, () => [r(), r(), 0.04 + r() * 0.045] as const);
+  const colorData = new Uint8ClampedArray(n * n * 4);
+  const roughData = new Uint8ClampedArray(n * n * 4);
+  const twoPi = Math.PI * 2;
+
+  for (let y = 0; y < n; y++) {
+    const v = y / n;
+    for (let x = 0; x < n; x++) {
+      const u = x / n;
+      const warp1 = tileNoise2D(u, v, spec.warpFreqX, spec.warpFreqY, spec.seed) * 2 - 1;
+      const warp2 = tileNoise2D(u, v, spec.warpFreqX * 2, spec.warpFreqY * 2, spec.seed + 17) * 2 - 1;
+      const warp = warp1 * 0.72 + warp2 * 0.28;
+
+      let knotPull = 0;
+      let knotDark = 0;
+      for (let k = 0; k < knots.length; k++) {
+        const [ku, kv, kr] = knots[k];
+        let dx = Math.abs(u - ku);
+        if (dx > 0.5) dx = 1 - dx;
+        let dy = Math.abs(v - kv);
+        if (dy > 0.5) dy = 1 - dy;
+        const dist = Math.hypot(dx, dy * 0.35);
+        knotPull += (kr * 1.4) / (dist + 0.045);
+        if (dist < kr * 0.7) knotDark = Math.max(knotDark, (1 - dist / (kr * 0.7)) * 0.55);
+      }
+
+      const phase = (u * spec.ringFreq + warp * spec.warpAmp + knotPull) * twoPi;
+      const ring = Math.pow(0.5 + 0.5 * Math.sin(phase), spec.ringPower);
+      const fiber = tileNoise2D(u, v, 72, 8, spec.seed + 31) - 0.5;
+      const poreNoise = tileNoise2D(u, v, 96, 12, spec.seed + 53);
+      const pore = poreNoise > 0.76 ? ((poreNoise - 0.76) / 0.24) * spec.poreStrength : 0;
+      const streak = (tileNoise2D(u, v, 10, 2, spec.seed + 71) - 0.5) * spec.streakAmp;
+      const ray = spec.rayStrength > 0 ? Math.max(0, (tileNoise2D(u, v, 16, 72, spec.seed + 97) - 0.72) / 0.28) * spec.rayStrength : 0;
+
+      const t = Math.min(1, Math.max(0, ring * 0.78 + fiber * spec.fiberAmp + streak));
+      const pMix = Math.min(1, Math.max(0, pore + ray * 0.55 + knotDark));
+      const r0 = spec.base[0] + (spec.dark[0] - spec.base[0]) * t;
+      const g0 = spec.base[1] + (spec.dark[1] - spec.base[1]) * t;
+      const b0 = spec.base[2] + (spec.dark[2] - spec.base[2]) * t;
+
+      const i = (y * n + x) * 4;
+      colorData[i] = r0 + (spec.pore[0] - r0) * pMix;
+      colorData[i + 1] = g0 + (spec.pore[1] - g0) * pMix;
+      colorData[i + 2] = b0 + (spec.pore[2] - b0) * pMix;
+      colorData[i + 3] = 255;
+
+      const rough = Math.min(1, Math.max(0.2, spec.roughBase - ring * spec.roughVar + pore * 0.14 - ray * 0.06));
+      const rv = Math.round(rough * 255);
+      roughData[i] = rv;
+      roughData[i + 1] = rv;
+      roughData[i + 2] = rv;
+      roughData[i + 3] = 255;
+    }
+  }
+
+  // 只做颜色和粗糙度纹理：凹凸贴图在光线追踪里会产生大量噪点
+  return { map: canvasFromData(n, colorData, true), roughnessMap: canvasFromData(n, roughData, false) };
+}
+
+function generateBambooMaps(): { map: THREE.Texture; roughnessMap: THREE.Texture } {
+  const n = 512;
+  const strips = 8;
+  const colorData = new Uint8ClampedArray(n * n * 4);
+  const roughData = new Uint8ClampedArray(n * n * 4);
+  const seamRgb: Rgb = [156, 122, 70];
+  const nodeRgb: Rgb = [140, 107, 54];
+
+  for (let y = 0; y < n; y++) {
+    const v = y / n;
+    for (let x = 0; x < n; x++) {
+      const u = x / n;
+      const stripIdx = Math.floor(u * strips) % strips;
+      const su = u * strips - Math.floor(u * strips);
+      const stripTint = (hash2(stripIdx, 0, 401) - 0.5) * 26;
+      const fiber = tileNoise2D(u, v, 128, 10, 409) - 0.5;
+      const fleck = tileNoise2D(u, v, 160, 24, 419);
+
+      // 每条竹片交错分布竹节
+      const nodeOffset = hash2(stripIdx, 3, 431);
+      const nv = ((v * 2 + nodeOffset) % 1 + 1) % 1;
+      const nodeDist = Math.min(nv, 1 - nv);
+      const nodeRing = nodeDist < 0.024 ? (1 - nodeDist / 0.024) * 0.72 : 0;
+
+      const seam = su < 0.024 || su > 0.976 ? 0.82 : 0;
+      const fleckMix = fleck > 0.74 ? ((fleck - 0.74) / 0.26) * 0.28 : 0;
+
+      let r = 214 + stripTint + fiber * 22;
+      let g = 183 + stripTint * 0.85 + fiber * 18;
+      let b = 121 + stripTint * 0.55 + fiber * 14;
+
+      const nMix = Math.min(1, nodeRing + fleckMix);
+      r += (nodeRgb[0] - r) * nMix;
+      g += (nodeRgb[1] - g) * nMix;
+      b += (nodeRgb[2] - b) * nMix;
+
+      if (seam > 0) {
+        r += (seamRgb[0] - r) * seam;
+        g += (seamRgb[1] - g) * seam;
+        b += (seamRgb[2] - b) * seam;
+      }
+
+      const i = (y * n + x) * 4;
+      colorData[i] = r;
+      colorData[i + 1] = g;
+      colorData[i + 2] = b;
+      colorData[i + 3] = 255;
+
+      const rough = Math.min(1, Math.max(0.25, 0.82 + seam * 0.14 + nodeRing * 0.1 - fiber * 0.08));
+      const rv = Math.round(rough * 255);
+      roughData[i] = rv;
+      roughData[i + 1] = rv;
+      roughData[i + 2] = rv;
+      roughData[i + 3] = 255;
+    }
+  }
+
+  return { map: canvasFromData(n, colorData, true), roughnessMap: canvasFromData(n, roughData, false) };
 }
 
 /** 可复现的伪随机数，纹理每次生成都一样 */
@@ -96,35 +534,10 @@ function patternMaps(pattern: MaterialPattern) {
     );
     // 只做粗糙度纹理：凹凸贴图在光线追踪里会产生大量噪点
     maps = { roughnessMap: tex };
-  } else if (pattern === 'wood') {
-    // 木纹：年轮 + 细纹理
-    const r = rng(11);
-    const knots = Array.from({ length: 4 }, () => [r() * 512, r() * 512, 20 + r() * 40]);
-    maps.map = canvasTexture(
-      512,
-      (ctx, n) => {
-        const img = ctx.createImageData(n, n);
-        for (let y = 0; y < n; y++) {
-          for (let x = 0; x < n; x++) {
-            let d = x * 0.9 + Math.sin(y * 0.018) * 18 + Math.sin(y * 0.061 + x * 0.01) * 6;
-            for (const [kx, ky, kr] of knots) {
-              const dist = Math.hypot(x - kx, (y - ky) * 0.35);
-              d += (kr * 30) / (dist + 30);
-            }
-            const ring = 0.5 + 0.5 * Math.sin(d * 0.21);
-            const grain = 0.5 + 0.5 * Math.sin(x * 2.7 + Math.sin(y * 0.3) * 2);
-            const t = Math.pow(ring, 2.2) * 0.75 + grain * 0.1;
-            const i = (y * n + x) * 4;
-            img.data[i] = 178 - t * 70;
-            img.data[i + 1] = 120 - t * 55;
-            img.data[i + 2] = 72 - t * 38;
-            img.data[i + 3] = 255;
-          }
-        }
-        ctx.putImageData(img, 0, 0);
-      },
-      true,
-    );
+  } else if (pattern === 'wood-bamboo') {
+    maps = generateBambooMaps();
+  } else if (isWoodPattern(pattern)) {
+    maps = generateWoodMaps(WOOD_SPECS[pattern]);
   } else if (pattern === 'carbon') {
     // 碳纤维：2×2 斜纹编织
     const draw = (forRoughness: boolean) => (ctx: CanvasRenderingContext2D, n: number) => {

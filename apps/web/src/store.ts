@@ -1,6 +1,32 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
-import { DEFAULT_ILLUSTRATION, DEFAULT_RENDER_SETTINGS, type DisplayMode, type IllustrationSettings, type StandardView, type ExplodeMode, type MaterialDef, type MeasureTool, type Measurement, type ModelInfo, type ModelStats, type PartsReport, type Projection, type RenderMode, type RenderSettings, type TreeNode } from '@shibalens/core';
+import {
+  DEFAULT_CLIP,
+  DEFAULT_ILLUSTRATION,
+  DEFAULT_RENDER_SETTINGS,
+  type CameraState,
+  type ClipState,
+  type DisplayMode,
+  type IllustrationSettings,
+  type StandardView,
+  type ExplodeMode,
+  type MaterialDef,
+  type MeasureTool,
+  type Measurement,
+  type ModelInfo,
+  type ModelStats,
+  type PartsReport,
+  type Projection,
+  type RenderMode,
+  type RenderSettings,
+  type TreeNode,
+} from '@shibalens/core';
+
+export interface CameraBookmark {
+  id: string;
+  name: string;
+  camera: CameraState;
+}
 import { navPreset, type NavPresetId } from './navigation';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type MaterialLibrary, type RecentEntry , type DetectedFolder } from '@shibalens/platform';
@@ -32,6 +58,11 @@ export interface LoadingState {
   ratio?: number;
 }
 
+export const DEFAULT_PANEL_WIDTHS = { left: 288, right: 300 } as const;
+
+const clampWidth = (v: unknown, min: number, max: number, fallback: number) =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : fallback;
+
 export interface AppState {
   // 偏好（持久化）
   themePref: ThemePref;
@@ -39,8 +70,10 @@ export interface AppState {
   lang: string;
   customPacks: Record<string, LanguagePack>;
   quality: MeshQuality;
-  /** parts：零件清单（同时进入平铺视图） */
-  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; parts: boolean };
+  /** parts：零件清单（同时进入平铺视图）；clip：剖切面 */
+  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; parts: boolean; clip: boolean };
+  /** 左右侧边栏宽度（px） */
+  panelWidths: { left: number; right: number };
   /** 右侧面板显示哪个标签页 */
   rightTab: 'info' | 'material' | 'render';
   customMaterials: MaterialDef[];
@@ -66,14 +99,20 @@ export interface AppState {
   projection: Projection;
   explodeMode: ExplodeMode;
   explode: number;
+  clip: ClipState;
 
   // 渲染
   renderMode: RenderMode;
   renderSamples: number;
+  renderLoading: boolean;
   /** 正在渲染出图（0..1） */
   rendering: number | null;
   /** 选中对象的材质被修改时递增 */
   materialVersion: number;
+  canUndo: boolean;
+  canRedo: boolean;
+  /** 按模型名称保存的视角书签 */
+  bookmarks: Record<string, CameraBookmark[]>;
 
   // 零件清单 & 平铺
   partsReport: PartsReport | null;
@@ -124,6 +163,7 @@ export interface AppState {
   // 其他界面状态
   settingsOpen: boolean;
   shareOpen: boolean;
+  exportPageOpen: boolean;
   toasts: Toast[];
 }
 
@@ -147,6 +187,8 @@ const KEYS = {
   tileStack: 'shibalens.tileStack',
   tileLabels: 'shibalens.tileLabels',
   hiddenSamples: 'shibalens.hiddenSamples',
+  bookmarks: 'shibalens.bookmarks',
+  panelWidths: 'shibalens.panelWidths',
 } as const;
 
 const storage = getPlatform().storage;
@@ -170,8 +212,15 @@ export const useStore = create<AppState>()(() => ({
   lang: storage.get(KEYS.lang) ?? detectLanguage(),
   customPacks: readJson<Record<string, LanguagePack>>(KEYS.packs, {}),
   quality: (storage.get(KEYS.quality) as MeshQuality | null) ?? 'normal',
-  // 爆炸 / 测量面板不跨会话保留，避免一打开就处在测量模式
-  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false, parts: false },
+  // 爆炸 / 测量 / 剖切面板不跨会话保留，避免一打开就处在编辑模式
+  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false, parts: false, clip: false },
+  panelWidths: (() => {
+    const saved = readJson<{ left?: unknown; right?: unknown }>(KEYS.panelWidths, {});
+    return {
+      left: clampWidth(saved.left, 220, 520, DEFAULT_PANEL_WIDTHS.left),
+      right: clampWidth(saved.right, 260, 560, DEFAULT_PANEL_WIDTHS.right),
+    };
+  })(),
   rightTab: 'info',
   customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
   illustration: { ...DEFAULT_ILLUSTRATION, ...readJson<Partial<IllustrationSettings>>(KEYS.illustration, {}) },
@@ -193,13 +242,18 @@ export const useStore = create<AppState>()(() => ({
 
   renderMode: 'raster',
   renderSamples: 0,
+  renderLoading: false,
   rendering: null,
   materialVersion: 0,
+  canUndo: false,
+  canRedo: false,
+  bookmarks: readJson<Record<string, CameraBookmark[]>>(KEYS.bookmarks, {}),
 
   displayMode: 'shaded',
   projection: 'perspective',
   explodeMode: 'hierarchical',
   explode: 0,
+  clip: { ...DEFAULT_CLIP },
 
   partsReport: null,
   partsAnalyzing: null,
@@ -232,6 +286,7 @@ export const useStore = create<AppState>()(() => ({
 
   settingsOpen: false,
   shareOpen: false,
+  exportPageOpen: false,
   toasts: [],
 }));
 
@@ -245,6 +300,7 @@ useStore.subscribe((s, prev) => {
   if (s.customPacks !== prev.customPacks) storage.set(KEYS.packs, JSON.stringify(s.customPacks));
   if (s.quality !== prev.quality) storage.set(KEYS.quality, s.quality);
   if (s.panels !== prev.panels) storage.set(KEYS.panels, JSON.stringify({ tree: s.panels.tree, info: s.panels.info }));
+  if (s.panelWidths !== prev.panelWidths) storage.set(KEYS.panelWidths, JSON.stringify(s.panelWidths));
   if (s.customMaterials !== prev.customMaterials) storage.set(KEYS.materials, JSON.stringify(s.customMaterials));
   if (s.renderSettings !== prev.renderSettings) storage.set(KEYS.render, JSON.stringify(s.renderSettings));
   if (s.illustration !== prev.illustration) storage.set(KEYS.illustration, JSON.stringify(s.illustration));
@@ -256,6 +312,7 @@ useStore.subscribe((s, prev) => {
   if (s.tileStack !== prev.tileStack) storage.set(KEYS.tileStack, s.tileStack ? '1' : '0');
   if (s.tileLabels !== prev.tileLabels) storage.set(KEYS.tileLabels, s.tileLabels ? '1' : '0');
   if (s.hiddenSamples !== prev.hiddenSamples) storage.set(KEYS.hiddenSamples, JSON.stringify(s.hiddenSamples));
+  if (s.bookmarks !== prev.bookmarks) storage.set(KEYS.bookmarks, JSON.stringify(s.bookmarks));
 });
 
 export function useT(): TFunction {

@@ -38,7 +38,8 @@ export function playerPlugin(): Plugin {
     name: 'shibalens-player',
     configureServer(server) {
       server.watcher.on('change', (file) => {
-        if (file.includes('/src/player/') || file.endsWith('/environments.ts')) cached = null;
+        const p = file.replace(/\\/g, '/');
+        if (p.includes('/src/player/') || p.includes('/packages/core/src/') || p.includes('/src/export/')) cached = null;
       });
       server.middlewares.use(async (req, res, next) => {
         if (!(req.url ?? '').split('?')[0].endsWith(`/${PLAYER_PATH}`)) return next();

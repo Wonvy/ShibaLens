@@ -29,12 +29,15 @@ const SHORTCUTS: [string, MessageKey][] = [
   ['1 – 6', 'shortcut.modes'],
   ['Q', 'shortcut.quad'],
   ['E', 'shortcut.explode'],
+  ['C', 'shortcut.clip'],
   ['L', 'shortcut.parts'],
   ['M', 'shortcut.measure'],
   ['P', 'shortcut.projection'],
   ['H', 'shortcut.hide'],
   ['I', 'shortcut.isolate'],
   ['U', 'shortcut.showAll'],
+  ['Ctrl / ⌘ + Z', 'shortcut.undo'],
+  ['Ctrl / ⌘ + Y', 'shortcut.redo'],
   ['Esc', 'shortcut.deselect'],
 ];
 

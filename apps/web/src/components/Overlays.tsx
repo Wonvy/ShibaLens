@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Info, Upload, X, XCircle } from 'lucide-react';
-import { cancelLoading } from '../actions';
+import { cancelLoading, toggleProjection } from '../actions';
 import { dismissToast, useStore, useT } from '../store';
 import { formatSize } from '../format';
 import { cls } from './ui';
@@ -99,7 +99,9 @@ export function StatusBar() {
       )}
       <span>{formatSize(stats.size, model.unit, lang)}</span>
       <span className="dot" />
-      <span>{t(projection === 'perspective' ? 'view.perspective' : 'view.orthographic')}</span>
+      <button type="button" className="status-toggle" onClick={toggleProjection} title={`${t('view.projection')} (P)`}>
+        {t(projection === 'perspective' ? 'view.perspective' : 'view.orthographic')}
+      </button>
     </div>
   );
 }

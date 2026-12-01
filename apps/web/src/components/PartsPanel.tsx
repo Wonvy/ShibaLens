@@ -3,9 +3,9 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { PartGroup, PartsReport } from '@shibalens/core';
 import { exportBomCsv, exportBomPdf, focusObject, partThumbnail, selectGroup, setPartsMode } from '../actions';
 import { formatNumber, formatSize, groupLabel, materialName, scaleOf, suffixOf } from '../format';
-import { useStore, useT } from '../store';
+import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
 import { PartsIcon } from './icons';
-import { cls, IconButton, Menu, MenuItem } from './ui';
+import { cls, IconButton, Menu, MenuItem, ResizeHandle } from './ui';
 
 // ───────────────────────── 缩略图：排队渲染，每帧只花十几毫秒 ─────────────────────────
 
@@ -70,6 +70,7 @@ function sectionsOf(groups: PartGroup[]): Section[] {
 export function PartsPanel() {
   const t = useT();
   const report = useStore((s) => s.partsReport);
+  const panelWidths = useStore((s) => s.panelWidths);
   const analyzing = useStore((s) => s.partsAnalyzing);
   const model = useStore((s) => s.model);
   const lang = useStore((s) => s.lang);
@@ -115,7 +116,16 @@ export function PartsPanel() {
   };
 
   return (
-    <aside className="panel side-panel left parts-panel">
+    <aside className="panel side-panel left parts-panel" style={{ width: panelWidths.left }}>
+      <ResizeHandle
+        side="left"
+        value={panelWidths.left}
+        defaultValue={DEFAULT_PANEL_WIDTHS.left}
+        min={220}
+        max={520}
+        label={t('panel.resize')}
+        onChange={(left) => setState({ panelWidths: { ...panelWidths, left } })}
+      />
       <div className="panel-head">
         <PartsIcon size={17} />
         <b>{t('parts.title')}</b>
