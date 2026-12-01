@@ -183,6 +183,9 @@ export interface CadSheetConfig {
   sheetSpacing?: number;
 }
 
+export type NestingCutMode = 'cnc' | 'guillotine' | 'commonLine';
+export type NestingRotationMode = 'none' | '90' | 'free';
+
 export interface NestingOptions {
   sheetWidth: number;
   sheetHeight: number;
@@ -191,6 +194,12 @@ export interface NestingOptions {
   allowRotate90: boolean;
   sheetSpacing?: number;
   onlySelection?: boolean;
+  cutMode?: NestingCutMode;
+  rotationMode?: NestingRotationMode;
+  trueShape?: boolean;
+  compareSheetOrientations?: boolean;
+  grainLockedLayers?: string[];
+  searchRounds?: number;
 }
 
 export interface NestingResult {
@@ -201,6 +210,51 @@ export interface NestingResult {
   utilizationPct: number;
   usedArea: number;
   totalSheetArea: number;
+  lastSheetUsedWidth?: number;
+  lastSheetUsedHeight?: number;
+  remnantWidth?: number;
+  remnantHeight?: number;
+  remnantPct?: number;
+}
+
+export interface NestingPlacement {
+  partIdx: number;
+  sheetIndex: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  angleRad: number;
+}
+
+export type NestingStrategyKey =
+  | 'maxRects'
+  | 'guillotine'
+  | 'commonLine'
+  | 'lns'
+  | 'trueShape'
+  | 'rotatedSheet';
+
+export interface NestingPlanCandidate {
+  id: string;
+  strategyKey: NestingStrategyKey;
+  cutMode: NestingCutMode;
+  sheetWidth: number;
+  sheetHeight: number;
+  placements: NestingPlacement[];
+  unplaced: number[];
+  result: NestingResult;
+  isGuillotine: boolean;
+  wasteScore: number;
+}
+
+export interface NestingProgress {
+  running: boolean;
+  completed: number;
+  total: number;
+  roundKey: string;
+  bestResult?: NestingResult;
+  bestPlan?: NestingPlanCandidate;
 }
 
 export interface MillabilityReport {

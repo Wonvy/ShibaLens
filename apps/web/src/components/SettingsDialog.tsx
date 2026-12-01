@@ -1,6 +1,21 @@
-import { Check, Download, FileDown, Keyboard, Languages, Mouse, Palette, Shapes, Trash, Upload, X } from 'lucide-react';
+import {
+  Check,
+  Download,
+  FileDown,
+  Image,
+  Info,
+  Keyboard,
+  Languages,
+  Mouse,
+  Palette,
+  Shapes,
+  SlidersHorizontal,
+  Trash,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { MeshQuality } from '@shibalens/loaders';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   checkForUpdates,
@@ -20,8 +35,19 @@ import { listLanguages, type MessageKey } from '../i18n';
 import { keyLabel, NAV_PRESETS, navPreset, type ViewCommand } from '../navigation';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS } from '../theme';
+import { ThumbnailsTab } from './ThumbnailsTab';
 import { THEME_ICONS } from './TopBar';
 import { cls, IconButton, Segmented, Toggle } from './ui';
+
+type SettingsTab = 'general' | 'navigation' | 'shortcuts' | 'thumbnails' | 'about';
+
+const SETTINGS_TABS: { id: SettingsTab; icon: typeof SlidersHorizontal; key: MessageKey }[] = [
+  { id: 'general', icon: SlidersHorizontal, key: 'settings.tabGeneral' },
+  { id: 'navigation', icon: Mouse, key: 'settings.tabNavigation' },
+  { id: 'shortcuts', icon: Keyboard, key: 'settings.tabShortcuts' },
+  { id: 'thumbnails', icon: Image, key: 'settings.tabThumbnails' },
+  { id: 'about', icon: Info, key: 'settings.tabAbout' },
+];
 
 const SHORTCUTS: [string, MessageKey][] = [
   ['Ctrl / ⌘ + O', 'shortcut.open'],
@@ -76,7 +102,9 @@ export function SettingsDialog() {
   const invertWheel = useStore((s) => s.invertWheel);
   const autoUpdate = useStore((s) => s.autoUpdate);
   const preset = navPreset(navId);
+  const [tab, setTab] = useState<SettingsTab>('general');
   const dialogRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
 
   const close = () => setState({ settingsOpen: false });
 
@@ -90,11 +118,33 @@ export function SettingsDialog() {
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
 
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [tab]);
+
   if (!open) return null;
+
+  const onTabListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const idx = SETTINGS_TABS.findIndex((x) => x.id === tab);
+    const delta = e.key === 'ArrowRight' ? 1 : -1;
+    const next = SETTINGS_TABS[(idx + delta + SETTINGS_TABS.length) % SETTINGS_TABS.length];
+    setTab(next.id);
+    const btn = e.currentTarget.querySelector<HTMLButtonElement>(`[data-tab="${next.id}"]`);
+    btn?.focus();
+  };
 
   return (
     <div className="dialog-backdrop" onPointerDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="panel dialog" role="dialog" aria-modal="true" aria-label={t('settings.title')} tabIndex={-1} ref={dialogRef}>
+      <div
+        className="panel dialog settings-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('settings.title')}
+        tabIndex={-1}
+        ref={dialogRef}
+      >
         <div className="dialog-head">
           <b>{t('settings.title')}</b>
           <div className="spacer" />
@@ -103,177 +153,247 @@ export function SettingsDialog() {
           </IconButton>
         </div>
 
-        <div className="dialog-body">
-          <section>
-            <h3>
-              <Palette size={16} />
-              {t('settings.theme')}
-            </h3>
-            <div className="theme-grid">
-              {THEME_PREFS.map((p) => {
-                const Icon = THEME_ICONS[p];
-                return (
-                  <button key={p} type="button" className={cls('theme-card', themePref === p && 'active')} onClick={() => setThemePref(p)}>
-                    <span className={`theme-preview preview-${p}`}>
-                      <span className="pv-panel" />
-                      <span className="pv-panel small" />
-                      <span className="pv-cube" />
-                    </span>
-                    <span className="theme-name">
-                      <Icon size={14} />
-                      {t(`theme.${p}`)}
-                    </span>
-                    {p === 'texture' && <span className="theme-desc">{t('theme.textureDesc')}</span>}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+        <div className="settings-tabs" role="tablist" aria-label={t('settings.title')} onKeyDown={onTabListKeyDown}>
+          {SETTINGS_TABS.map(({ id, icon: Icon, key }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              data-tab={id}
+              aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              className={cls('tab', tab === id && 'active')}
+              onClick={() => setTab(id)}
+            >
+              <Icon size={14} />
+              <span>{t(key)}</span>
+            </button>
+          ))}
+        </div>
 
-          <section>
-            <h3>
-              <Languages size={16} />
-              {t('settings.language')}
-            </h3>
-            <div className="lang-list">
-              {listLanguages(customPacks).map((l) => (
-                <div key={l.code} className={cls('lang-row', lang === l.code && 'active')}>
-                  <button type="button" className="lang-pick" onClick={() => setLanguage(l.code)}>
-                    <span className="radio">{lang === l.code && <Check size={12} />}</span>
-                    <span className="lang-name">{l.name}</span>
-                    <span className="lang-code">{l.code}</span>
-                    {l.builtin && !l.imported && <span className="badge subtle">{t('lang.builtin')}</span>}
-                    {l.imported && <span className="badge accent">{l.builtin ? t('lang.overrides') : t('lang.custom')}</span>}
-                  </button>
-                  {l.imported && (
-                    <IconButton label={t('lang.remove')} onClick={() => removeLanguagePack(l.code)} tipSide="none" className="sm">
-                      <Trash size={14} />
-                    </IconButton>
-                  )}
+        <div className="dialog-body" role="tabpanel" ref={bodyRef}>
+          {tab === 'general' && (
+            <>
+              <section>
+                <h3>
+                  <Palette size={16} />
+                  {t('settings.theme')}
+                </h3>
+                <div className="theme-grid">
+                  {THEME_PREFS.map((p) => {
+                    const Icon = THEME_ICONS[p];
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        className={cls('theme-card', themePref === p && 'active')}
+                        onClick={() => setThemePref(p)}
+                      >
+                        <span className={`theme-preview preview-${p}`}>
+                          <span className="pv-panel" />
+                          <span className="pv-panel small" />
+                          <span className="pv-cube" />
+                        </span>
+                        <span className="theme-name">
+                          <Icon size={14} />
+                          {t(`theme.${p}`)}
+                        </span>
+                        {p === 'texture' && <span className="theme-desc">{t('theme.textureDesc')}</span>}
+                      </button>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-            <div className="button-row">
-              <button type="button" className="btn" onClick={() => void importLanguagePack()}>
-                <Upload size={15} />
-                {t('lang.import')}
-              </button>
-              <button type="button" className="btn" onClick={() => void exportCurrentLanguage()}>
-                <Download size={15} />
-                {t('lang.export')}
-              </button>
-              <button type="button" className="btn ghost" onClick={() => void exportLanguageTemplate()}>
-                <FileDown size={15} />
-                {t('lang.exportTemplate')}
-              </button>
-            </div>
-            <p className="hint">{t('settings.languageHint')}</p>
-          </section>
+              </section>
 
-          <section>
-            <h3>
-              <Shapes size={16} />
-              {t('settings.cad')}
-            </h3>
-            <div className="setting-row">
-              <span>{t('settings.quality')}</span>
-              <Segmented<MeshQuality>
-                size="sm"
-                value={quality}
-                onChange={setQuality}
-                options={(['draft', 'normal', 'fine'] as const).map((q) => ({ value: q, label: t(`quality.${q}`) }))}
-              />
-            </div>
-            <p className="hint">{t('settings.qualityHint')}</p>
-          </section>
-
-          <section>
-            <h3>
-              <Mouse size={16} />
-              {t('settings.navigation')}
-            </h3>
-            <div className="chip-tabs nav-presets">
-              {NAV_PRESETS.map((p) => (
-                <button key={p.id} type="button" className={cls('chip-tab', navId === p.id && 'active')} onClick={() => setNavPreset(p.id)}>
-                  {p.id === 'default' ? t('nav.default') : p.name}
-                </button>
-              ))}
-            </div>
-            <Toggle label={t('nav.invertWheel')} checked={invertWheel} onChange={setInvertWheel} />
-            <dl className="shortcuts">
-              {preset.mouse.map((b) => (
-                <div key={`${b.modifier ?? ''}${b.button}`}>
-                  <dt>
-                    <kbd>{(b.modifier ? `${MOD_LABEL[b.modifier]} + ` : '') + t(`nav.${b.button}`)}</kbd>
-                  </dt>
-                  <dd>{t(`nav.${b.action}` as MessageKey)}</dd>
+              <section>
+                <h3>
+                  <Languages size={16} />
+                  {t('settings.language')}
+                </h3>
+                <div className="lang-list">
+                  {listLanguages(customPacks).map((l) => (
+                    <div key={l.code} className={cls('lang-row', lang === l.code && 'active')}>
+                      <button type="button" className="lang-pick" onClick={() => setLanguage(l.code)}>
+                        <span className="radio">{lang === l.code && <Check size={12} />}</span>
+                        <span className="lang-name">{l.name}</span>
+                        <span className="lang-code">{l.code}</span>
+                        {l.builtin && !l.imported && <span className="badge subtle">{t('lang.builtin')}</span>}
+                        {l.imported && (
+                          <span className="badge accent">{l.builtin ? t('lang.overrides') : t('lang.custom')}</span>
+                        )}
+                      </button>
+                      {l.imported && (
+                        <IconButton
+                          label={t('lang.remove')}
+                          onClick={() => removeLanguagePack(l.code)}
+                          tipSide="none"
+                          className="sm"
+                        >
+                          <Trash size={14} />
+                        </IconButton>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              ))}
-              <div>
-                <dt>
-                  <kbd>{t('nav.wheel')}</kbd>
-                </dt>
-                <dd>{t('nav.zoom')}</dd>
-              </div>
-              {preset.keys.map((k) => (
-                <div key={keyLabel(k, '') + k.command}>
-                  <dt>
-                    <kbd>{keyLabel(k, t('nav.numpad'))}</kbd>
-                  </dt>
-                  <dd>{t(COMMAND_LABEL[k.command])}</dd>
-                </div>
-              ))}
-            </dl>
-            <p className="hint">{t('nav.hint')}</p>
-          </section>
-
-          <section>
-            <h3>
-              <Keyboard size={16} />
-              {t('settings.shortcuts')}
-            </h3>
-            <dl className="shortcuts">
-              {SHORTCUTS.map(([keys, label]) => (
-                <div key={label}>
-                  <dt>
-                    <kbd>{keys}</kbd>
-                  </dt>
-                  <dd>{t(label)}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-
-          <section>
-            <h3>{t('settings.about')}</h3>
-            <div className="setting-row">
-              <span>
-                ShibaLens · {t('about.version', { version: __APP_VERSION__ })} · {getPlatform().kind === 'desktop' ? t('about.desktop') : t('about.web')}
-              </span>
-              {getPlatform().updater &&
-                (update.state === 'available' ? (
-                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
-                    {t('update.install')} {update.version}
+                <div className="button-row">
+                  <button type="button" className="btn" onClick={() => void importLanguagePack()}>
+                    <Upload size={15} />
+                    {t('lang.import')}
                   </button>
-                ) : update.state === 'ready' ? (
-                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
-                    {t('update.restart')} {update.version}
+                  <button type="button" className="btn" onClick={() => void exportCurrentLanguage()}>
+                    <Download size={15} />
+                    {t('lang.export')}
                   </button>
-                ) : update.state === 'downloading' ? (
-                  <span className="muted">{t('update.downloading', { version: update.version, percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%` })}</span>
-                ) : update.state === 'installing' ? (
-                  <span className="muted">{t('update.installing', { percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%` })}</span>
-                ) : (
-                  <button type="button" className="btn sm" disabled={update.state === 'checking'} onClick={() => void checkForUpdates()}>
-                    {update.state === 'checking' ? t('update.checking') : t('update.check')}
+                  <button type="button" className="btn ghost" onClick={() => void exportLanguageTemplate()}>
+                    <FileDown size={15} />
+                    {t('lang.exportTemplate')}
+                  </button>
+                </div>
+                <p className="hint">{t('settings.languageHint')}</p>
+              </section>
+
+              <section>
+                <h3>
+                  <Shapes size={16} />
+                  {t('settings.cad')}
+                </h3>
+                <div className="setting-row">
+                  <span>{t('settings.quality')}</span>
+                  <Segmented<MeshQuality>
+                    size="sm"
+                    value={quality}
+                    onChange={setQuality}
+                    options={(['draft', 'normal', 'fine'] as const).map((q) => ({
+                      value: q,
+                      label: t(`quality.${q}`),
+                    }))}
+                  />
+                </div>
+                <p className="hint">{t('settings.qualityHint')}</p>
+              </section>
+            </>
+          )}
+
+          {tab === 'navigation' && (
+            <section>
+              <h3>
+                <Mouse size={16} />
+                {t('settings.navigation')}
+              </h3>
+              <div className="chip-tabs nav-presets">
+                {NAV_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={cls('chip-tab', navId === p.id && 'active')}
+                    onClick={() => setNavPreset(p.id)}
+                  >
+                    {p.id === 'default' ? t('nav.default') : p.name}
                   </button>
                 ))}
-            </div>
-            {getPlatform().updater && <Toggle label={t('update.auto')} checked={autoUpdate} onChange={setAutoUpdate} />}
-            {!getPlatform().updater && <p className="hint">{t('update.webHint')}</p>}
-            {update.state === 'none' && <p className="hint">{t('update.none')}</p>}
-            <p className="hint">{t('settings.aboutText')}</p>
-          </section>
+              </div>
+              <Toggle label={t('nav.invertWheel')} checked={invertWheel} onChange={setInvertWheel} />
+              <dl className="shortcuts">
+                {preset.mouse.map((b) => (
+                  <div key={`${b.modifier ?? ''}${b.button}`}>
+                    <dt>
+                      <kbd>{(b.modifier ? `${MOD_LABEL[b.modifier]} + ` : '') + t(`nav.${b.button}`)}</kbd>
+                    </dt>
+                    <dd>{t(`nav.${b.action}` as MessageKey)}</dd>
+                  </div>
+                ))}
+                <div>
+                  <dt>
+                    <kbd>{t('nav.wheel')}</kbd>
+                  </dt>
+                  <dd>{t('nav.zoom')}</dd>
+                </div>
+                {preset.keys.map((k) => (
+                  <div key={keyLabel(k, '') + k.command}>
+                    <dt>
+                      <kbd>{keyLabel(k, t('nav.numpad'))}</kbd>
+                    </dt>
+                    <dd>{t(COMMAND_LABEL[k.command])}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="hint">{t('nav.hint')}</p>
+            </section>
+          )}
+
+          {tab === 'shortcuts' && (
+            <section>
+              <h3>
+                <Keyboard size={16} />
+                {t('settings.shortcuts')}
+              </h3>
+              <dl className="shortcuts">
+                {SHORTCUTS.map(([keys, label]) => (
+                  <div key={label}>
+                    <dt>
+                      <kbd>{keys}</kbd>
+                    </dt>
+                    <dd>{t(label)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          )}
+
+          {tab === 'thumbnails' && <ThumbnailsTab />}
+
+          {tab === 'about' && (
+            <section>
+              <h3>
+                <Info size={16} />
+                {t('settings.about')}
+              </h3>
+              <div className="setting-row">
+                <span>
+                  ShibaLens · {t('about.version', { version: __APP_VERSION__ })} ·{' '}
+                  {getPlatform().kind === 'desktop' ? t('about.desktop') : t('about.web')}
+                </span>
+                {getPlatform().updater &&
+                  (update.state === 'available' ? (
+                    <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                      {t('update.install')} {update.version}
+                    </button>
+                  ) : update.state === 'ready' ? (
+                    <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                      {t('update.restart')} {update.version}
+                    </button>
+                  ) : update.state === 'downloading' ? (
+                    <span className="muted">
+                      {t('update.downloading', {
+                        version: update.version,
+                        percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
+                      })}
+                    </span>
+                  ) : update.state === 'installing' ? (
+                    <span className="muted">
+                      {t('update.installing', {
+                        percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
+                      })}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={update.state === 'checking'}
+                      onClick={() => void checkForUpdates()}
+                    >
+                      {update.state === 'checking' ? t('update.checking') : t('update.check')}
+                    </button>
+                  ))}
+              </div>
+              {getPlatform().updater && (
+                <Toggle label={t('update.auto')} checked={autoUpdate} onChange={setAutoUpdate} />
+              )}
+              {!getPlatform().updater && <p className="hint">{t('update.webHint')}</p>}
+              {update.state === 'none' && <p className="hint">{t('update.none')}</p>}
+              <p className="hint">{t('settings.aboutText')}</p>
+            </section>
+          )}
         </div>
       </div>
     </div>

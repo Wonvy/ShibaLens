@@ -9,6 +9,7 @@ import {
   FolderInput,
   Grid,
   Link2,
+  Pencil,
   Plus,
   RotateCw,
   Scissors,
@@ -36,6 +37,7 @@ import {
   setCadActiveLayer,
   setCadInspectorTab,
   setCadTool,
+  switchCadSessionMode,
 } from '../../cad/cadActions';
 import { setState, useStore, useT } from '../../store';
 import { cls } from '../ui';
@@ -43,6 +45,7 @@ import { cls } from '../ui';
 export function CadContextMenu() {
   const t = useT();
   const menu = useStore((s) => s.cadContextMenu);
+  const sessionMode = useStore((s) => s.cadSessionMode);
   const selectedIds = useStore((s) => s.cadSelectedIds);
   const docVersion = useStore((s) => s.cadDocVersion);
   const panels = useStore((s) => s.panels);
@@ -371,32 +374,46 @@ export function CadContextMenu() {
       )}
 
       {!hasSel && (
-        <>
+        sessionMode === 'nest' ? (
           <button
             type="button"
             className="menu-item"
             onClick={() => {
-              setState({ panels: { ...panels, info: true } });
-              setCadTool('fillet');
+              switchCadSessionMode('edit');
               close();
             }}
           >
-            <span className="menu-icon"><Sparkles size={14} /></span>
-            <span className="menu-text">{t('cad.tool.fillet')}</span>
+            <span className="menu-icon"><Pencil size={14} /></span>
+            <span className="menu-text">{t('cad.switchToEdit')}</span>
           </button>
-          <button
-            type="button"
-            className="menu-item"
-            onClick={() => {
-              setState({ panels: { ...panels, info: true } });
-              setCadInspectorTab('check');
-              close();
-            }}
-          >
-            <span className="menu-icon"><Link2 size={14} /></span>
-            <span className="menu-text">{t('cad.inspector.check')}</span>
-          </button>
-        </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                setState({ panels: { ...panels, info: true } });
+                setCadTool('fillet');
+                close();
+              }}
+            >
+              <span className="menu-icon"><Sparkles size={14} /></span>
+              <span className="menu-text">{t('cad.tool.fillet')}</span>
+            </button>
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                setState({ panels: { ...panels, info: true } });
+                setCadInspectorTab('check');
+                close();
+              }}
+            >
+              <span className="menu-icon"><Link2 size={14} /></span>
+              <span className="menu-text">{t('cad.inspector.check')}</span>
+            </button>
+          </>
+        )
       )}
     </div>
   );

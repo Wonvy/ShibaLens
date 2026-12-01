@@ -15,6 +15,9 @@ import { cls } from '../ui';
 export function CadHudBar() {
   const t = useT();
   const lang = useStore((s) => s.lang);
+  const sessionMode = useStore((s) => s.cadSessionMode);
+  const isNestMode = sessionMode === 'nest';
+  const selectedCount = useStore((s) => s.cadSelectedIds.length);
   const workMode = useStore((s) => s.cadWorkMode);
   const cmdBuffer = useStore((s) => s.cadCmdBuffer);
   const lastCommand = useStore((s) => s.cadLastCommand);
@@ -35,7 +38,7 @@ export function CadHudBar() {
 
   return (
     <>
-      {(cmdBuffer || (workMode === 'cad' && lastCommand)) && (
+      {!isNestMode && (cmdBuffer || (workMode === 'cad' && lastCommand)) && (
         <div className="panel cad-cmd-capsule">
           {cmdBuffer ? (
             <>
@@ -77,21 +80,31 @@ export function CadHudBar() {
         <span className="muted cad-hud-layer" title={activeLayer}>
           {activeLayer}
         </span>
-        <span className="dot" />
-        <form
-          className="cad-cmd-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (cadSubmitCommand(cmd)) setCmd('');
-          }}
-        >
-          <input
-            value={cmd}
-            onChange={(e) => setCmd(e.target.value)}
-            placeholder={t('cad.hud.cmdPlaceholder')}
-            spellCheck={false}
-          />
-        </form>
+        {isNestMode && selectedCount > 0 && (
+          <>
+            <span className="dot" />
+            <span className="muted">{t('cad.hud.selectedCount', { count: selectedCount })}</span>
+          </>
+        )}
+        {!isNestMode && (
+          <>
+            <span className="dot" />
+            <form
+              className="cad-cmd-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (cadSubmitCommand(cmd)) setCmd('');
+              }}
+            >
+              <input
+                value={cmd}
+                onChange={(e) => setCmd(e.target.value)}
+                placeholder={t('cad.hud.cmdPlaceholder')}
+                spellCheck={false}
+              />
+            </form>
+          </>
+        )}
         <span className="dot" />
         <button type="button" className={cls('status-toggle', snap && 'active')} onClick={toggleCadSnap} title="F3">
           OSNAP
@@ -115,7 +128,7 @@ export function CadHudBar() {
         </label>
       </div>
 
-      {textPrompt && (
+      {!isNestMode && textPrompt && (
         <div className="overlay" onClick={() => setState({ cadTextPrompt: null })}>
           <form
             className="panel cad-text-modal"

@@ -3,6 +3,7 @@ import { bulgeArcInfo, parseDxfText, writeDxf } from '../packages/loaders/src/dx
 import { applyPolarArray, applyRectangularArray } from '../apps/web/src/cad/array';
 import { autoCloseContours, findOpenEndpoints } from '../apps/web/src/cad/autoClose';
 import { CadDocument } from '../apps/web/src/cad/document';
+import { adjustCadColorForLightBg } from '../apps/web/src/cad/editorController';
 import { batchApplyFilletToPolylines, previewBatchFillet, previewCncFillet, applyCncFilletPreview } from '../apps/web/src/cad/fillet';
 import { dist, makeSlotVertices } from '../apps/web/src/cad/geometry2d';
 import { offsetEntity } from '../apps/web/src/cad/offset';
@@ -473,5 +474,33 @@ describe('INSERT expansion, polyline normalization & reversible corner switching
     const preview = previewBatchFillet(doc, [slot.id], 'remove', 3, 0, 'allCorners');
     expect(preview[0].appliedCount).toBe(0);
     expect(preview[0].previewVertices.length).toBe(4);
+  });
+});
+
+describe('adjustCadColorForLightBg', () => {
+  const luminance = (hex: string) => {
+    const r = parseInt(hex.slice(1, 3), 16) / 255;
+    const g = parseInt(hex.slice(3, 5), 16) / 255;
+    const b = parseInt(hex.slice(5, 7), 16) / 255;
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+
+  it('darkens high-luminance CAD layer colors for light backgrounds', () => {
+    for (const hex of ['#ffff00', '#80ff00', '#00ff00', '#00ffff', '#ffffff']) {
+      const adjusted = adjustCadColorForLightBg(hex);
+      expect(adjusted).toMatch(/^#[0-9a-f]{6}$/);
+      expect(adjusted).not.toBe(hex);
+      expect(luminance(adjusted)).toBeLessThan(luminance(hex));
+    }
+    expect(adjustCadColorForLightBg('#ffff00')).toBe('#cccc00');
+    expect(adjustCadColorForLightBg('#00ff00')).toBe('#00cc00');
+    expect(adjustCadColorForLightBg('#00ffff')).toBe('#00cccc');
+    expect(adjustCadColorForLightBg('#ffffff')).toBe('#666666');
+  });
+
+  it('leaves already dark colors unchanged', () => {
+    expect(adjustCadColorForLightBg('#182030')).toBe('#182030');
+    expect(adjustCadColorForLightBg('#0000ff')).toBe('#0000ff');
+    expect(adjustCadColorForLightBg('#cc2222')).toBe('#cc2222');
   });
 });

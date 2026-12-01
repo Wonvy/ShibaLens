@@ -3539,6 +3539,7 @@ dependencies = [
  "local-ip-address",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -3549,6 +3550,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tokio",
+ "winreg",
 ]
 
 [[package]]

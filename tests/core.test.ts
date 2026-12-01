@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { optimizeLineArt } from '../packages/core/src/lineart';
 import { areaAndVolume } from '../packages/core/src/model';
 import { groupCode } from '../packages/core/src/parts';
+import { resolveViewportBackground } from '../packages/core/src/Viewer';
 
 describe('areaAndVolume', () => {
   it('computes exact surface area and volume for a box and returns cached results for unchanged transform', () => {
@@ -60,5 +61,121 @@ describe('optimizeLineArt', () => {
     const pts = art.views[0].paths;
     expect(pts.length).toBe(1);
     expect(pts[0].points[0]).toBeCloseTo(10, 1);
+  });
+});
+
+describe('resolveViewportBackground', () => {
+  it('always stays transparent when no model is loaded', () => {
+    expect(
+      resolveViewportBackground({
+        hasModel: false,
+        isDrawing: false,
+        displayMode: 'illustration',
+        renderMode: 'raster',
+        drawingBg: 'light',
+        renderBg: 'color',
+        renderBgColor: '#ffffff',
+      }),
+    ).toEqual({ kind: 'transparent' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: false,
+        isDrawing: false,
+        displayMode: 'shaded',
+        renderMode: 'raster',
+        drawingBg: 'theme',
+        renderBg: 'environment',
+        renderBgColor: '#20232a',
+      }),
+    ).toEqual({ kind: 'transparent' });
+  });
+
+  it('ignores 3D illustration and render background settings for 2D drawings', () => {
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: true,
+        displayMode: 'illustration',
+        renderMode: 'raster',
+        drawingBg: 'theme',
+        renderBg: 'color',
+        renderBgColor: '#ffffff',
+      }),
+    ).toEqual({ kind: 'transparent' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: true,
+        displayMode: 'illustration',
+        renderMode: 'raster',
+        drawingBg: 'dark',
+        renderBg: 'environment',
+        renderBgColor: '#ffffff',
+      }),
+    ).toEqual({ kind: 'clear', color: 0x16181d, hex: '#16181d' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: true,
+        displayMode: 'shaded',
+        renderMode: 'raster',
+        drawingBg: 'light',
+        renderBg: 'theme',
+        renderBgColor: '#20232a',
+      }),
+    ).toEqual({ kind: 'clear', color: 0xffffff, hex: '#ffffff' });
+  });
+
+  it('preserves 3D illustration, environment, custom color, and theme backgrounds', () => {
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: false,
+        displayMode: 'illustration',
+        renderMode: 'raster',
+        drawingBg: 'dark',
+        renderBg: 'color',
+        renderBgColor: '#123456',
+      }),
+    ).toEqual({ kind: 'clear', color: '#ffffff', hex: '#ffffff' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: false,
+        displayMode: 'shaded',
+        renderMode: 'raster',
+        drawingBg: 'theme',
+        renderBg: 'environment',
+        renderBgColor: '#20232a',
+      }),
+    ).toEqual({ kind: 'environment' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: false,
+        displayMode: 'shaded',
+        renderMode: 'raster',
+        drawingBg: 'theme',
+        renderBg: 'color',
+        renderBgColor: '#20232a',
+      }),
+    ).toEqual({ kind: 'color', hex: '#20232a' });
+
+    expect(
+      resolveViewportBackground({
+        hasModel: true,
+        isDrawing: false,
+        displayMode: 'shaded',
+        renderMode: 'raster',
+        drawingBg: 'theme',
+        renderBg: 'theme',
+        renderBgColor: '#20232a',
+      }),
+    ).toEqual({ kind: 'transparent' });
   });
 });

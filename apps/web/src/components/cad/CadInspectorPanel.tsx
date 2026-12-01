@@ -1,23 +1,36 @@
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CopyCheck,
+  Crosshair,
+  Eye,
+  EyeOff,
   FlipHorizontal,
   FlipVertical,
   Grid,
+  LayoutGrid,
   Link2,
   RotateCcw,
   RotateCw,
+  Ruler,
+  ScanSearch,
   Scissors,
   ShieldCheck,
   Sliders,
   Sparkles,
+  Square,
   Trash2,
+  Trophy,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   cadAlign,
   cadAlignToSheet,
@@ -49,13 +62,15 @@ import {
   cadRestoreFilletToNormal,
   cadRestoreFilletToSharp,
   cadRotateSelection,
-  cadRunAutoNesting,
+  cadSelectNestingPlan,
   cadSelectSimilar,
   cadSetChamferDist,
   cadSetMillToolDia,
   cadSetPolygonSides,
   cadSetSheet,
   cadSplitPolylineAtSelectedNode,
+  cadStartMultiNesting,
+  cadStopMultiNesting,
   cadToggleMillability,
   cadToggleSelectedNodeSmooth,
   cadUngroupSelection,
@@ -69,11 +84,97 @@ import {
   setCadOffsetDistance,
   setCadShowOpenEndpoints,
   setCadTool,
+  switchCadSessionMode,
 } from '../../cad/cadActions';
 import { dist, entitiesBBox } from '../../cad/geometry2d';
-import type { AutoCloseGapStrategy, CncFilletType, NestingResult, OverkillAnalysis } from '../../cad/types';
+import type {
+  AutoCloseGapStrategy,
+  CncFilletType,
+  NestingCutMode,
+  NestingRotationMode,
+  NestingStrategyKey,
+} from '../../cad/types';
+import type { MessageKey } from '../../i18n';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../../store';
-import { cls, IconButton, ResizeHandle } from '../ui';
+import { cls, IconButton, ResizeHandle, Segmented, Toggle } from '../ui';
+
+const SHEET_PRESETS = [
+  { label: '1220×2440', w: 1220, h: 2440 },
+  { label: '2440×1220', w: 2440, h: 1220 },
+  { label: '600×400', w: 600, h: 400 },
+];
+
+const STRATEGY_LABEL_KEYS: Record<NestingStrategyKey, MessageKey> = {
+  maxRects: 'cad.nest.stratMaxRects',
+  guillotine: 'cad.nest.stratGuillotine',
+  commonLine: 'cad.nest.stratCommonLine',
+  lns: 'cad.nest.stratLns',
+  trueShape: 'cad.nest.stratTrueShape',
+  rotatedSheet: 'cad.nest.stratRotatedSheet',
+};
+
+/** 支持清空重输、失焦或回车时规范化提交的带单位数值输入框 */
+function NumInput({
+  value,
+  min,
+  step = 'any',
+  unit,
+  onCommit,
+}: {
+  value: number;
+  min?: number;
+  step?: number | 'any';
+  unit?: string;
+  onCommit: (v: number) => void;
+}) {
+  const [text, setText] = useState(() => String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setText(String(value));
+  }, [value, focused]);
+
+  const commit = (raw: string) => {
+    const n = Number(raw);
+    if (raw.trim() !== '' && Number.isFinite(n) && (min === undefined || n >= min)) {
+      onCommit(n);
+      setText(String(n));
+    } else {
+      setText(String(value));
+    }
+  };
+
+  return (
+    <div className="cad-num-field">
+      <input
+        type="number"
+        step={step}
+        min={min}
+        value={text}
+        onFocus={() => setFocused(true)}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setText(raw);
+          const n = Number(raw);
+          if (raw.trim() !== '' && Number.isFinite(n) && (min === undefined || n >= min)) {
+            onCommit(n);
+          }
+        }}
+        onBlur={() => {
+          setFocused(false);
+          commit(text);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            commit(text);
+            (e.currentTarget as HTMLInputElement).blur();
+          }
+        }}
+      />
+      {unit && <span>{unit}</span>}
+    </div>
+  );
+}
 
 const CUTTER_PRESETS = [
   { label: 'Ø3.175', r: 1.5875 },
@@ -137,6 +238,8 @@ function FilletDiagram({ kind }: { kind: CncFilletType }) {
 
 export function CadInspectorPanel() {
   const t = useT();
+  const sessionMode = useStore((s) => s.cadSessionMode);
+  const isNestMode = sessionMode === 'nest';
   const tab = useStore((s) => s.cadInspectorTab);
   const selectedIds = useStore((s) => s.cadSelectedIds);
   const docVersion = useStore((s) => s.cadDocVersion);
@@ -158,6 +261,9 @@ export function CadInspectorPanel() {
   const millToolDia = useStore((s) => s.cadMillToolDia);
   const showMillability = useStore((s) => s.cadShowMillability);
   const selectedNodes = useStore((s) => s.cadSelectedNodes);
+  const nestProgress = useStore((s) => s.cadNestingProgress);
+  const nestPlans = useStore((s) => s.cadNestingPlans);
+  const activeNestPlanId = useStore((s) => s.cadActiveNestingPlanId);
   const panelWidths = useStore((s) => s.panelWidths);
   const panels = useStore((s) => s.panels);
 
@@ -166,38 +272,63 @@ export function CadInspectorPanel() {
   const [okMinLen, setOkMinLen] = useState(0.02);
   const [okIgnoreLayer, setOkIgnoreLayer] = useState(false);
   const [okMerge, setOkMerge] = useState(true);
-  const [okReport, setOkReport] = useState<OverkillAnalysis | null>(null);
 
   const [closeTol, setCloseTol] = useState(0.1);
   const [closeStrategy, setCloseStrategy] = useState<AutoCloseGapStrategy>('midpoint');
+  const [openAcc, setOpenAcc] = useState<Record<'overkill' | 'close' | 'mill' | 'calibrate', boolean>>({
+    overkill: false,
+    close: false,
+    mill: true,
+    calibrate: false,
+  });
   const [openFocusIdx, setOpenFocusIdx] = useState(0);
+  const [cornerFocusIdx, setCornerFocusIdx] = useState(0);
+  const [gapFocusIdx, setGapFocusIdx] = useState(0);
   const [batchDia, setBatchDia] = useState(6);
   const [calMeasured, setCalMeasured] = useState(100);
   const [calTarget, setCalTarget] = useState(100);
   const [nestGap, setNestGap] = useState(6);
-  const [nestRot90, setNestRot90] = useState(true);
+  const [nestCutMode, setNestCutMode] = useState<NestingCutMode>('cnc');
+  const [nestRotMode, setNestRotMode] = useState<NestingRotationMode>('90');
+  const [nestTrueShape, setNestTrueShape] = useState(true);
+  const [nestCompareSheet, setNestCompareSheet] = useState(true);
+  const [nestGrainLayers, setNestGrainLayers] = useState<string[]>([]);
   const [nestOnlySel, setNestOnlySel] = useState(false);
-  const [nestReport, setNestReport] = useState<NestingResult | null>(null);
 
   const doc = getCadDocument();
 
-  const { selectedEntities, layers, openEndpoints, millReport, sheetStats } = useMemo(() => {
+  const { selectedEntities, layers, overkillReport, openEndpoints, millReport, sheetStats } = useMemo(() => {
     void docVersion;
-    if (!doc) return { selectedEntities: [], layers: [], openEndpoints: [], millReport: null, sheetStats: null };
+    if (!doc) {
+      return { selectedEntities: [], layers: [], overkillReport: null, openEndpoints: [], millReport: null, sheetStats: null };
+    }
     return {
       selectedEntities: doc.getEntities(selectedIds),
       layers: [...doc.layers],
-      openEndpoints: showOpenEndpoints ? cadGetOpenEndpoints() : [],
-      millReport: tab === 'check' ? cadAnalyzeMillabilityReport() : null,
-      sheetStats: tab === 'check' && sheet.enabled ? cadGetSheetStats() : null,
+      overkillReport:
+        !isNestMode && tab === 'check'
+          ? cadAnalyzeOverkill({
+              tolerance: okTol,
+              minLength: okMinLen,
+              ignoreLayer: okIgnoreLayer,
+              mergeCollinear: okMerge,
+              removeMicro: true,
+              onlySelection: false,
+            })
+          : null,
+      openEndpoints: !isNestMode && tab === 'check' ? cadGetOpenEndpoints() : [],
+      millReport: !isNestMode && tab === 'check' ? cadAnalyzeMillabilityReport() : null,
+      sheetStats: isNestMode && sheet.enabled ? cadGetSheetStats() : null,
     };
-  }, [doc, selectedIds, docVersion, showOpenEndpoints, tab, millToolDia, sheet]);
+  }, [doc, selectedIds, docVersion, isNestMode, tab, millToolDia, sheet, okTol, okMinLen, okIgnoreLayer, okMerge]);
 
   const batchSummary = useMemo(() => {
     void docVersion;
-    if (tab !== 'props' || cadTool !== 'fillet' || filletMode !== 'batch') return { contourCount: 0, cornerCount: 0, invalidCount: 0 };
+    if (isNestMode || tab !== 'props' || cadTool !== 'fillet' || filletMode !== 'batch') {
+      return { contourCount: 0, cornerCount: 0, invalidCount: 0 };
+    }
     return cadGetBatchFilletSummary();
-  }, [tab, cadTool, filletMode, filletType, filletScope, filletRadius, filletClearance, selectedIds, docVersion]);
+  }, [isNestMode, tab, cadTool, filletMode, filletType, filletScope, filletRadius, filletClearance, selectedIds, docVersion]);
 
   if (!doc) return null;
 
@@ -227,6 +358,44 @@ export function CadInspectorPanel() {
     { id: 'remove', titleKey: 'cad.fillet.remove', descKey: 'cad.fillet.removeDesc' },
   ];
 
+  const toggleAcc = (key: 'overkill' | 'close' | 'mill' | 'calibrate') => {
+    setOpenAcc((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const calibrateAccordion = (
+    <div className="cad-acc-item">
+      <div className="cad-acc-head">
+        <button type="button" className="cad-acc-trigger" onClick={() => toggleAcc('calibrate')}>
+          <ChevronDown size={14} className={cls('cad-acc-chevron', openAcc.calibrate && 'open')} />
+          <Ruler size={14} />
+          <span className="cad-acc-title">{t('cad.pro.calibrateTitle')}</span>
+        </button>
+      </div>
+      {openAcc.calibrate && (
+        <div className="cad-acc-body">
+          <div className="cad-num-grid">
+            <label>
+              {t('cad.pro.calMeasured')}
+              <NumInput value={calMeasured} min={0.001} step="any" unit="mm" onCommit={setCalMeasured} />
+            </label>
+            <label>
+              {t('cad.pro.calTarget')}
+              <NumInput value={calTarget} min={0.001} step="any" unit="mm" onCommit={setCalTarget} />
+            </label>
+          </div>
+          <div className="muted cad-small-hint">
+            {t('cad.check.calFactor', {
+              factor: calMeasured > 0 ? (calTarget / calMeasured).toFixed(4) : '1.0000',
+            })}
+          </div>
+          <button type="button" className="btn sm" onClick={() => cadCalibrateScale(calMeasured, calTarget)}>
+            {t('cad.pro.calApply')}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <aside className="panel side-panel right cad-inspector" style={{ width: panelWidths.right }}>
       <ResizeHandle
@@ -238,27 +407,38 @@ export function CadInspectorPanel() {
         label={t('panel.resize')}
         onChange={(right) => setState({ panelWidths: { ...panelWidths, right } })}
       />
-      <div className="panel-head tabs-head">
-        {tabs.map(({ id, icon: Icon, label }) => (
-          <button
-            key={id}
-            type="button"
-            className={cls('tab', tab === id && 'active')}
-            onClick={() => setCadInspectorTab(id)}
-          >
-            <Icon size={14} />
-            {label}
-          </button>
-        ))}
-        <div className="spacer" />
-        <IconButton label={t('common.close')} onClick={() => setState({ panels: { ...panels, info: false } })} tipSide="none" className="sm">
-          <X size={15} />
-        </IconButton>
-      </div>
+      {isNestMode ? (
+        <div className="panel-head">
+          <LayoutGrid size={15} />
+          <b>{t('cad.nest.workbenchTitle')}</b>
+          <div className="spacer" />
+          <IconButton label={t('common.close')} onClick={() => setState({ panels: { ...panels, info: false } })} tipSide="none" className="sm">
+            <X size={15} />
+          </IconButton>
+        </div>
+      ) : (
+        <div className="panel-head tabs-head">
+          {tabs.map(({ id, icon: Icon, label }) => (
+            <button
+              key={id}
+              type="button"
+              className={cls('tab', tab === id && 'active')}
+              onClick={() => setCadInspectorTab(id)}
+            >
+              <Icon size={14} />
+              {label}
+            </button>
+          ))}
+          <div className="spacer" />
+          <IconButton label={t('common.close')} onClick={() => setState({ panels: { ...panels, info: false } })} tipSide="none" className="sm">
+            <X size={15} />
+          </IconButton>
+        </div>
+      )}
 
       <div className="panel-body cad-panel-scroll">
         {/* ─────────── TAB 1: 当前工具上下文 / 对象属性 ─────────── */}
-        {tab === 'props' && cadTool !== 'fillet' && cadTool !== 'array' && (
+        {!isNestMode && tab === 'props' && cadTool !== 'fillet' && cadTool !== 'array' && (
           <div className="cad-section">
             {/* 当前工具专属参数置于顶部 */}
             {cadTool === 'polygon' && (
@@ -811,7 +991,7 @@ export function CadInspectorPanel() {
         )}
 
         {/* ─────────── 上下文工具视图：CNC 角部/顶点处理 ─────────── */}
-        {tab === 'props' && cadTool === 'fillet' && (
+        {!isNestMode && tab === 'props' && cadTool === 'fillet' && (
           <div className="cad-section">
             <div className="cad-tool-banner">
               <b>{t('cad.tool.fillet')}</b>
@@ -981,7 +1161,7 @@ export function CadInspectorPanel() {
         )}
 
         {/* ─────────── 上下文工具视图：矩形 / 环形阵列 ─────────── */}
-        {tab === 'props' && cadTool === 'array' && (
+        {!isNestMode && tab === 'props' && cadTool === 'array' && (
           <div className="cad-section">
             <div className="cad-tool-banner">
               <b>{t('cad.tool.array')}</b>
@@ -1144,208 +1324,481 @@ export function CadInspectorPanel() {
           </div>
         )}
 
-        {/* ─────────── TAB 4: 重复线检查 & 自动闭合 ─────────── */}
-        {tab === 'check' && (
-          <div className="cad-section">
-            <div className="cad-card">
-              <div className="cad-card-title">
-                <CopyCheck size={14} /> {t('cad.overkill.title')}
-              </div>
-              <div className="cad-num-grid">
-                <label>
-                  {t('cad.check.tolerance')}
-                  <input type="number" step="0.005" min="0.0001" value={okTol} onChange={(e) => setOkTol(Number(e.target.value) || 0.01)} />
-                </label>
-                <label>
-                  {t('cad.overkill.minLen')}
-                  <input type="number" step="0.01" min="0" value={okMinLen} onChange={(e) => setOkMinLen(Number(e.target.value) || 0)} />
-                </label>
-              </div>
-              <label className="cad-checkbox">
-                <input type="checkbox" checked={okMerge} onChange={(e) => setOkMerge(e.target.checked)} />
-                <span>{t('cad.overkill.mergeCollinear')}</span>
-              </label>
-              <label className="cad-checkbox">
-                <input type="checkbox" checked={okIgnoreLayer} onChange={(e) => setOkIgnoreLayer(e.target.checked)} />
-                <span>{t('cad.overkill.ignoreLayer')}</span>
-              </label>
-              <div className="cad-btn-grid">
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => {
-                    const res = cadAnalyzeOverkill({
-                      tolerance: okTol,
-                      minLength: okMinLen,
-                      ignoreLayer: okIgnoreLayer,
-                      mergeCollinear: okMerge,
-                      removeMicro: true,
-                      onlySelection: false,
-                    });
-                    setOkReport(res);
-                    setCadDuplicateHighlight(true);
-                  }}
-                >
-                  {t('cad.overkill.scan')}
-                </button>
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  onClick={() => {
-                    cadApplyOverkill({
-                      tolerance: okTol,
-                      minLength: okMinLen,
-                      ignoreLayer: okIgnoreLayer,
-                      mergeCollinear: okMerge,
-                      removeMicro: true,
-                      onlySelection: false,
-                    });
-                    setOkReport(null);
-                  }}
-                >
-                  {t('cad.overkill.clean')}
-                </button>
-              </div>
-              {okReport && (
-                <div className="cad-report-box">
-                  <span>{t('cad.overkill.report', { dup: okReport.duplicateCount, ov: okReport.overlapCount, micro: okReport.microCount })}</span>
-                  {dupHighlight && (
-                    <button type="button" className="btn ghost sm" onClick={() => setCadDuplicateHighlight(false)}>
-                      {t('cad.check.clearHighlight')}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+        {/* ─────────── TAB 2: 加工体检（编辑模式下） ─────────── */}
+        {!isNestMode && tab === 'check' && (() => {
+          const okTotal = overkillReport
+            ? overkillReport.duplicateCount + overkillReport.overlapCount + overkillReport.microCount
+            : 0;
+          const openCount = openEndpoints.length;
+          const tightCount = millReport?.tightCorners.length ?? 0;
+          const gapCount = millReport?.narrowPassages.length ?? 0;
+          const millTotal = tightCount + gapCount;
+          const totalIssues = okTotal + openCount + millTotal;
+          const anyHighlightOn = dupHighlight || showOpenEndpoints || showMillability;
 
-            <div className="cad-card">
-              <div className="cad-card-title">
-                <Link2 size={14} /> {t('cad.close.title')}
-              </div>
-              <div className="cad-field-row">
-                <label>{t('cad.check.tolerance')}</label>
-                <div className="cad-unit-input">
-                  <input type="number" step="0.05" min="0.001" value={closeTol} onChange={(e) => setCloseTol(Number(e.target.value) || 0.1)} />
-                  <span>mm</span>
-                </div>
-              </div>
-              <div className="cad-field-row">
-                <label>{t('cad.close.strategy')}</label>
-                <select value={closeStrategy} onChange={(e) => setCloseStrategy(e.target.value as AutoCloseGapStrategy)}>
-                  <option value="midpoint">{t('cad.close.midpoint')}</option>
-                  <option value="extend">{t('cad.close.extend')}</option>
-                  <option value="bridge">{t('cad.close.bridge')}</option>
-                </select>
-              </div>
-              <label className="cad-checkbox">
-                <input
-                  type="checkbox"
-                  checked={showOpenEndpoints}
-                  onChange={(e) => setCadShowOpenEndpoints(e.target.checked)}
-                />
-                <span>{t('cad.close.showOpenEndpoints')}</span>
-              </label>
-              {showOpenEndpoints && (
-                <div className="cad-report-box">
-                  <span>{t('cad.close.openCount', { count: openEndpoints.length })}</span>
-                  {openEndpoints.length > 0 && (
+          const focusItem = <T,>(list: T[], idx: number, setIdx: (n: number) => void, delta: number, getPt: (item: T) => { x: number; y: number }) => {
+            if (!list.length) return;
+            const next = ((idx + delta) % list.length + list.length) % list.length;
+            setIdx(next);
+            cadFocusPoint(getPt(list[next]));
+          };
+
+          return (
+            <div className="cad-section">
+              {/* 体检总览 */}
+              <div className="cad-card cad-health-card">
+                    <div className="cad-health-head">
+                      {totalIssues === 0 ? (
+                        <CheckCircle2 size={15} className="cad-health-icon ok" />
+                      ) : (
+                        <AlertTriangle size={15} className={cls('cad-health-icon', openCount > 0 || gapCount > 0 ? 'err' : 'warn')} />
+                      )}
+                      <b>
+                        {totalIssues === 0
+                          ? t('cad.check.overviewReady')
+                          : t('cad.check.overviewIssues', { count: totalIssues })}
+                      </b>
+                    </div>
+
+                    <div className="cad-health-grid">
+                      <button
+                        type="button"
+                        className="cad-health-tile"
+                        onClick={() => setOpenAcc((p) => ({ ...p, overkill: true }))}
+                      >
+                        <span>{t('cad.check.metricOverkill')}</span>
+                        <b className={okTotal === 0 ? 'ok' : 'warn'}>{okTotal}</b>
+                      </button>
+                      <button
+                        type="button"
+                        className="cad-health-tile"
+                        onClick={() => setOpenAcc((p) => ({ ...p, close: true }))}
+                      >
+                        <span>{t('cad.check.metricOpen')}</span>
+                        <b className={openCount === 0 ? 'ok' : 'err'}>{openCount}</b>
+                      </button>
+                      <button
+                        type="button"
+                        className="cad-health-tile"
+                        onClick={() => setOpenAcc((p) => ({ ...p, mill: true }))}
+                      >
+                        <span>{t('cad.check.metricMill')}</span>
+                        <b className={millTotal === 0 ? 'ok' : gapCount > 0 ? 'err' : 'warn'}>{millTotal}</b>
+                      </button>
+                    </div>
+
                     <button
                       type="button"
-                      className="btn ghost sm"
+                      className="btn primary sm"
                       onClick={() => {
-                        const pt = openEndpoints[openFocusIdx % openEndpoints.length];
-                        cadFocusPoint(pt);
-                        setOpenFocusIdx((i) => i + 1);
+                        if (anyHighlightOn) {
+                          setCadDuplicateHighlight(false);
+                          setCadShowOpenEndpoints(false);
+                          cadToggleMillability(false);
+                          return;
+                        }
+                        setCadDuplicateHighlight(okTotal > 0);
+                        setCadShowOpenEndpoints(openCount > 0);
+                        cadToggleMillability(millTotal > 0);
+                        setOpenAcc((p) => ({
+                          ...p,
+                          overkill: okTotal > 0,
+                          close: openCount > 0,
+                          mill: millTotal > 0 || p.mill,
+                        }));
                       }}
                     >
-                      {t('cad.close.focusNext')}
+                      <ScanSearch size={14} />
+                      <span>{anyHighlightOn ? t('cad.check.clearAllHighlights') : t('cad.check.scanAll')}</span>
                     </button>
-                  )}
-                </div>
-              )}
-              <button
-                type="button"
-                className="btn primary sm"
-                onClick={() =>
-                  cadApplyAutoClose({
-                    tolerance: closeTol,
-                    strategy: closeStrategy,
-                    onlySelection: selectedEntities.length > 1,
-                  })
-                }
-              >
-                {t('cad.close.apply')}
-              </button>
-            </div>
+                  </div>
 
-            {/* CNC 刀具干涉 / 可达性体检 */}
+                  {/* 1. 重复线检查与清理 */}
+                  <div className="cad-acc-item">
+                    <div className="cad-acc-head">
+                      <button type="button" className="cad-acc-trigger" onClick={() => toggleAcc('overkill')}>
+                        <ChevronDown size={14} className={cls('cad-acc-chevron', openAcc.overkill && 'open')} />
+                        <CopyCheck size={14} />
+                        <span className="cad-acc-title">{t('cad.overkill.title')}</span>
+                        <span className={cls('cad-status-pill', okTotal === 0 ? 'ok' : 'warn')}>
+                          {okTotal === 0 ? t('cad.check.pass') : t('cad.check.countUnit', { count: okTotal })}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={cls('cad-acc-eye', dupHighlight && 'active')}
+                        title={t('cad.check.toggleHighlight')}
+                        aria-label={t('cad.check.toggleHighlight')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCadDuplicateHighlight(!dupHighlight);
+                        }}
+                      >
+                        {dupHighlight ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
+                    </div>
+                    {openAcc.overkill && (
+                      <div className="cad-acc-body">
+                        <div className="cad-report-box">
+                          <span>
+                            {okTotal > 0 && overkillReport
+                              ? t('cad.overkill.report', {
+                                  dup: overkillReport.duplicateCount,
+                                  ov: overkillReport.overlapCount,
+                                  micro: overkillReport.microCount,
+                                })
+                              : t('cad.check.overkillClean')}
+                          </span>
+                        </div>
+                        <Toggle label={t('cad.check.overkillHighlight')} checked={dupHighlight} onChange={setCadDuplicateHighlight} />
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={okTotal === 0}
+                          onClick={() => {
+                            cadApplyOverkill({
+                              tolerance: okTol,
+                              minLength: okMinLen,
+                              ignoreLayer: okIgnoreLayer,
+                              mergeCollinear: okMerge,
+                              removeMicro: true,
+                              onlySelection: false,
+                            });
+                          }}
+                        >
+                          {t('cad.overkill.clean')}
+                        </button>
+                        <details className="cad-adv-details">
+                          <summary>{t('cad.check.advancedParams')}</summary>
+                          <div className="cad-adv-body">
+                            <div className="cad-field-row">
+                              <label>{t('cad.check.tolerance')}</label>
+                              <NumInput value={okTol} min={0.0001} step={0.005} unit="mm" onCommit={setOkTol} />
+                            </div>
+                            <div className="cad-field-row">
+                              <label>{t('cad.overkill.minLen')}</label>
+                              <NumInput value={okMinLen} min={0} step={0.01} unit="mm" onCommit={setOkMinLen} />
+                            </div>
+                            <Toggle label={t('cad.overkill.mergeCollinear')} checked={okMerge} onChange={setOkMerge} />
+                            <Toggle label={t('cad.overkill.ignoreLayer')} checked={okIgnoreLayer} onChange={setOkIgnoreLayer} />
+                          </div>
+                        </details>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2. 自动合并与闭合轮廓 */}
+                  <div className="cad-acc-item">
+                    <div className="cad-acc-head">
+                      <button type="button" className="cad-acc-trigger" onClick={() => toggleAcc('close')}>
+                        <ChevronDown size={14} className={cls('cad-acc-chevron', openAcc.close && 'open')} />
+                        <Link2 size={14} />
+                        <span className="cad-acc-title">{t('cad.close.title')}</span>
+                        <span className={cls('cad-status-pill', openCount === 0 ? 'ok' : 'err')}>
+                          {openCount === 0 ? t('cad.check.pass') : t('cad.check.countUnit', { count: openCount })}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={cls('cad-acc-eye', showOpenEndpoints && 'active')}
+                        title={t('cad.check.toggleHighlight')}
+                        aria-label={t('cad.check.toggleHighlight')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCadShowOpenEndpoints(!showOpenEndpoints);
+                        }}
+                      >
+                        {showOpenEndpoints ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
+                    </div>
+                    {openAcc.close && (
+                      <div className="cad-acc-body">
+                        {openCount > 0 ? (
+                          <div className="cad-issue-row">
+                            <div className="cad-issue-meta">
+                              <span>{t('cad.close.openCount', { count: openCount })}</span>
+                            </div>
+                            <div className="cad-stepper">
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                title={t('cad.check.prevIssue')}
+                                onClick={() => {
+                                  if (!showOpenEndpoints) setCadShowOpenEndpoints(true);
+                                  focusItem(openEndpoints, openFocusIdx, setOpenFocusIdx, -1, (pt) => pt);
+                                }}
+                              >
+                                <ChevronLeft size={13} />
+                              </button>
+                              <span>
+                                {(openFocusIdx % openCount) + 1}/{openCount}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                title={t('cad.check.nextIssue')}
+                                onClick={() => {
+                                  if (!showOpenEndpoints) setCadShowOpenEndpoints(true);
+                                  focusItem(openEndpoints, openFocusIdx, setOpenFocusIdx, 1, (pt) => pt);
+                                }}
+                              >
+                                <ChevronRight size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="cad-report-box">
+                            <span>{t('cad.check.closeClean')}</span>
+                          </div>
+                        )}
+                        <Toggle label={t('cad.close.showOpenEndpoints')} checked={showOpenEndpoints} onChange={setCadShowOpenEndpoints} />
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={openCount === 0}
+                          onClick={() =>
+                            cadApplyAutoClose({
+                              tolerance: closeTol,
+                              strategy: closeStrategy,
+                              onlySelection: selectedEntities.length > 1,
+                            })
+                          }
+                        >
+                          {t('cad.close.apply')}
+                        </button>
+                        <details className="cad-adv-details">
+                          <summary>{t('cad.check.advancedParams')}</summary>
+                          <div className="cad-adv-body">
+                            <div className="cad-field-row">
+                              <label>{t('cad.check.tolerance')}</label>
+                              <NumInput value={closeTol} min={0.001} step={0.05} unit="mm" onCommit={setCloseTol} />
+                            </div>
+                            <div className="cad-field-row">
+                              <label>{t('cad.close.strategy')}</label>
+                              <select value={closeStrategy} onChange={(e) => setCloseStrategy(e.target.value as AutoCloseGapStrategy)}>
+                                <option value="midpoint">{t('cad.close.midpoint')}</option>
+                                <option value="extend">{t('cad.close.extend')}</option>
+                                <option value="bridge">{t('cad.close.bridge')}</option>
+                              </select>
+                            </div>
+                          </div>
+                        </details>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 3. CNC 刀具干涉体检 */}
+                  <div className="cad-acc-item">
+                    <div className="cad-acc-head">
+                      <button type="button" className="cad-acc-trigger" onClick={() => toggleAcc('mill')}>
+                        <ChevronDown size={14} className={cls('cad-acc-chevron', openAcc.mill && 'open')} />
+                        <ShieldCheck size={14} />
+                        <span className="cad-acc-title">{t('cad.pro.millTitle')}</span>
+                        <span className={cls('cad-status-pill', millTotal === 0 ? 'ok' : gapCount > 0 ? 'err' : 'warn')}>
+                          {millTotal === 0 ? t('cad.check.pass') : t('cad.check.countUnit', { count: millTotal })}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={cls('cad-acc-eye', showMillability && 'active')}
+                        title={t('cad.check.toggleHighlight')}
+                        aria-label={t('cad.check.toggleHighlight')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          cadToggleMillability(!showMillability);
+                        }}
+                      >
+                        {showMillability ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
+                    </div>
+                    {openAcc.mill && (
+                      <div className="cad-acc-body">
+                        <div className="cad-field-row">
+                          <label>{t('cad.pro.millDia')}</label>
+                          <NumInput value={millToolDia} min={0.5} step={0.5} unit="mm" onCommit={cadSetMillToolDia} />
+                        </div>
+                        <div className="cad-chip-row">
+                          {CUTTER_PRESETS.map((p) => {
+                            const d = p.r * 2;
+                            return (
+                              <button
+                                key={p.label}
+                                type="button"
+                                className={cls('cad-chip', Math.abs(millToolDia - d) < 1e-3 && 'active')}
+                                onClick={() => cadSetMillToolDia(d)}
+                              >
+                                {p.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <Toggle label={t('cad.pro.millShow')} checked={showMillability} onChange={cadToggleMillability} />
+
+                        {millTotal === 0 ? (
+                          <div className="cad-report-box">
+                            <span>{t('cad.check.millClean', { dia: millToolDia })}</span>
+                          </div>
+                        ) : (
+                          <>
+                            {tightCount > 0 && millReport && (
+                              <div className="cad-issue-block">
+                                <div className="cad-issue-row">
+                                  <div className="cad-issue-meta">
+                                    <span>{t('cad.check.tightCorners')}</span>
+                                    <span className="cad-status-pill warn">{t('cad.check.countUnit', { count: tightCount })}</span>
+                                  </div>
+                                  <div className="cad-stepper">
+                                    <button
+                                      type="button"
+                                      className="btn ghost sm"
+                                      title={t('cad.check.prevIssue')}
+                                      onClick={() => {
+                                        if (!showMillability) cadToggleMillability(true);
+                                        focusItem(millReport.tightCorners, cornerFocusIdx, setCornerFocusIdx, -1, (pt) => pt);
+                                      }}
+                                    >
+                                      <ChevronLeft size={13} />
+                                    </button>
+                                    <span>
+                                      {(cornerFocusIdx % tightCount) + 1}/{tightCount}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn ghost sm"
+                                      title={t('cad.check.nextIssue')}
+                                      onClick={() => {
+                                        if (!showMillability) cadToggleMillability(true);
+                                        focusItem(millReport.tightCorners, cornerFocusIdx, setCornerFocusIdx, 1, (pt) => pt);
+                                      }}
+                                    >
+                                      <ChevronRight size={13} />
+                                    </button>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => {
+                                    setCadFilletSettings({
+                                      type: 'dogbone',
+                                      mode: 'batch',
+                                      scope: 'innerRightAngles',
+                                      radius: Math.max(0.5, Number((millToolDia * 0.5).toFixed(3))),
+                                    });
+                                    setCadTool('fillet');
+                                  }}
+                                >
+                                  <Sparkles size={13} />
+                                  <span>{t('cad.check.fixDogbone')}</span>
+                                </button>
+                              </div>
+                            )}
+
+                            {gapCount > 0 && millReport && (
+                              <div className="cad-issue-block">
+                                <div className="cad-issue-row">
+                                  <div className="cad-issue-meta">
+                                    <span>{t('cad.check.narrowPassages')}</span>
+                                    <span className="cad-status-pill err">{t('cad.check.countUnit', { count: gapCount })}</span>
+                                  </div>
+                                  <div className="cad-stepper">
+                                    <button
+                                      type="button"
+                                      className="btn ghost sm"
+                                      title={t('cad.check.prevIssue')}
+                                      onClick={() => {
+                                        if (!showMillability) cadToggleMillability(true);
+                                        focusItem(millReport.narrowPassages, gapFocusIdx, setGapFocusIdx, -1, (p) => ({
+                                          x: (p.a.x + p.b.x) * 0.5,
+                                          y: (p.a.y + p.b.y) * 0.5,
+                                        }));
+                                      }}
+                                    >
+                                      <ChevronLeft size={13} />
+                                    </button>
+                                    <span>
+                                      {(gapFocusIdx % gapCount) + 1}/{gapCount}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn ghost sm"
+                                      title={t('cad.check.nextIssue')}
+                                      onClick={() => {
+                                        if (!showMillability) cadToggleMillability(true);
+                                        focusItem(millReport.narrowPassages, gapFocusIdx, setGapFocusIdx, 1, (p) => ({
+                                          x: (p.a.x + p.b.x) * 0.5,
+                                          y: (p.a.y + p.b.y) * 0.5,
+                                        }));
+                                      }}
+                                    >
+                                      <ChevronRight size={13} />
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="muted cad-small-hint">
+                                  <Crosshair size={11} className="inline-icon" />{' '}
+                                  {t('cad.check.gapDetail', {
+                                    gap: millReport.narrowPassages[gapFocusIdx % gapCount].gap.toFixed(2),
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {calibrateAccordion}
+
+                  <button type="button" className="btn ghost sm" onClick={() => switchCadSessionMode('nest')}>
+                    <LayoutGrid size={14} />
+                    <span>{t('cad.check.goToNesting')}</span>
+                  </button>
+            </div>
+          );
+        })()}
+
+        {/* ─────────── 独立工作台：排料下料 ─────────── */}
+        {isNestMode && (
+          <div className="cad-section">
+            {/* CNC 板材画板与工业化自动排料 */}
             <div className="cad-card">
               <div className="cad-card-title">
-                <ShieldCheck size={14} /> {t('cad.pro.millTitle')}
+                <LayoutGrid size={14} /> {t('cad.pro.sheetTitle')}
               </div>
-              <div className="cad-field-row">
-                <label>{t('cad.pro.millDia')}</label>
-                <div className="cad-unit-input">
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0.5"
-                    value={millToolDia}
-                    onChange={(e) => cadSetMillToolDia(Number(e.target.value) || 6)}
-                  />
-                  <span>mm</span>
-                </div>
-              </div>
-              <label className="cad-checkbox">
-                <input type="checkbox" checked={showMillability} onChange={(e) => cadToggleMillability(e.target.checked)} />
-                <span>{t('cad.pro.millShow')}</span>
-              </label>
-              {millReport && (
-                <div className="cad-report-box">
-                  <span>
-                    {t('cad.pro.millReport', {
-                      corners: millReport.tightCorners.length,
-                      gaps: millReport.narrowPassages.length,
-                    })}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* CNC 板材画板预设与利用率 + 自动排料 */}
-            <div className="cad-card">
-              <div className="cad-card-title">{t('cad.pro.sheetTitle')}</div>
-              <label className="cad-checkbox">
-                <input type="checkbox" checked={sheet.enabled} onChange={(e) => cadSetSheet({ enabled: e.target.checked })} />
-                <span>{t('cad.pro.sheetEnable')}</span>
-              </label>
+              <Toggle label={t('cad.pro.sheetEnable')} checked={sheet.enabled} onChange={(v) => cadSetSheet({ enabled: v })} />
               <div className="cad-chip-row">
-                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 1220, height: 2440, sheetCount: 1 })}>
-                  1220×2440
-                </button>
-                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 2440, height: 1220, sheetCount: 1 })}>
-                  2440×1220
-                </button>
-                <button type="button" className="cad-chip" onClick={() => cadSetSheet({ enabled: true, width: 600, height: 400, sheetCount: 1 })}>
-                  600×400
-                </button>
+                {SHEET_PRESETS.map((p) => {
+                  const active = Math.abs(sheet.width - p.w) < 0.5 && Math.abs(sheet.height - p.h) < 0.5;
+                  return (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className={cls('cad-chip', active && 'active')}
+                      onClick={() => cadSetSheet({ enabled: true, width: p.w, height: p.h, sheetCount: 1 })}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
               </div>
               <div className="cad-num-grid">
                 <label>
-                  W (mm)
-                  <input type="number" step="10" min="10" value={sheet.width} onChange={(e) => cadSetSheet({ width: Number(e.target.value) || 1220 })} />
+                  {t('cad.check.sheetWidth')}
+                  <NumInput value={sheet.width} min={10} step={10} unit="mm" onCommit={(w) => cadSetSheet({ width: w })} />
                 </label>
                 <label>
-                  H (mm)
-                  <input type="number" step="10" min="10" value={sheet.height} onChange={(e) => cadSetSheet({ height: Number(e.target.value) || 2440 })} />
+                  {t('cad.check.sheetHeight')}
+                  <NumInput value={sheet.height} min={10} step={10} unit="mm" onCommit={(h) => cadSetSheet({ height: h })} />
                 </label>
                 <label>
-                  {t('cad.pro.sheetMargin')}
-                  <input type="number" step="1" min="0" value={sheet.margin} onChange={(e) => cadSetSheet({ margin: Math.max(0, Number(e.target.value) || 0) })} />
+                  {t('cad.check.sheetMarginLabel')}
+                  <NumInput value={sheet.margin} min={0} step={1} unit="mm" onCommit={(m) => cadSetSheet({ margin: m })} />
                 </label>
                 <label>
-                  {t('cad.nest.gap')}
-                  <input type="number" step="1" min="0" value={nestGap} onChange={(e) => setNestGap(Math.max(0, Number(e.target.value) || 0))} />
+                  {t('cad.check.kerfLabel')}
+                  <NumInput value={nestGap} min={0} step={1} unit="mm" onCommit={setNestGap} />
                 </label>
               </div>
               <div className="cad-chip-row">
@@ -1360,67 +1813,185 @@ export function CadInspectorPanel() {
                   </button>
                 ))}
               </div>
-              <label className="cad-checkbox">
-                <input type="checkbox" checked={nestRot90} onChange={(e) => setNestRot90(e.target.checked)} />
-                <span>{t('cad.nest.allowRotate90')}</span>
-              </label>
-              {selectedEntities.length > 0 && (
-                <label className="cad-checkbox">
-                  <input type="checkbox" checked={nestOnlySel} onChange={(e) => setNestOnlySel(e.target.checked)} />
-                  <span>{t('cad.nest.onlySelection')}</span>
-                </label>
-              )}
+
+              <div className="cad-field-col" style={{ gap: 5 }}>
+                <span className="muted" style={{ fontSize: 11 }}>{t('cad.nest.cutMode')}</span>
+                <div className="cad-check-subtabs">
+                  <Segmented
+                    size="sm"
+                    value={nestCutMode}
+                    onChange={setNestCutMode}
+                    options={[
+                      { value: 'cnc', label: t('cad.nest.cutCnc') },
+                      { value: 'guillotine', label: t('cad.nest.cutGuillotine') },
+                      { value: 'commonLine', label: t('cad.nest.cutCommonLine') },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="cad-field-col" style={{ gap: 5 }}>
+                <span className="muted" style={{ fontSize: 11 }}>{t('cad.nest.rotMode')}</span>
+                <div className="cad-check-subtabs">
+                  <Segmented
+                    size="sm"
+                    value={nestRotMode}
+                    onChange={setNestRotMode}
+                    options={[
+                      { value: 'none', label: t('cad.nest.rotNone') },
+                      { value: '90', label: t('cad.nest.rot90') },
+                      { value: 'free', label: t('cad.nest.rotFree') },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <details className="cad-adv-details">
+                <summary>{t('cad.nest.industrialParams')}</summary>
+                <div className="cad-adv-body">
+                  <Toggle label={t('cad.nest.trueShape')} checked={nestTrueShape} onChange={setNestTrueShape} />
+                  <Toggle label={t('cad.nest.compareSheet')} checked={nestCompareSheet} onChange={setNestCompareSheet} />
+                  {selectedEntities.length > 0 && (
+                    <Toggle label={t('cad.nest.onlySelection')} checked={nestOnlySel} onChange={setNestOnlySel} />
+                  )}
+                  {nestRotMode !== 'none' && layers.length > 1 && (
+                    <div className="cad-field-col" style={{ gap: 4 }}>
+                      <span className="muted" style={{ fontSize: 11 }}>{t('cad.nest.grainLockLayers')}</span>
+                      <div className="cad-chip-row">
+                        {layers.map((l) => {
+                          const locked = nestGrainLayers.includes(l.name);
+                          return (
+                            <button
+                              key={l.name}
+                              type="button"
+                              className={cls('cad-chip', locked && 'active')}
+                              onClick={() =>
+                                setNestGrainLayers((prev) =>
+                                  prev.includes(l.name) ? prev.filter((x) => x !== l.name) : [...prev, l.name],
+                                )
+                              }
+                            >
+                              {l.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </details>
+
               {sheetStats && (
                 <div className="cad-report-box">
-                  <span>
-                    {t('cad.pro.sheetStats', { pct: sheetStats.utilization.toFixed(1) })} ·{' '}
+                  <span>{t('cad.pro.sheetStats', { pct: sheetStats.utilization.toFixed(1) })}</span>
+                  <span className={cls('cad-status-pill', sheetStats.fitsSheet ? 'ok' : 'err')}>
                     {sheetStats.fitsSheet ? t('cad.pro.sheetFits') : t('cad.pro.sheetOverflow')}
                   </span>
                 </div>
               )}
-              {nestReport && nestReport.partCount > 0 && (
-                <div className="cad-report-box">
-                  <span>
-                    {t('cad.nest.report', {
-                      placed: nestReport.placedCount,
-                      total: nestReport.partCount,
-                      sheets: nestReport.sheetCount,
-                      pct: nestReport.utilizationPct.toFixed(1),
-                    })}
-                  </span>
+
+              {nestProgress?.running ? (
+                <div className="cad-nest-progress">
+                  <div className="cad-nest-progress-head">
+                    <span>{t('cad.nest.running', { done: nestProgress.completed, total: nestProgress.total })}</span>
+                    <span>{t(nestProgress.roundKey as MessageKey)}</span>
+                  </div>
+                  <div className="progress">
+                    <div
+                      style={{
+                        width: `${Math.round((nestProgress.completed / Math.max(1, nestProgress.total)) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  {nestProgress.bestResult && (
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      {t('cad.nest.planMetrics', {
+                        pct: nestProgress.bestResult.utilizationPct.toFixed(1),
+                        uw: nestProgress.bestResult.lastSheetUsedWidth ?? 0,
+                        uh: nestProgress.bestResult.lastSheetUsedHeight ?? 0,
+                        rw: nestProgress.bestResult.remnantWidth ?? 0,
+                        rh: nestProgress.bestResult.remnantHeight ?? 0,
+                      })}
+                    </div>
+                  )}
+                  <button type="button" className="btn ghost sm" onClick={cadStopMultiNesting}>
+                    <Square size={12} />
+                    <span>{t('cad.nest.stopUseBest')}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="cad-nest-actions">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() =>
+                      cadStartMultiNesting({
+                        partGap: nestGap,
+                        cutMode: nestCutMode,
+                        rotationMode: nestRotMode,
+                        trueShape: nestTrueShape,
+                        compareSheetOrientations: nestCompareSheet,
+                        grainLockedLayers: nestGrainLayers,
+                        onlySelection: nestOnlySel,
+                      })
+                    }
+                  >
+                    <Sparkles size={13} />
+                    <span>{t('cad.nest.runMulti')}</span>
+                  </button>
+                  <button type="button" className="btn ghost sm" onClick={cadAlignToSheet}>
+                    {t('cad.check.alignShort')}
+                  </button>
                 </div>
               )}
-              <div className="cad-btn-grid">
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  onClick={() => setNestReport(cadRunAutoNesting({ partGap: nestGap, allowRotate90: nestRot90, onlySelection: nestOnlySel }))}
-                >
-                  {t('cad.nest.run')}
-                </button>
-                <button type="button" className="btn ghost sm" onClick={cadAlignToSheet}>
-                  {t('cad.pro.alignToSheet')}
-                </button>
-              </div>
             </div>
 
-            {/* 参考尺寸整图校准 */}
-            <div className="cad-card">
-              <div className="cad-card-title">{t('cad.pro.calibrateTitle')}</div>
-              <div className="cad-num-grid">
-                <label>
-                  {t('cad.pro.calMeasured')}
-                  <input type="number" step="any" min="0.001" value={calMeasured} onChange={(e) => setCalMeasured(Number(e.target.value) || 100)} />
-                </label>
-                <label>
-                  {t('cad.pro.calTarget')}
-                  <input type="number" step="any" min="0.001" value={calTarget} onChange={(e) => setCalTarget(Number(e.target.value) || 100)} />
-                </label>
+            {/* 多轮自动寻优 Top-K 方案推荐 */}
+            {nestPlans.length > 0 && (
+              <div className="cad-card">
+                <div className="cad-card-title">
+                  <Trophy size={14} /> {t('cad.nest.plansTitle')}
+                </div>
+                <div className="cad-nest-plans">
+                  {nestPlans.map((plan, idx) => {
+                    const active = plan.id === activeNestPlanId;
+                    const stratLabel =
+                      plan.strategyKey === 'rotatedSheet'
+                        ? `${t(STRATEGY_LABEL_KEYS[plan.strategyKey])} ${Math.round(plan.sheetWidth)}×${Math.round(plan.sheetHeight)}`
+                        : t(STRATEGY_LABEL_KEYS[plan.strategyKey]);
+                    return (
+                      <button
+                        key={plan.id}
+                        type="button"
+                        className={cls('cad-plan-card', active && 'active')}
+                        onClick={() => cadSelectNestingPlan(plan.id)}
+                      >
+                        <div className="cad-plan-top">
+                          <span className={cls('cad-plan-rank', idx === 0 && 'best')}>
+                            {idx === 0 ? `🏆 ${t('cad.nest.bestBadge')}` : `#${idx + 1}`}
+                          </span>
+                          <span className="cad-plan-strat">{stratLabel}</span>
+                          <span className="cad-status-pill ok">
+                            {t('cad.nest.sheetsBadge', { count: plan.result.sheetCount })}
+                          </span>
+                        </div>
+                        <div className="cad-plan-metrics">
+                          {t('cad.nest.planMetrics', {
+                            pct: plan.result.utilizationPct.toFixed(1),
+                            uw: plan.result.lastSheetUsedWidth ?? 0,
+                            uh: plan.result.lastSheetUsedHeight ?? 0,
+                            rw: plan.result.remnantWidth ?? 0,
+                            rh: plan.result.remnantHeight ?? 0,
+                          })}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <button type="button" className="btn primary sm" onClick={() => cadCalibrateScale(calMeasured, calTarget)}>
-                {t('cad.pro.calApply')}
-              </button>
-            </div>
+            )}
+
+            {calibrateAccordion}
           </div>
         )}
       </div>

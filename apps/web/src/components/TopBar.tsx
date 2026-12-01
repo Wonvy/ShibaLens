@@ -1,4 +1,4 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Lock, Maximize, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
 import {
   cadExportPureMachiningDxf,
@@ -6,9 +6,11 @@ import {
   cadImportSvgFile,
   createNewBlankDxf,
   enterCadEditMode,
+  enterCadNestMode,
   exitCadEditMode,
   saveCadDxf,
   setCadWorkMode,
+  switchCadSessionMode,
 } from '../cad/cadActions';
 import {
   applyBookmark,
@@ -74,6 +76,7 @@ export function TopBar() {
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const drawingSearchOpen = useStore((s) => s.drawingSearchOpen);
   const cadEditMode = useStore((s) => s.cadEditMode);
+  const cadSessionMode = useStore((s) => s.cadSessionMode);
   const workMode = useStore((s) => s.cadWorkMode);
   const cadDirty = useStore((s) => s.cadDirty);
   const bookmarksMap = useStore((s) => s.bookmarks);
@@ -281,9 +284,13 @@ export function TopBar() {
                 <Pencil size={14} />
                 <span>{t('cad.enterEdit')}</span>
               </button>
+              <button type="button" className="btn ghost sm cad-enter-btn" onClick={enterCadNestMode}>
+                <LayoutGrid size={14} />
+                <span>{t('cad.enterNest')}</span>
+              </button>
             </>
           )}
-          {drawing && cadEditMode && (
+          {drawing && cadEditMode && cadSessionMode === 'edit' && (
             <>
               <div className="cad-mode-switch" title={t('cad.workMode.hint')}>
                 <button
@@ -343,9 +350,66 @@ export function TopBar() {
                 <span>{t('cad.saveDxf')}</span>
                 {cadDirty && <span className="cad-dirty-dot" />}
               </button>
+              <button type="button" className="btn ghost sm" title={t('cad.enterNest')} onClick={() => switchCadSessionMode('nest')}>
+                <LayoutGrid size={14} />
+                <span>{t('cad.switchToNest')}</span>
+              </button>
               <button type="button" className="btn primary sm" onClick={() => void exitCadEditMode(true)}>
                 <Check size={14} />
                 <span>{t('cad.exitEdit')}</span>
+              </button>
+            </>
+          )}
+          {drawing && cadEditMode && cadSessionMode === 'nest' && (
+            <>
+              <Menu
+                align="center"
+                trigger={({ open, toggle }) => (
+                  <IconButton label={t('drawing.bg')} active={open || drawingBg !== 'theme'} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+                    <Contrast size={17} />
+                  </IconButton>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuLabel>{t('drawing.bg')}</MenuLabel>
+                    <MenuItem icon={<Monitor size={15} />} label={t('drawing.bgTheme')} checked={drawingBg === 'theme'} onClick={() => { setDrawingBackground('theme'); close(); }} />
+                    <MenuItem icon={<Moon size={15} />} label={t('drawing.bgDark')} checked={drawingBg === 'dark'} onClick={() => { setDrawingBackground('dark'); close(); }} />
+                    <MenuItem icon={<Sun size={15} />} label={t('drawing.bgLight')} checked={drawingBg === 'light'} onClick={() => { setDrawingBackground('light'); close(); }} />
+                  </>
+                )}
+              </Menu>
+              <div className="divider-v" />
+              <Menu
+                align="end"
+                trigger={({ toggle }) => (
+                  <button type="button" className="btn ghost sm" onClick={toggle}>
+                    <FileDown size={14} />
+                    <span>{t('cad.exportMenu')}</span>
+                  </button>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuItem icon={<Save size={14} />} label={t('cad.saveDxf')} onClick={() => { void saveCadDxf(); close(); }} />
+                    <MenuItem icon={<Scissors size={14} />} label={t('cad.exportPureDxf')} onClick={() => { void cadExportPureMachiningDxf(); close(); }} />
+                    <MenuSeparator />
+                    <MenuItem icon={<FileImage size={14} />} label={t('cad.exportSvg')} onClick={() => { void cadExportSvg(); close(); }} />
+                  </>
+                )}
+              </Menu>
+              <button type="button" className="btn ghost sm" onClick={() => void saveCadDxf()}>
+                <Save size={14} />
+                <span>{t('cad.saveDxf')}</span>
+                {cadDirty && <span className="cad-dirty-dot" />}
+              </button>
+              <button type="button" className="btn ghost sm" onClick={() => switchCadSessionMode('edit')}>
+                <Pencil size={14} />
+                <span>{t('cad.switchToEdit')}</span>
+              </button>
+              <button type="button" className="btn primary sm" onClick={() => void exitCadEditMode(true)}>
+                <Check size={14} />
+                <span>{t('cad.exitNest')}</span>
               </button>
             </>
           )}

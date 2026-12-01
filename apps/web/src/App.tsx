@@ -204,6 +204,7 @@ export function App() {
   const cubeRef = useRef<HTMLDivElement>(null);
   const model = useStore((s) => s.model);
   const cadEditMode = useStore((s) => s.cadEditMode);
+  const cadSessionMode = useStore((s) => s.cadSessionMode);
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const renderMode = useStore((s) => s.renderMode);
   const layout = useStore((s) => s.layout);
@@ -274,7 +275,7 @@ export function App() {
       <TopBar />
       {!cadEditMode && <DrawingSearch />}
       {!cadEditMode && <LayoutTabs />}
-      {model && cadEditMode && <CadToolbar />}
+      {model && cadEditMode && cadSessionMode === 'edit' && <CadToolbar />}
       {model && panels.tree && !panels.parts && (cadEditMode ? <CadLayerPanel /> : <ModelTree />)}
       {model && panels.parts && !model.flat && <PartsPanel />}
       {model && panels.info && (cadEditMode ? <CadInspectorPanel /> : <RightPanel />)}
@@ -284,7 +285,7 @@ export function App() {
       {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
       {!model && !loading && <EmptyState />}
       {model && (cadEditMode ? <CadHudBar /> : <StatusBar />)}
-      {model && cadEditMode && <CadConstraintBar />}
+      {model && cadEditMode && cadSessionMode === 'edit' && <CadConstraintBar />}
       {model && cadEditMode && <CadContextMenu />}
       <LoadingOverlay />
       {dragging && <DropOverlay />}

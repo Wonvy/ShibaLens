@@ -4,6 +4,7 @@ use tauri::Emitter;
 use tauri::Manager;
 
 mod share;
+mod thumbnails;
 
 /// 启动参数里带的文件（Windows / Linux 双击关联文件时）以及 macOS 「打开方式」传进来的文件，
 /// 先存起来，等前端准备好后来取。
@@ -42,6 +43,8 @@ pub fn run() {
             share::share_sync_send,
             share::share_access,
             share::share_activity,
+            thumbnails::inspect_thumbnails,
+            thumbnails::reveal_in_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShibaLens")

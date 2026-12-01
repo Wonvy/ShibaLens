@@ -30,6 +30,45 @@ export interface UpdateInfo {
   date?: string;
 }
 
+export type ThumbnailCategory = 'cad' | '3d';
+
+export type ThumbnailHandlerSource =
+  | 'extension'
+  | 'userChoice'
+  | 'progId'
+  | 'systemAssoc'
+  | 'openWith'
+  | 'wildcard'
+  | 'quicklook'
+  | 'thumbnailer';
+
+export interface ThumbnailHandlerInfo {
+  program: string;
+  description?: string;
+  company?: string;
+  binaryPath?: string;
+  fileExists: boolean;
+  clsid?: string;
+  kind: string;
+  source: ThumbnailHandlerSource;
+  sourceDetail?: string;
+}
+
+export interface FormatThumbnailEntry {
+  ext: string;
+  label: string;
+  category: ThumbnailCategory;
+  supportedByApp: boolean;
+  progId?: string;
+  active: ThumbnailHandlerInfo | null;
+  alternates: ThumbnailHandlerInfo[];
+}
+
+export interface ThumbnailInspection {
+  platform: 'windows' | 'macos' | 'linux' | 'unsupported';
+  entries: FormatThumbnailEntry[];
+}
+
 /** 在线更新（只有桌面端有） */
 export interface Updater {
   check(): Promise<UpdateInfo | null>;
@@ -140,6 +179,10 @@ export interface Platform {
   readonly updater?: Updater;
   /** 应用外部要求打开的文件（桌面端的文件关联、拖到程序图标上） */
   onOpenFiles?(handler: (files: File[]) => void): () => void;
+  /** 查看本机 3D / CAD 格式引用的系统缩略图处理程序（仅桌面端可用） */
+  inspectThumbnails?(): Promise<ThumbnailInspection>;
+  /** 在系统文件管理器中定位文件（仅桌面端可用） */
+  revealInFolder?(path: string): Promise<void>;
 }
 
 /** 浏览器存储可能被禁用（隐私模式、第三方嵌入等），所有读写都要容错 */

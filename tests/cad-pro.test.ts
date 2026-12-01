@@ -19,8 +19,9 @@ import {
   measureSelectionRelation,
 } from '../apps/web/src/cad/constraints';
 import { CadDocument } from '../apps/web/src/cad/document';
-import { dist, entityBBox, evalCubic, makeRectVertices, polylineSignedArea } from '../apps/web/src/cad/geometry2d';
-import { applyAutoNesting, extractNestingParts } from '../apps/web/src/cad/nesting';
+import { dist, entityBBox, entityToSegments, evalCubic, makeRectVertices, pointToSegmentDist, polylineSignedArea, segmentSegmentIntersection } from '../apps/web/src/cad/geometry2d';
+import { applyAutoNesting, extractNestingParts, extractSerializableParts } from '../apps/web/src/cad/nesting';
+import { runMultiStrategyNesting } from '../apps/web/src/cad/nestingCore';
 import {
   bendPolylineSegmentToPoint,
   convertPathToBiArcPolyline,
@@ -562,5 +563,385 @@ describe('CNC 2D Auto-Nesting (自动排料)', () => {
     expect(cEdge.center.y - boxPanel.maxY).toBeCloseTo(0, 3);
     expect(cInner.center.x - boxPanel.minX).toBeCloseTo(50, 3);
     expect(cInner.center.y - boxPanel.minY).toBeCloseTo(50, 3);
+  });
+
+  it('compacts cabinet panels onto portrait 1220x2440 leaving large clean top remnant', () => {
+    const doc = CadDocument.createBlank('mm');
+    // 模拟典型板式家具柜体拆单件（侧板/顶底板/层板/背板条/抽屉面板）
+    const sizes: [number, number][] = [
+      [780, 480],
+      [780, 480],
+      [560, 480],
+      [560, 480],
+      [520, 440],
+      [520, 440],
+      [520, 120],
+      [520, 120],
+      [480, 180],
+      [480, 180],
+    ];
+    const ids: number[] = [];
+    for (let i = 0; i < sizes.length; i++) {
+      const [w, h] = sizes[i];
+      const e = doc.addEntity({
+        type: 'LWPOLYLINE',
+        layer: '0',
+        closed: true,
+        vertices: makeRectVertices({ x: i * 900, y: 0 }, { x: i * 900 + w, y: h }),
+      }, false);
+      ids.push(e.id);
+    }
+
+    const res = applyAutoNesting(doc, {
+      sheetWidth: 1220,
+      sheetHeight: 2440,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: true,
+    });
+    expect(res.sheetCount).toBe(1);
+    expect(res.placedCount).toBe(10);
+    expect(res.unplacedCount).toBe(0);
+    // 总面积 ~2.12m²，在 1200mm 宽可用区下排高应紧凑控制在 1900mm 内，留出整块上方余料
+    expect(res.lastSheetUsedHeight!).toBeLessThanOrEqual(1900);
+    expect(res.remnantHeight!).toBeGreaterThanOrEqual(500);
+
+    const boxes = ids.map((id) => entityBBox(doc.getEntity(id)!));
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        const gapX = Math.max(b.minX - a.maxX, a.minX - b.maxX);
+        const gapY = Math.max(b.minY - a.maxY, a.minY - b.maxY);
+        expect(Math.max(gapX, gapY)).toBeGreaterThanOrEqual(6 - 1e-3);
+      }
+    }
+  });
+
+  it('packs 10 mixed panels totaling ~83% of usable area onto a single sheet', () => {
+    const doc = CadDocument.createBlank('mm');
+    const panels: [number, number][] = [
+      [560, 360],
+      [390, 360],
+      [410, 300],
+      [290, 300],
+      [240, 300],
+      [330, 220],
+      [240, 220],
+      [190, 105],
+      [190, 105],
+      [175, 220],
+    ];
+    const ids: number[] = [];
+    for (let i = 0; i < panels.length; i++) {
+      const [w, h] = panels[i];
+      const e = doc.addEntity({
+        type: 'LWPOLYLINE',
+        layer: '0',
+        closed: true,
+        vertices: makeRectVertices({ x: 0, y: i * 500 }, { x: w, y: i * 500 + h }),
+      }, false);
+      ids.push(e.id);
+    }
+
+    const res = applyAutoNesting(doc, {
+      sheetWidth: 1020,
+      sheetHeight: 1020,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: true,
+    });
+    expect(res.sheetCount).toBe(1);
+    expect(res.placedCount).toBe(10);
+    expect(res.unplacedCount).toBe(0);
+
+    const boxes = ids.map((id) => entityBBox(doc.getEntity(id)!));
+    for (const b of boxes) {
+      expect(b.minX).toBeGreaterThanOrEqual(10 - 1e-4);
+      expect(b.minY).toBeGreaterThanOrEqual(10 - 1e-4);
+      expect(b.maxX).toBeLessThanOrEqual(1010 + 1e-4);
+      expect(b.maxY).toBeLessThanOrEqual(1010 + 1e-4);
+    }
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        const gapX = Math.max(b.minX - a.maxX, a.minX - b.maxX);
+        const gapY = Math.max(b.minY - a.maxY, a.minY - b.maxY);
+        expect(Math.max(gapX, gapY)).toBeGreaterThanOrEqual(6 - 1e-3);
+      }
+    }
+  });
+
+  it('interlocks two L-shaped concave panels via 180-degree true-shape nesting onto 1 sheet', () => {
+    const doc = CadDocument.createBlank('mm');
+    const makeL = (ox: number, oy: number) =>
+      doc.addEntity({
+        type: 'LWPOLYLINE',
+        layer: '0',
+        closed: true,
+        vertices: [
+          { x: ox, y: oy },
+          { x: ox + 400, y: oy },
+          { x: ox + 400, y: oy + 140 },
+          { x: ox + 140, y: oy + 140 },
+          { x: ox + 140, y: oy + 400 },
+          { x: ox, y: oy + 400 },
+        ],
+      }, false);
+
+    const l1 = makeL(0, 0);
+    const l2 = makeL(500, 0);
+
+    // 可用区 560×420：两个 400×400 AABB 无法并排，必须利用 180° 凹槽互嵌才放得进 1 张板
+    const res = applyAutoNesting(doc, {
+      sheetWidth: 580,
+      sheetHeight: 440,
+      margin: 10,
+      partGap: 8,
+      allowRotate90: false,
+    });
+    expect(res.sheetCount).toBe(1);
+    expect(res.placedCount).toBe(2);
+    expect(res.unplacedCount).toBe(0);
+
+    const e1 = doc.getEntity(l1.id)!;
+    const e2 = doc.getEntity(l2.id)!;
+    const b1 = entityBBox(e1);
+    const b2 = entityBBox(e2);
+    for (const b of [b1, b2]) {
+      expect(b.minX).toBeGreaterThanOrEqual(10 - 1e-4);
+      expect(b.minY).toBeGreaterThanOrEqual(10 - 1e-4);
+      expect(b.maxX).toBeLessThanOrEqual(570 + 1e-4);
+      expect(b.maxY).toBeLessThanOrEqual(430 + 1e-4);
+    }
+
+    const segs1 = entityToSegments(e1);
+    const segs2 = entityToSegments(e2);
+    let minClear = Infinity;
+    for (const [a1, a2] of segs1) {
+      for (const [b1s, b2s] of segs2) {
+        expect(segmentSegmentIntersection(a1, a2, b1s, b2s)).toBeNull();
+        minClear = Math.min(
+          minClear,
+          pointToSegmentDist(a1, b1s, b2s).dist,
+          pointToSegmentDist(a2, b1s, b2s).dist,
+          pointToSegmentDist(b1s, a1, a2).dist,
+          pointToSegmentDist(b2s, a1, a2).dist,
+        );
+      }
+    }
+    expect(minClear).toBeGreaterThanOrEqual(8 - 1e-3);
+  });
+
+  it('supports strict Guillotine panel-saw mode with zero overlap and full kerf', () => {
+    const doc = CadDocument.createBlank('mm');
+    const ids: number[] = [];
+    const sizes: [number, number][] = [
+      [500, 300],
+      [400, 300],
+      [300, 250],
+      [250, 200],
+      [200, 150],
+      [180, 120],
+    ];
+    for (let i = 0; i < sizes.length; i++) {
+      const [w, h] = sizes[i];
+      const e = doc.addEntity({
+        type: 'LWPOLYLINE',
+        layer: '0',
+        closed: true,
+        vertices: makeRectVertices({ x: i * 600, y: 0 }, { x: i * 600 + w, y: h }),
+      }, false);
+      ids.push(e.id);
+    }
+
+    const res = applyAutoNesting(doc, {
+      sheetWidth: 1020,
+      sheetHeight: 820,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: true,
+      cutMode: 'guillotine',
+    });
+    expect(res.sheetCount).toBe(1);
+    expect(res.placedCount).toBe(6);
+    expect(res.unplacedCount).toBe(0);
+
+    const boxes = ids.map((id) => entityBBox(doc.getEntity(id)!));
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        const gapX = Math.max(b.minX - a.maxX, a.minX - b.maxX);
+        const gapY = Math.max(b.minY - a.maxY, a.minY - b.maxY);
+        expect(Math.max(gapX, gapY)).toBeGreaterThanOrEqual(6 - 1e-3);
+      }
+    }
+  });
+
+  it('packs tighter with Common-Line cutting than positive kerf gap', () => {
+    const makeDoc = () => {
+      const d = CadDocument.createBlank('mm');
+      for (let i = 0; i < 4; i++) {
+        d.addEntity({
+          type: 'LWPOLYLINE',
+          layer: '0',
+          closed: true,
+          vertices: makeRectVertices({ x: i * 300, y: 0 }, { x: i * 300 + 250, y: 200 }),
+        }, false);
+      }
+      return d;
+    };
+
+    const normalRes = applyAutoNesting(makeDoc(), {
+      sheetWidth: 520,
+      sheetHeight: 420,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: false,
+      cutMode: 'cnc',
+    });
+    // 可用区 500×400：4 块 250×200 在 6mm 刀缝下每板仅放 1 块（共 4 张板），共边切 0 刀缝刚好严丝合缝放进 1 张板
+    expect(normalRes.sheetCount).toBe(4);
+
+    const commonRes = applyAutoNesting(makeDoc(), {
+      sheetWidth: 520,
+      sheetHeight: 420,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: false,
+      cutMode: 'commonLine',
+    });
+    expect(commonRes.sheetCount).toBe(1);
+    expect(commonRes.placedCount).toBe(4);
+  });
+
+  it('nests smaller parts inside a large closed cutout (Part-in-Hole)', () => {
+    const doc = CadDocument.createBlank('mm');
+    // 外框 500×500（[0..500]×[0..500]），内部大镂空孔 340×340（[80..420]×[80..420]）
+    const frame = doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: makeRectVertices({ x: 0, y: 0 }, { x: 500, y: 500 }),
+    }, false);
+    const cutout = doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: makeRectVertices({ x: 80, y: 80 }, { x: 420, y: 420 }),
+    }, false);
+    // 独立小支架 200×150
+    const bracket = doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: makeRectVertices({ x: 700, y: 0 }, { x: 900, y: 150 }),
+    }, false);
+
+    // 540×540 板材（可用区 520×520）：若不孔内套裁需要 2 张板，套进内孔仅需 1 张板
+    const res = applyAutoNesting(doc, {
+      sheetWidth: 540,
+      sheetHeight: 540,
+      margin: 10,
+      partGap: 8,
+      allowRotate90: true,
+      trueShape: true,
+    });
+    expect(res.sheetCount).toBe(1);
+    expect(res.placedCount).toBe(2);
+
+    const bCutout = entityBBox(doc.getEntity(cutout.id)!);
+    const bBracket = entityBBox(doc.getEntity(bracket.id)!);
+    const bFrame = entityBBox(doc.getEntity(frame.id)!);
+    expect(bFrame.minX).toBeCloseTo(10, 3);
+    expect(bBracket.minX).toBeGreaterThanOrEqual(bCutout.minX + 8 - 1e-3);
+    expect(bBracket.minY).toBeGreaterThanOrEqual(bCutout.minY + 8 - 1e-3);
+    expect(bBracket.maxX).toBeLessThanOrEqual(bCutout.maxX - 8 + 1e-3);
+    expect(bBracket.maxY).toBeLessThanOrEqual(bCutout.maxY - 8 + 1e-3);
+  });
+
+  it('aligns diagonally tilted parts via free-angle rotation mode', () => {
+    const doc = CadDocument.createBlank('mm');
+    // 45° 倾斜的 480×60 长条（AABB 约 381×381，放不进 540×120 窄条板，旋转对齐后 480×60 轻松放入）
+    const diag = Math.SQRT1_2;
+    const len = 480;
+    const wid = 60;
+    const p0 = { x: 0, y: 0 };
+    const p1 = { x: len * diag, y: len * diag };
+    const p2 = { x: p1.x - wid * diag, y: p1.y + wid * diag };
+    const p3 = { x: -wid * diag, y: wid * diag };
+    doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: [p0, p1, p2, p3],
+    }, false);
+
+    const locked90 = applyAutoNesting(doc, {
+      sheetWidth: 540,
+      sheetHeight: 120,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: true,
+      rotationMode: '90',
+    });
+    expect(locked90.unplacedCount).toBe(1);
+
+    const doc2 = CadDocument.createBlank('mm');
+    doc2.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: [p0, p1, p2, p3],
+    }, false);
+    const freeRes = applyAutoNesting(doc2, {
+      sheetWidth: 540,
+      sheetHeight: 120,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: true,
+      rotationMode: 'free',
+    });
+    expect(freeRes.placedCount).toBe(1);
+    expect(freeRes.unplacedCount).toBe(0);
+  });
+
+  it('ranks Top-K recommendations in runMultiStrategyNesting and compares sheet orientations', () => {
+    const doc = CadDocument.createBlank('mm');
+    // 一件 1800×400 零件在 1220×2440（锁旋转）上放得下，但对比横板 2440×1220；另加一件 1000×500
+    doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: makeRectVertices({ x: 0, y: 0 }, { x: 1800, y: 400 }),
+    }, false);
+    doc.addEntity({
+      type: 'LWPOLYLINE',
+      layer: '0',
+      closed: true,
+      vertices: makeRectVertices({ x: 0, y: 500 }, { x: 1000, y: 1000 }),
+    }, false);
+
+    const options = {
+      sheetWidth: 1220,
+      sheetHeight: 2440,
+      margin: 10,
+      partGap: 6,
+      allowRotate90: false,
+      rotationMode: 'none' as const,
+      compareSheetOrientations: true,
+    };
+    const parts = extractSerializableParts(doc, options);
+    const progressEvents: number[] = [];
+    const { topPlans } = runMultiStrategyNesting(parts, options, (p) => progressEvents.push(p.completed));
+
+    expect(progressEvents.length).toBe(12);
+    expect(topPlans.length).toBeGreaterThanOrEqual(2);
+    // 锁旋转时 1800×400 放不进竖板 1220 宽，横板 2440×1220 应以 0 未排件排在第一推荐位
+    expect(topPlans[0].result.unplacedCount).toBe(0);
+    expect(topPlans[0].sheetWidth).toBe(2440);
+    expect(topPlans[0].sheetHeight).toBe(1220);
   });
 });

@@ -71,6 +71,58 @@ import type {
   Vec2,
 } from './types';
 
+/** 亮色背景下把高明度 CAD 图层色（黄、青、荧光绿等）压暗以保证对比度，不改写文档原始颜色 */
+export function adjustCadColorForLightBg(hex: string): string {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return hex;
+  const raw = m[1];
+  const full = raw.length === 3 ? raw.replace(/(.)/g, '$1$1') : raw;
+  const r = parseInt(full.slice(0, 2), 16) / 255;
+  const g = parseInt(full.slice(2, 4), 16) / 255;
+  const b = parseInt(full.slice(4, 6), 16) / 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (lum <= 0.52) return hex;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  const l = Math.min((max + min) / 2, 0.4);
+  if (max !== min) {
+    const d = max - min;
+    const origL = (max + min) / 2;
+    s = origL > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h /= 6;
+  }
+
+  let r2: number;
+  let g2: number;
+  let b2: number;
+  if (s === 0) {
+    r2 = g2 = b2 = l;
+  } else {
+    const hue2rgb = (p: number, q: number, t: number) => {
+      let tt = t;
+      if (tt < 0) tt += 1;
+      if (tt > 1) tt -= 1;
+      if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+      if (tt < 1 / 2) return q;
+      if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    r2 = hue2rgb(p, q, h + 1 / 3);
+    g2 = hue2rgb(p, q, h);
+    b2 = hue2rgb(p, q, h - 1 / 3);
+  }
+  const toHex = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0');
+  return `#${toHex(r2)}${toHex(g2)}${toHex(b2)}`;
+}
+
 const makeSvgCursor = (svg: string, hx: number, hy: number, fallback = 'crosshair') =>
   `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hx} ${hy}, ${fallback}`;
 
@@ -109,6 +161,7 @@ export interface CadEditorSyncState {
 }
 
 export interface CadEditorConfig {
+  sessionMode?: 'edit' | 'nest';
   workMode: CadWorkMode;
   tool: CadTool;
   activeLayer: string;
@@ -1621,6 +1674,7 @@ export class CadEditorController {
     }
 
     if (mod || e.altKey) return;
+    if (this.config.sessionMode === 'nest') return;
 
     // 绘图/变换过程中直接在画布敲数字/坐标实现 AutoCAD 直接距离输入（DDE）
     const isActiveStep = this.drawPoints.length > 0 || (this.transformStep !== null && this.transformStep.kind !== 'offset');
@@ -1665,7 +1719,7 @@ export class CadEditorController {
       this.spaceDown = false;
       this.panDrag = null;
       this.updateCanvasCursor(e.shiftKey, e.altKey);
-      if (wasQuickTap && this.config.workMode === 'cad') {
+      if (wasQuickTap && this.config.workMode === 'cad' && this.config.sessionMode !== 'nest') {
         if (this.config.tool === 'polyline' && this.drawPoints.length >= 2) {
           this.finishPolyline(false);
         } else if (this.config.tool === 'pen' && this.penNodes.length >= 2) {
@@ -2041,7 +2095,7 @@ export class CadEditorController {
     const layer = this.doc.getLayer(layerName);
     const c = layer?.color ?? 'auto';
     if (c === 'auto') return lightBg ? '#182030' : '#f0f4fa';
-    return c;
+    return lightBg ? adjustCadColorForLightBg(c) : c;
   }
 
   private draw(): void {

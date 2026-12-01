@@ -23,7 +23,9 @@ import { CadDocument } from './document';
 import { CadEditorController } from './editorController';
 import { batchApplyFilletToPolylines, previewBatchFillet } from './fillet';
 import { entitiesBBox } from './geometry2d';
-import { applyAutoNesting } from './nesting';
+import { applyAutoNesting, applyNestingPlanToDoc, extractSerializableParts } from './nesting';
+import { runMultiStrategyNesting, type SerializablePart } from './nestingCore';
+import type { NestingWorkerResponse } from './nesting.worker';
 import { offsetEntity } from './offset';
 import { analyzeDuplicates, applyOverkill } from './overkill';
 import { convertPathToBiArcPolyline } from './pen';
@@ -39,7 +41,10 @@ import type {
   FilletBatchScope,
   FilletInteractionMode,
   MillabilityReport,
+  NestingCutMode,
+  NestingPlanCandidate,
   NestingResult,
+  NestingRotationMode,
   OverkillAnalysis,
   OverkillOptions,
   PolarArrayOptions,
@@ -49,6 +54,24 @@ import type {
 } from './types';
 
 let controller: CadEditorController | null = null;
+let nestingWorker: Worker | null = null;
+let nestingBaseEntities: CadEntity[] | null = null;
+let nestingPartsSnapshot: SerializablePart[] | null = null;
+let nestingUndoRecorded = false;
+let nestingApplyingPlan = false;
+let nestingLatestPlans: NestingPlanCandidate[] = [];
+let nestingActivePartGap = 6;
+
+function resetNestingSession(terminateWorker = true): void {
+  if (terminateWorker && nestingWorker) {
+    nestingWorker.terminate();
+    nestingWorker = null;
+  }
+  nestingBaseEntities = null;
+  nestingPartsSnapshot = null;
+  nestingUndoRecorded = false;
+  nestingLatestPlans = [];
+}
 
 export function getCadController(): CadEditorController | null {
   return controller;
@@ -62,6 +85,7 @@ function syncControllerConfig(): void {
   if (!controller) return;
   const s = getState();
   controller.updateConfig({
+    sessionMode: s.cadSessionMode,
     workMode: s.cadWorkMode,
     tool: s.cadTool,
     activeLayer: s.cadActiveLayer,
@@ -93,6 +117,7 @@ export function setCadWorkMode(mode: CadWorkMode): void {
 }
 
 export function setCadTool(tool: CadTool): void {
+  if (getState().cadSessionMode === 'nest' && tool !== 'select') return;
   const patch: Partial<ReturnType<typeof getState>> = { cadTool: tool, cadContextMenu: null, cadCmdBuffer: '' };
   if (['fillet', 'array', 'node', 'chamfer', 'polygon', 'offset'].includes(tool)) {
     patch.cadInspectorTab = 'props';
@@ -180,9 +205,13 @@ export function setCadArrayPreview(patch: Partial<{ mode: 'rect' | 'polar'; rect
   syncControllerConfig();
 }
 
-export function enterCadEditMode(): void {
+function startCadSession(mode: 'edit' | 'nest'): void {
   const viewer = getViewer();
-  if (!viewer || getState().cadEditMode) return;
+  if (!viewer) return;
+  if (getState().cadEditMode) {
+    switchCadSessionMode(mode);
+    return;
+  }
   const raw = viewer.getDrawingData() as DrawingData | null;
   const doc = raw ? CadDocument.fromDrawingData(raw) : CadDocument.createBlank('mm');
 
@@ -190,20 +219,26 @@ export function enterCadEditMode(): void {
   const st = getState();
   if (st.panels.measure) viewer.setMeasureTool(null);
 
+  resetNestingSession();
   const defaultLayer = doc.layers.find((l) => l.visible)?.name ?? doc.layers[0]?.name ?? '0';
   setState({
     cadEditMode: true,
+    cadSessionMode: mode,
     cadDirty: false,
     cadTool: 'select',
     cadInspectorTab: 'props',
     cadActiveLayer: defaultLayer,
     cadSelectedIds: [],
     cadDocVersion: Date.now(),
+    cadSheet: mode === 'nest' ? { ...st.cadSheet, enabled: true } : st.cadSheet,
     cadFilletHint: null,
     cadShowOpenEndpoints: false,
     cadDuplicateHighlight: false,
     cadContextMenu: null,
     cadTextPrompt: null,
+    cadNestingProgress: null,
+    cadNestingPlans: [],
+    cadActiveNestingPlanId: null,
     canUndo: false,
     canRedo: false,
     panels: { ...st.panels, tree: true, info: true, measure: false, explode: false, clip: false },
@@ -215,6 +250,7 @@ export function enterCadEditMode(): void {
     viewer,
     doc,
     {
+      sessionMode: s.cadSessionMode,
       workMode: s.cadWorkMode,
       tool: s.cadTool,
       activeLayer: s.cadActiveLayer,
@@ -240,6 +276,12 @@ export function enterCadEditMode(): void {
     },
     {
       onStateChange: (p) => {
+        if (p.docVersion !== undefined && !nestingApplyingPlan && nestingBaseEntities) {
+          nestingBaseEntities = null;
+          nestingPartsSnapshot = null;
+          nestingUndoRecorded = false;
+          setState({ cadNestingPlans: [], cadActiveNestingPlanId: null });
+        }
         setState((cur) => ({
           cadTool: p.tool ?? cur.cadTool,
           cadActiveLayer: p.activeLayer ?? cur.cadActiveLayer,
@@ -278,11 +320,38 @@ export function enterCadEditMode(): void {
   );
 }
 
+export function enterCadEditMode(): void {
+  startCadSession('edit');
+}
+
+export function enterCadNestMode(): void {
+  startCadSession('nest');
+}
+
+export function switchCadSessionMode(mode: 'edit' | 'nest'): void {
+  if (!getState().cadEditMode) {
+    startCadSession(mode);
+    return;
+  }
+  setState((cur) => ({
+    cadSessionMode: mode,
+    cadTool: 'select',
+    cadContextMenu: null,
+    cadCmdBuffer: '',
+    cadMeasureResult: null,
+    cadFilletHint: null,
+    cadSheet: mode === 'nest' ? { ...cur.cadSheet, enabled: true } : cur.cadSheet,
+    panels: { ...cur.panels, info: true },
+  }));
+  syncControllerConfig();
+  controller?.scheduleDraw();
+}
+
 export async function exitCadEditMode(applyChanges = true): Promise<void> {
   const viewer = getViewer();
   const ctrl = controller;
   if (!ctrl) {
-    setState({ cadEditMode: false });
+    setState({ cadEditMode: false, cadSessionMode: 'edit' });
     return;
   }
   const doc = ctrl.doc;
@@ -305,11 +374,16 @@ export async function exitCadEditMode(applyChanges = true): Promise<void> {
     viewer.setEditMode(false);
   }
 
+  resetNestingSession();
   setState({
     cadEditMode: false,
+    cadSessionMode: 'edit',
     cadSelectedIds: [],
     cadContextMenu: null,
     cadTextPrompt: null,
+    cadNestingProgress: null,
+    cadNestingPlans: [],
+    cadActiveNestingPlanId: null,
     cadShowOpenEndpoints: false,
     cadDuplicateHighlight: false,
     cadShowMillability: false,
@@ -789,10 +863,11 @@ export function runCadCommand(raw: string): void {
       cadUngroupSelection();
       break;
     case 'overkill':
-      setState({ cadInspectorTab: 'check' });
+      switchCadSessionMode('edit');
+      setState((cur) => ({ cadInspectorTab: 'check', panels: { ...cur.panels, info: true } }));
       break;
     case 'nest':
-      setState((cur) => ({ cadInspectorTab: 'check', panels: { ...cur.panels, info: true } }));
+      switchCadSessionMode('nest');
       break;
     case 'save':
       void saveCadDxf();
@@ -1123,4 +1198,194 @@ export function cadRunAutoNesting(opts: {
     });
   }
   return res;
+}
+
+export function cadSelectNestingPlan(planId: string): NestingResult | null {
+  if (!controller || !nestingBaseEntities || !nestingPartsSnapshot) return null;
+  const plan =
+    getState().cadNestingPlans.find((p) => p.id === planId) ??
+    nestingLatestPlans.find((p) => p.id === planId);
+  if (!plan) return null;
+
+  const doc = controller.doc;
+  const sheet = getState().cadSheet;
+  const recordUndo = !nestingUndoRecorded;
+  if (recordUndo) {
+    doc.saveUndo();
+    nestingUndoRecorded = true;
+  }
+
+  nestingApplyingPlan = true;
+  try {
+    doc.entities = structuredClone(nestingBaseEntities);
+    applyNestingPlanToDoc(doc, nestingPartsSnapshot, plan, 80, nestingActivePartGap, false);
+    setState({
+      cadSheet: {
+        ...sheet,
+        enabled: true,
+        width: plan.sheetWidth,
+        height: plan.sheetHeight,
+        sheetCount: Math.max(1, plan.result.sheetCount),
+        sheetSpacing: 80,
+      },
+      cadActiveNestingPlanId: plan.id,
+    });
+    syncControllerConfig();
+    controller.notifyDocMutated();
+    controller.fitAll();
+  } finally {
+    nestingApplyingPlan = false;
+  }
+
+  if (plan.result.unplacedCount > 0) {
+    toast('warn', 'cad.nest.partial', {
+      placed: plan.result.placedCount,
+      unplaced: plan.result.unplacedCount,
+      sheets: plan.result.sheetCount,
+      pct: plan.result.utilizationPct.toFixed(1),
+    });
+  } else {
+    toast('success', 'cad.nest.done', {
+      count: plan.result.placedCount,
+      sheets: plan.result.sheetCount,
+      pct: plan.result.utilizationPct.toFixed(1),
+    });
+  }
+  return plan.result;
+}
+
+export function cadStartMultiNesting(opts: {
+  partGap: number;
+  cutMode: NestingCutMode;
+  rotationMode: NestingRotationMode;
+  trueShape: boolean;
+  compareSheetOrientations: boolean;
+  grainLockedLayers: string[];
+  onlySelection: boolean;
+}): void {
+  if (!controller) return;
+
+  const s = getState();
+  const sheet = s.cadSheet;
+  const restrict = opts.onlySelection && s.cadSelectedIds.length > 0 ? s.cadSelectedIds : undefined;
+  const options = {
+    sheetWidth: sheet.width,
+    sheetHeight: sheet.height,
+    margin: sheet.margin,
+    partGap: opts.partGap,
+    allowRotate90: opts.rotationMode !== 'none',
+    cutMode: opts.cutMode,
+    rotationMode: opts.rotationMode,
+    trueShape: opts.trueShape,
+    compareSheetOrientations: opts.compareSheetOrientations,
+    grainLockedLayers: opts.grainLockedLayers,
+    sheetSpacing: 80,
+    onlySelection: opts.onlySelection,
+  };
+
+  // 若已有旧排料方案且尚未手动改图，恢复排料前实体基准以保证旋转不累积误差
+  const baseEntities = nestingBaseEntities
+    ? structuredClone(nestingBaseEntities)
+    : structuredClone(controller.doc.entities);
+
+  if (nestingWorker) {
+    nestingWorker.terminate();
+    nestingWorker = null;
+  }
+
+  const workDoc = controller.doc;
+  const currentEntities = workDoc.entities;
+  workDoc.entities = structuredClone(baseEntities);
+  const parts = extractSerializableParts(workDoc, options, restrict);
+  workDoc.entities = currentEntities;
+
+  if (!parts.length) {
+    toast('warn', 'cad.nest.empty');
+    return;
+  }
+
+  nestingBaseEntities = baseEntities;
+  nestingPartsSnapshot = parts;
+  nestingUndoRecorded = false;
+  nestingLatestPlans = [];
+  nestingActivePartGap = Math.max(0, opts.partGap);
+
+  setState({
+    cadNestingProgress: {
+      running: true,
+      completed: 0,
+      total: opts.compareSheetOrientations && Math.abs(sheet.width - sheet.height) > 1 ? 12 : 11,
+      roundKey: 'cad.nest.roundBaseline',
+    },
+    cadNestingPlans: [],
+    cadActiveNestingPlanId: null,
+  });
+
+  const finishWithPlans = (topPlans: NestingPlanCandidate[]) => {
+    nestingLatestPlans = topPlans;
+    setState({
+      cadNestingProgress: null,
+      cadNestingPlans: topPlans,
+    });
+    if (topPlans.length > 0) {
+      cadSelectNestingPlan(topPlans[0].id);
+    }
+  };
+
+  if (typeof Worker === 'undefined') {
+    const { topPlans } = runMultiStrategyNesting(parts, options);
+    finishWithPlans(topPlans);
+    return;
+  }
+
+  const worker = new Worker(new URL('./nesting.worker.ts', import.meta.url), { type: 'module' });
+  nestingWorker = worker;
+
+  worker.addEventListener('message', (e: MessageEvent<NestingWorkerResponse>) => {
+    if (nestingWorker !== worker) return;
+    const msg = e.data;
+    if (msg.type === 'progress') {
+      if (msg.progress.bestPlan) {
+        const exists = nestingLatestPlans.some((p) => p.id === msg.progress.bestPlan!.id);
+        if (!exists) nestingLatestPlans = [msg.progress.bestPlan, ...nestingLatestPlans].slice(0, 4);
+      }
+      setState({ cadNestingProgress: msg.progress });
+    } else if (msg.type === 'done') {
+      worker.terminate();
+      nestingWorker = null;
+      finishWithPlans(msg.topPlans);
+    } else {
+      worker.terminate();
+      nestingWorker = null;
+      setState({ cadNestingProgress: null });
+    }
+  });
+
+  worker.addEventListener('error', () => {
+    if (nestingWorker !== worker) return;
+    worker.terminate();
+    nestingWorker = null;
+    const { topPlans } = runMultiStrategyNesting(parts, options);
+    finishWithPlans(topPlans);
+  });
+
+  worker.postMessage({ parts, options });
+}
+
+export function cadStopMultiNesting(): void {
+  if (nestingWorker) {
+    nestingWorker.terminate();
+    nestingWorker = null;
+  }
+  const bestSoFar = getState().cadNestingProgress?.bestPlan ?? nestingLatestPlans[0];
+  if (bestSoFar) {
+    nestingLatestPlans = [bestSoFar];
+    setState({
+      cadNestingProgress: null,
+      cadNestingPlans: [bestSoFar],
+    });
+    cadSelectNestingPlan(bestSoFar.id);
+  } else {
+    setState({ cadNestingProgress: null });
+  }
 }

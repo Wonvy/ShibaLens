@@ -108,6 +108,36 @@ export const DEFAULT_CLIP: ClipState = { enabled: false, axis: 'y', position: 0.
 const PAPER = '#ffffff';
 const INK = '#17191e';
 
+export type ResolvedViewportBackground =
+  | { kind: 'transparent' }
+  | { kind: 'clear'; color: number | string; hex: string }
+  | { kind: 'environment' }
+  | { kind: 'color'; hex: string };
+
+/** 解析 WebGL 视口背景：无模型与平面图纸不受 3D 渲染背景或说明书模式污染 */
+export function resolveViewportBackground(params: {
+  hasModel: boolean;
+  isDrawing: boolean;
+  displayMode: DisplayMode;
+  renderMode: RenderMode;
+  drawingBg: DrawingBackground;
+  renderBg: RenderSettings['background'];
+  renderBgColor: string;
+}): ResolvedViewportBackground {
+  if (!params.hasModel) return { kind: 'transparent' };
+  if (params.isDrawing) {
+    if (params.drawingBg === 'dark') return { kind: 'clear', color: 0x16181d, hex: '#16181d' };
+    if (params.drawingBg === 'light') return { kind: 'clear', color: 0xffffff, hex: '#ffffff' };
+    return { kind: 'transparent' };
+  }
+  if (params.displayMode === 'illustration' && params.renderMode === 'raster') {
+    return { kind: 'clear', color: PAPER, hex: PAPER };
+  }
+  if (params.renderBg === 'environment') return { kind: 'environment' };
+  if (params.renderBg === 'color') return { kind: 'color', hex: params.renderBgColor };
+  return { kind: 'transparent' };
+}
+
 /** 说明书视图用的 matcap：左上方亮、边缘淡淡的灰，不依赖灯光 */
 function createMatcap(): THREE.Texture {
   const size = 256;
@@ -421,8 +451,6 @@ export class Viewer {
       mesh.layers.enable(OUTLINE_LAYER);
       this.applyMaterials(mesh, false);
     });
-    this.applyAutoColors();
-    this.applyDrawingColorContrast();
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
 
     const sphere = boxOf(model).getBoundingSphere(new THREE.Sphere());
@@ -438,7 +466,10 @@ export class Viewer {
     const flat = thickness <= Math.max(size.x, size.y, size.z) * flatRatio;
     this.info = { ...info, flat };
     this.drawing2dLock = flat;
+    if (flat && this.renderMode === 'pathtrace') void this.setRenderMode('raster');
     this.applyBackground();
+    this.applyAutoColors();
+    this.applyDrawingColorContrast();
     this.applyNavigation();
     this.updateGround();
     this.markSceneDirty();
@@ -578,6 +609,7 @@ export class Viewer {
     this.refreshMaterials();
     this.applyBackground();
     this.applyAutoColors();
+    this.applyDrawingColorContrast();
     this.updateGround();
   }
 
@@ -637,11 +669,16 @@ export class Viewer {
     return this.drawingBg;
   }
 
+  private isDrawingModel(): boolean {
+    return !!(this.info?.drawing || this.info?.flat);
+  }
+
   private isLightDrawingBackground(): boolean {
-    if (this.displayMode === 'illustration') return true;
-    if (this.info?.drawing || this.info?.flat) {
+    if (this.isDrawingModel()) {
       if (this.drawingBg === 'dark') return false;
       if (this.drawingBg === 'light') return true;
+    } else if (this.displayMode === 'illustration' && this.renderMode === 'raster') {
+      return true;
     }
     const bg = new THREE.Color(this.theme.screenshotBackground);
     return 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b > 0.45;
@@ -649,15 +686,16 @@ export class Viewer {
 
   /** CAD 图纸里的 7 号色：亮色背景画黑线，暗色背景画白线 */
   private applyAutoColors(): void {
-    const isDrawing = this.info?.drawing || this.info?.flat;
-    const autoHex =
-      this.displayMode === 'illustration'
+    const isDrawing = this.isDrawingModel();
+    const autoHex = isDrawing
+      ? this.drawingBg === 'dark'
+        ? '#f2f4f8'
+        : this.drawingBg === 'light'
+          ? '#1a1d24'
+          : this.theme.lineOnBackground
+      : this.displayMode === 'illustration' && this.renderMode === 'raster'
         ? INK
-        : isDrawing && this.drawingBg === 'dark'
-          ? '#f2f4f8'
-          : isDrawing && this.drawingBg === 'light'
-            ? '#1a1d24'
-            : this.theme.lineOnBackground;
+        : this.theme.lineOnBackground;
     this.model?.traverse((o) => {
       if (o.userData.slAutoColor !== true) return;
       const m = (o.userData.slOrig ?? (o as THREE.Mesh).material) as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
@@ -1672,23 +1710,28 @@ export class Viewer {
 
   private applyBackground(): void {
     const s = this.renderSettings;
-    if (this.displayMode === 'illustration' && this.renderMode === 'raster') {
-      // 说明书视图：白纸背景，截图也是白底
+    const resolved = resolveViewportBackground({
+      hasModel: !!(this.model && this.info),
+      isDrawing: this.isDrawingModel(),
+      displayMode: this.displayMode,
+      renderMode: this.renderMode,
+      drawingBg: this.drawingBg,
+      renderBg: s.background,
+      renderBgColor: s.backgroundColor,
+    });
+    if (resolved.kind === 'transparent') {
       this.scene.background = null;
-      this.renderer.setClearColor(PAPER, 1);
-    } else if ((this.info?.drawing || this.info?.flat) && this.drawingBg !== 'theme') {
+      this.renderer.setClearColor(0x000000, 0);
+    } else if (resolved.kind === 'clear') {
       this.scene.background = null;
-      this.renderer.setClearColor(this.drawingBg === 'dark' ? 0x16181d : 0xffffff, 1);
+      this.renderer.setClearColor(resolved.color, 1);
+    } else if (resolved.kind === 'environment') {
+      this.renderer.setClearColor(0x000000, 0);
+      this.scene.background = this.envTexture;
+      this.scene.backgroundBlurriness = 0.12;
     } else {
       this.renderer.setClearColor(0x000000, 0);
-      if (s.background === 'environment') {
-        this.scene.background = this.envTexture;
-        this.scene.backgroundBlurriness = 0.12;
-      } else if (s.background === 'color') {
-        this.scene.background = new THREE.Color(s.backgroundColor);
-      } else {
-        this.scene.background = null;
-      }
+      this.scene.background = new THREE.Color(resolved.hex);
     }
     this.needsRender = true;
   }
@@ -2011,6 +2054,7 @@ export class Viewer {
       if (this.model) this.model.visible = true;
     }
     this.applyNavigation();
+    this.applyBackground();
     this.needsRender = true;
   }
 
@@ -2247,14 +2291,23 @@ export class Viewer {
   // ───────────────────────── 截图 ─────────────────────────
 
   private effectiveScreenshotBackground(): string {
-    if ((this.info?.drawing || this.info?.flat) && this.drawingBg !== 'theme') {
-      return this.drawingBg === 'dark' ? '#16181d' : '#ffffff';
+    if (this.isDrawingModel()) {
+      if (this.drawingBg === 'dark') return '#16181d';
+      if (this.drawingBg === 'light') return '#ffffff';
+      return this.theme.screenshotBackground;
+    }
+    if (this.displayMode === 'illustration' && this.renderMode === 'raster') {
+      return PAPER;
     }
     return this.theme.screenshotBackground;
   }
 
   async screenshot(): Promise<Blob> {
-    return this.captureImage({ background: this.renderSettings.background === 'theme' ? this.effectiveScreenshotBackground() : undefined });
+    const useEffectiveBg =
+      this.isDrawingModel() ||
+      this.renderSettings.background === 'theme' ||
+      (this.displayMode === 'illustration' && this.renderMode === 'raster');
+    return this.captureImage({ background: useEffectiveBg ? this.effectiveScreenshotBackground() : undefined });
   }
 
   /**
@@ -2418,8 +2471,8 @@ export class Viewer {
     canvas.height = src.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
-    if (this.renderSettings.background === 'theme') {
-      ctx.fillStyle = this.theme.screenshotBackground;
+    if (this.isDrawingModel() || this.renderSettings.background === 'theme') {
+      ctx.fillStyle = this.effectiveScreenshotBackground();
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
     ctx.drawImage(src, 0, 0);
@@ -2432,7 +2485,7 @@ export class Viewer {
 
   /** 哪些显示模式要补画曲面轮廓线 */
   private outlineOptions(): OutlineOptions | null {
-    if (this.renderMode !== 'raster' || !this.model) return null;
+    if (this.renderMode !== 'raster' || !this.model || this.isDrawingModel() || this.editMode) return null;
     switch (this.displayMode) {
       case 'illustration': {
         const w = this.illustration.lineWidth;
@@ -2638,7 +2691,7 @@ export class Viewer {
     r.shadowMap.type = this.renderer.shadowMap.type;
     r.localClippingEnabled = true;
     r.clippingPlanes = this.renderer.clippingPlanes;
-    const paper = this.displayMode === 'illustration' && this.renderMode === 'raster';
+    const paper = !this.isDrawingModel() && this.displayMode === 'illustration' && this.renderMode === 'raster';
     r.setClearColor(paper ? PAPER : 0x000000, paper && !transparent ? 1 : 0);
     // 头灯临时挂到这个视图的相机上，光照不跟着主视口变
     this.attachHeadlight(v.camera);

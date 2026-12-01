@@ -41,6 +41,8 @@ import type {
   CncFilletType,
   FilletBatchScope,
   FilletInteractionMode,
+  NestingPlanCandidate,
+  NestingProgress,
   PolarArrayOptions,
   RectArrayOptions,
 } from './cad/types';
@@ -113,6 +115,7 @@ export interface AppState {
 
   // CAD 编辑模式
   cadEditMode: boolean;
+  cadSessionMode: 'edit' | 'nest';
   cadWorkMode: CadWorkMode;
   cadDirty: boolean;
   cadTool: CadTool;
@@ -148,6 +151,9 @@ export interface AppState {
   cadContextMenu: { x: number; y: number; cadX: number; cadY: number } | null;
   cadArrayPreview: { mode: 'rect' | 'polar'; rect: RectArrayOptions; polar: PolarArrayOptions };
   cadTextPrompt: { x: number; y: number } | null;
+  cadNestingProgress: NestingProgress | null;
+  cadNestingPlans: NestingPlanCandidate[];
+  cadActiveNestingPlanId: string | null;
 
   // 视图
   displayMode: DisplayMode;
@@ -299,6 +305,7 @@ export const useStore = create<AppState>()(() => ({
   drawingSearchOpen: false,
 
   cadEditMode: false,
+  cadSessionMode: 'edit',
   cadWorkMode: 'design',
   cadDirty: false,
   cadTool: 'select',
@@ -338,6 +345,9 @@ export const useStore = create<AppState>()(() => ({
     polar: { center: { x: 0, y: 0 }, count: 6, totalAngleDeg: 360, rotateItems: true },
   },
   cadTextPrompt: null,
+  cadNestingProgress: null,
+  cadNestingPlans: [],
+  cadActiveNestingPlanId: null,
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;

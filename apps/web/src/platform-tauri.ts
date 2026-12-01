@@ -15,6 +15,7 @@ import {
   type ShareSyncMessage,
   type ShareSyncState,
   type ShareTransport,
+  type ThumbnailInspection,
 } from '@shibalens/platform';
 import { documentDir, homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
@@ -296,6 +297,14 @@ export function createTauriPlatform(): Platform {
         disposed = true;
         unlisten?.();
       };
+    },
+
+    inspectThumbnails() {
+      return invoke<ThumbnailInspection>('inspect_thumbnails');
+    },
+
+    revealInFolder(path) {
+      return invoke<void>('reveal_in_folder', { path });
     },
   };
 }
