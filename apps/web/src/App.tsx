@@ -22,6 +22,7 @@ import {
   setView,
   showAll,
   syncSystemTheme,
+  toggleDrawingSearch,
   toggleLayout,
   togglePanel,
   togglePartsMode,
@@ -30,9 +31,11 @@ import {
 } from './actions';
 import { AccessGate } from './components/AccessGate';
 import { ClipPanel } from './components/ClipPanel';
+import { DrawingSearch } from './components/DrawingSearch';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
 import { ExportPageDialog } from './components/ExportPageDialog';
+import { LayoutTabs } from './components/LayoutTabs';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
 import { PartsPanel } from './components/PartsPanel';
@@ -83,6 +86,11 @@ function useShortcuts() {
       if (mod && e.key.toLowerCase() === 'y' && getState().model) {
         e.preventDefault();
         redo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'f' && getState().model?.flat) {
+        e.preventDefault();
+        toggleDrawingSearch(true);
         return;
       }
       if (mod || e.altKey || !getState().model) return;
@@ -189,6 +197,7 @@ export function App() {
   const viewportRef = useRef<HTMLDivElement>(null);
   const cubeRef = useRef<HTMLDivElement>(null);
   const model = useStore((s) => s.model);
+  const drawing2dLock = useStore((s) => s.drawing2dLock);
   const renderMode = useStore((s) => s.renderMode);
   const layout = useStore((s) => s.layout);
   const quad = layout === 'quad' && !!model && !model.flat;
@@ -248,14 +257,16 @@ export function App() {
         }}
       />
       {quad && <QuadViews />}
-      {/* 视图立方体：画布由 Viewer 放进去；没有模型或在看平面图纸时隐藏 */}
-      <div className={cls('viewcube', (!model || model.flat) && 'hidden', panels.info && 'shifted', renderMode === 'pathtrace' && 'dim')}>
+      {/* 视图立方体：画布由 Viewer 放进去；没有模型或图纸处于 2D 锁定时隐藏 */}
+      <div className={cls('viewcube', (!model || (model.flat && drawing2dLock)) && 'hidden', panels.info && 'shifted', renderMode === 'pathtrace' && 'dim')}>
         <div ref={cubeRef} />
         <button type="button" className="viewcube-home" aria-label={t('viewcube.home')} data-tip={t('viewcube.home')} onClick={() => setView('iso')}>
           <House size={14} />
         </button>
       </div>
       <TopBar />
+      <DrawingSearch />
+      <LayoutTabs />
       {model && panels.tree && !panels.parts && <ModelTree />}
       {model && panels.parts && !model.flat && <PartsPanel />}
       {model && panels.info && <RightPanel />}

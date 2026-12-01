@@ -1,6 +1,6 @@
 /**
  * @mlightcad/libredwg-web 在运行时导出了原始的 emscripten 模块工厂 createModule，
- * 但它的类型声明里没有。这里只补上我们用到的部分。
+ * 以及它的 FS / dwg_write_dxf 方法。这里补齐类型供直接转换与回退路径使用。
  */
 import '@mlightcad/libredwg-web';
 

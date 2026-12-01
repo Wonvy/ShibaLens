@@ -1,7 +1,7 @@
-import { Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Eye, EyeOff, Layers, ListTree, Search, X } from 'lucide-react';
+import { ArrowLeftRight, Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Crosshair, Eye, EyeOff, Layers, ListTree, Search, X } from 'lucide-react';
 import type { TreeNode } from '@shibalens/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { focusObject, select, setVisible, showAll } from '../actions';
+import { focusObject, hideAll, invertVisibility, isolate, select, setVisible, showAll } from '../actions';
 import type { TFunction } from '../i18n';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
 import { cls, IconButton, ResizeHandle } from './ui';
@@ -157,15 +157,29 @@ export function ModelTree() {
         <b>{drawing ? t('tree.layers') : t('tree.title')}</b>
         <span className="muted">{countParts(tree)}</span>
         <div className="spacer" />
-        <IconButton label={t('tree.expandAll')} onClick={expandAll} tipSide="none" className="sm">
-          <ChevronsUpDown size={15} />
-        </IconButton>
-        <IconButton label={t('tree.collapseAll')} onClick={() => setExpanded(new Set([tree.id]))} tipSide="none" className="sm">
-          <ChevronsDownUp size={15} />
-        </IconButton>
+        {!drawing && (
+          <>
+            <IconButton label={t('tree.expandAll')} onClick={expandAll} tipSide="none" className="sm">
+              <ChevronsUpDown size={15} />
+            </IconButton>
+            <IconButton label={t('tree.collapseAll')} onClick={() => setExpanded(new Set([tree.id]))} tipSide="none" className="sm">
+              <ChevronsDownUp size={15} />
+            </IconButton>
+          </>
+        )}
         <IconButton label={t('tree.showAll')} onClick={showAll} tipSide="none" className="sm">
           <Eye size={15} />
         </IconButton>
+        {drawing && (
+          <>
+            <IconButton label={t('tree.hideAll')} onClick={hideAll} tipSide="none" className="sm">
+              <EyeOff size={15} />
+            </IconButton>
+            <IconButton label={t('tree.invertVisibility')} onClick={invertVisibility} tipSide="none" className="sm">
+              <ArrowLeftRight size={15} />
+            </IconButton>
+          </>
+        )}
       </div>
       <div className="search">
         <Search size={14} />
@@ -217,6 +231,20 @@ export function ModelTree() {
                   )}
                   <span className="tree-label">{label}</span>
                   {hasChildren && <span className="tree-count">{node.children.length}</span>}
+                  {drawing && node.kind === 'part' && (
+                    <button
+                      type="button"
+                      className="eye isolate-btn"
+                      aria-label={t('tree.isolate')}
+                      title={t('tree.isolate')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        isolate(node.id);
+                      }}
+                    >
+                      <Crosshair size={13} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={cls('eye', !node.visible && 'off')}

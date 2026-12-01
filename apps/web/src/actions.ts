@@ -2,7 +2,7 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { DEFAULT_CLIP, optimizeLineArt, Viewer, type ClipState, type DisplayMode, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { DEFAULT_CLIP, optimizeLineArt, Viewer, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
@@ -157,6 +157,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   v.setExplodeMode(s.explodeMode);
   v.setTileOptions({ stack: s.tileStack });
   v.setRenderSettings(s.renderSettings);
+  v.setDrawingBackground(s.drawingBg);
   // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
   v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
 
@@ -177,6 +178,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         partsReport: null,
         partsAnalyzing: null,
         clip: { ...DEFAULT_CLIP },
+        drawingSearchOpen: false,
         panels: st.panels.parts || st.panels.clip ? { ...st.panels, parts: false, clip: false } : st.panels,
       }));
       updateFormatter();
@@ -199,6 +201,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     v.events.on('renderSamples', (n) => setState({ renderSamples: n })),
     v.events.on('renderMode', (m) => setState({ renderMode: m })),
     v.events.on('projection', (p) => setState({ projection: p })),
+    v.events.on('drawing2dLock', (locked) => setState({ drawing2dLock: locked })),
     v.events.on('tile', (f) => setState({ tile: f })),
     // 改了材质，相同零件的分组可能变了：重新取清单，已经平铺的话按新清单重新摆
     v.events.on('parts', () => {
@@ -244,7 +247,7 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
       },
     });
     if (controller.signal.aborted || !viewer) return;
-    viewer.setModel(result.root, { name: result.name, format: result.formatLabel, unit: result.unit, upAxis: result.upAxis, solid: result.solid });
+    viewer.setModel(result.root, { name: result.name, format: result.formatLabel, unit: result.unit, upAxis: result.upAxis, solid: result.solid, drawing: result.drawing });
     const seconds = ((performance.now() - started) / 1000).toFixed(1);
     toast('success', 'toast.loaded', { name: result.name, time: seconds });
     for (const w of result.warnings) toast('warn', w.key as never, w.params, 8000);
@@ -329,7 +332,7 @@ export function cancelLoading(): void {
 
 export function closeModel(): void {
   viewer?.clearModel();
-  setState({ stats: null, explode: 0 });
+  setState({ stats: null, explode: 0, drawingSearchOpen: false });
   document.title = 'ShibaLens';
 }
 
@@ -583,8 +586,12 @@ export function clearMeasurements(): void {
   viewer?.clearMeasurements();
 }
 
-/** Esc：先取消正在进行的测量，没有的话取消选中 */
+/** Esc：先关闭文字搜索或取消正在进行的测量，没有的话取消选中 */
 export function escape(): void {
+  if (getState().drawingSearchOpen) {
+    setState({ drawingSearchOpen: false });
+    return;
+  }
   if (viewer?.cancelMeasure()) return;
   viewer?.select(null);
 }
@@ -612,6 +619,40 @@ export function isolate(id: number): void {
 
 export function showAll(): void {
   withVisibilityHistory(() => viewer?.showAll());
+}
+
+export function hideAll(): void {
+  withVisibilityHistory(() => viewer?.hideAll());
+}
+
+export function invertVisibility(): void {
+  withVisibilityHistory(() => viewer?.invertVisibility());
+}
+
+export function setDrawingBackground(mode: DrawingBackground): void {
+  setState({ drawingBg: mode });
+  viewer?.setDrawingBackground(mode);
+}
+
+export function toggleDrawing2dLock(): void {
+  const next = !(viewer?.getDrawing2dLock() ?? getState().drawing2dLock);
+  viewer?.setDrawing2dLock(next);
+}
+
+export function setDrawingLayout(name: string): void {
+  viewer?.setDrawingLayout(name);
+}
+
+export function toggleDrawingSearch(open?: boolean): void {
+  setState((s) => ({ drawingSearchOpen: open ?? !s.drawingSearchOpen }));
+}
+
+export function searchDrawingTexts(query: string): DrawingTextHit[] {
+  return viewer?.searchDrawingTexts(query) ?? [];
+}
+
+export function focusDrawingText(hit: DrawingTextHit): void {
+  viewer?.focusDrawingText(hit);
 }
 
 export function hideSelected(): void {

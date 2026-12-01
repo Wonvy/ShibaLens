@@ -54,6 +54,7 @@ export async function loadFiles(files: File[], options: LoadOptions = {}): Promi
     unit: format.unit,
     upAxis: format.upAxis,
     solid: format.kind === 'cad' || SOLID_FORMATS.includes(format.id),
+    drawing: format.kind === 'drawing',
   };
 
   const fromDoc = async (doc: ModelDoc): Promise<LoadResult> => {

@@ -458,6 +458,15 @@ export function extractLineArt(
   );
 
   // 图纸线（DXF / DWG）
+  const tmpColor = new THREE.Color();
+  const srgbHexFromArray = (arr: Float32Array, idx: number): string => {
+    const i = idx * 3;
+    if (i + 2 >= arr.length) return '#000000';
+    const r = Math.round(THREE.MathUtils.clamp(arr[i], 0, 1) * 255).toString(16).padStart(2, '0');
+    const g = Math.round(THREE.MathUtils.clamp(arr[i + 1], 0, 1) * 255).toString(16).padStart(2, '0');
+    const b = Math.round(THREE.MathUtils.clamp(arr[i + 2], 0, 1) * 255).toString(16).padStart(2, '0');
+    return `#${r}${g}${b}`;
+  };
   forEachRenderable(
     model,
     (o) => {
@@ -465,23 +474,33 @@ export function extractLineArt(
       const line = o as THREE.LineSegments | THREE.Line;
       const mat = line.material as THREE.LineBasicMaterial;
       const auto = line.userData.slAutoColor === true;
-      const color = auto ? options.autoLineColor : `#${mat.color?.getHexString() ?? '000000'}`;
+      const srgbArr = !auto ? (line.geometry.userData.slSrgbColors as Float32Array | undefined) : undefined;
+      const colAttr = !auto && mat.vertexColors ? line.geometry.getAttribute('color') : undefined;
+      const fallbackColor = auto ? (options.autoLineColor ?? '#000000') : `#${mat.color?.getHexString() ?? '000000'}`;
+      const colorAt = (idx: number): string => {
+        if (auto) return options.autoLineColor ?? '#000000';
+        if (srgbArr) return srgbHexFromArray(srgbArr, idx);
+        if (colAttr) {
+          tmpColor.setRGB(colAttr.getX(idx), colAttr.getY(idx), colAttr.getZ(idx), THREE.LinearSRGBColorSpace);
+          return `#${tmpColor.getHexString()}`;
+        }
+        return fallbackColor;
+      };
       const pos = line.geometry.getAttribute('position');
       if (!pos) return;
-      const pieces = bucketOf('line', color);
       const m = line.matrixWorld;
       const segs = (line as THREE.LineSegments).isLineSegments === true;
       const step = segs ? 2 : 1;
-      const last = segs ? pos.count - 1 : pos.count - 1;
+      const last = pos.count - 1;
       for (let i = 0; i < last; i += step) {
         a.fromBufferAttribute(pos, i).applyMatrix4(m);
         b.fromBufferAttribute(pos, i + 1).applyMatrix4(m);
-        addSegment(a, b, pieces);
+        addSegment(a, b, bucketOf('line', colorAt(i)));
       }
       if ((line as THREE.LineLoop).isLineLoop && pos.count > 2) {
         a.fromBufferAttribute(pos, pos.count - 1).applyMatrix4(m);
         b.fromBufferAttribute(pos, 0).applyMatrix4(m);
-        addSegment(a, b, pieces);
+        addSegment(a, b, bucketOf('line', colorAt(pos.count - 1)));
       }
     },
     true,

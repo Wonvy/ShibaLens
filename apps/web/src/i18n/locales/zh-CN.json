@@ -251,9 +251,9 @@
     "measure.point": "坐标",
     "measure.hintDistance": "依次点击两个点",
     "measure.quick": "快速测量",
-    "measure.hintQuick": "在图纸上移动鼠标，自动显示到最近线条的水平和竖直距离；点击把尺寸固定下来",
+    "measure.hintQuick": "悬停圆/圆弧可直接测半径与弧长、夹角与线长，空白处显示水平和竖直净距；点击固定尺寸",
     "measure.hintAngle": "依次点击三个点，第二个点是角的顶点",
-    "measure.hintRadius": "在圆或圆弧上点击三个点",
+    "measure.hintRadius": "点选图纸上的圆/圆弧一步测半径，或在任意曲线上点击三点",
     "measure.hintPoint": "点击一个点查看坐标",
     "measure.progress": "已选 {count}/{total} 个点，按 Esc 取消",
     "measure.snapHint": "自动吸附：■ 端点 · ▲ 中点 · ◆ 边",
@@ -706,6 +706,20 @@
     "bookmark.save": "保存当前视角",
     "bookmark.defaultName": "视角 {index}",
     "bookmark.saved": "已保存视角「{name}」",
-    "bookmark.remove": "删除视角书签"
+    "bookmark.remove": "删除视角书签",
+    "tree.hideAll": "全部隐藏",
+    "tree.invertVisibility": "反选显示",
+    "drawing.lock2d": "锁定 2D 俯视（左键平移）",
+    "drawing.unlock3d": "解锁 3D 视角（左键旋转）",
+    "drawing.bg": "图纸底色",
+    "drawing.bgTheme": "跟随主题",
+    "drawing.bgDark": "黑底（CAD 经典）",
+    "drawing.bgLight": "白底（高对比）",
+    "drawing.search": "搜索图纸文字（Ctrl+F）",
+    "drawing.searchPlaceholder": "搜索图纸中的文字…",
+    "drawing.searchPrev": "上一个",
+    "drawing.searchNext": "下一个",
+    "drawing.layouts": "布局切换",
+    "drawing.modelSpace": "模型"
   }
 }

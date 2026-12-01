@@ -83,8 +83,23 @@ export interface ModelInfo {
   upAxis: UpAxis;
   /** 封闭实体：属性面板可以显示体积 */
   solid?: boolean;
+  /** 图纸格式（DXF / DWG） */
+  drawing?: boolean;
   /** 平面图纸（由 Viewer 检测）：默认俯视 + 正交 */
   flat?: boolean;
+  /** 多布局名称列表 */
+  layouts?: string[];
+  /** 当前激活的布局名 */
+  activeLayout?: string;
+}
+
+export type DrawingBackground = 'theme' | 'dark' | 'light';
+
+export interface DrawingTextHit {
+  text: string;
+  position: [number, number, number];
+  height: number;
+  layer?: string;
 }
 
 export interface TreeNode {
@@ -194,8 +209,8 @@ export interface TileLabel {
 /** quick = 快速测量（图纸上悬停就显示水平 / 竖直净距，和 AutoCAD 的快速测量一样） */
 export type MeasureTool = 'distance' | 'angle' | 'radius' | 'point' | 'quick';
 
-/** 吸附类型：端点、中点、边上、面上 */
-export type SnapKind = 'vertex' | 'midpoint' | 'edge' | 'face';
+/** 吸附类型：端点、中点、圆心、象限点、交点、边上、面上 */
+export type SnapKind = 'vertex' | 'midpoint' | 'center' | 'quadrant' | 'intersection' | 'edge' | 'face';
 
 export interface Measurement {
   id: number;
@@ -209,6 +224,9 @@ export interface Measurement {
   angle?: number;
   radius?: number;
   center?: [number, number, number];
+  /** 圆弧弧长与扫掠角（仅局部圆弧） */
+  arcLength?: number;
+  sweepAngle?: number;
 }
 
 /** 测量标签的文字格式（UI 提供，处理单位和语言） */
@@ -245,6 +263,8 @@ export interface ViewerEventMap {
   camera: null;
   /** 投影方式变化 */
   projection: Projection;
+  /** 二维图纸旋转锁定变化 */
+  drawing2dLock: boolean;
 }
 
 /** 相机状态（画面同步用）：世界坐标下的相机位置和观察目标 */

@@ -77,6 +77,7 @@ export class MeasureController {
   private hover: SnapPoint | null = null;
   private readonly hoverMarker: CSS2DObject;
   private readonly toModel = new THREE.Matrix4();
+  private originOffset: [number, number, number] = [0, 0, 0];
   private nextId = 1;
   private formatter: MeasureFormatter = DEFAULT_FORMATTER;
   tool: MeasureTool | null = null;
@@ -120,6 +121,11 @@ export class MeasureController {
   /** 世界坐标 → 模型坐标（去掉 Z 轴朝上的显示旋转） */
   setModelSpace(worldToModel: THREE.Matrix4): void {
     this.toModel.copy(worldToModel);
+  }
+
+  /** 大坐标图纸的中心化偏移（测量坐标输出时自动加回） */
+  setOriginOffset(offset?: [number, number, number]): void {
+    this.originOffset = offset ? [offset[0], offset[1], offset[2]] : [0, 0, 0];
   }
 
   setFormatter(formatter: MeasureFormatter): void {
@@ -169,6 +175,48 @@ export class MeasureController {
     return data;
   }
 
+  /** 直接对已知圆/弧生成半径测量（点选 DXF/DWG 圆弧或快速测量固定圆弧用） */
+  addCircleMeasurement(
+    centerWorld: THREE.Vector3,
+    radius: number,
+    normal: THREE.Vector3,
+    object: THREE.Object3D,
+    arc?: { startAngle: number; endAngle: number; uAxis: THREE.Vector3; vAxis: THREE.Vector3 },
+  ): Measurement {
+    this.cancelPending();
+    const n = normal.clone().normalize();
+    let u: THREE.Vector3;
+    let v: THREE.Vector3;
+    if (arc) {
+      u = arc.uAxis.clone().normalize();
+      v = arc.vAxis.clone().normalize();
+    } else {
+      const ref = Math.abs(n.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      u = new THREE.Vector3().crossVectors(n, ref).normalize();
+      v = new THREE.Vector3().crossVectors(n, u).normalize();
+    }
+    const sweep = arc ? arc.endAngle - arc.startAngle : Math.PI * 2;
+    const isPartial = !!arc && sweep > 1e-4 && sweep < Math.PI * 2 - 1e-4;
+    const ptAt = (ang: number) =>
+      centerWorld.clone().addScaledVector(u, Math.cos(ang) * radius).addScaledVector(v, Math.sin(ang) * radius);
+    const p0 = isPartial ? ptAt(arc.startAngle) : centerWorld.clone().addScaledVector(u, radius);
+    const p1 = isPartial ? ptAt(arc.startAngle + sweep * 0.5) : centerWorld.clone().addScaledVector(v, radius);
+    const p2 = isPartial ? ptAt(arc.endAngle) : centerWorld.clone().addScaledVector(u, -radius);
+    const anchorOf = (w: THREE.Vector3): MeasureAnchor => ({ object, local: object.worldToLocal(w.clone()) });
+    const anchors = [anchorOf(p0), anchorOf(p1), anchorOf(p2)];
+    const id = this.nextId++;
+    const data: Measurement = {
+      id,
+      tool: 'radius',
+      points: [this.modelPoint(p0), this.modelPoint(p1), this.modelPoint(p2)],
+      radius,
+      center: this.modelPoint(centerWorld),
+      ...(isPartial ? { arcLength: radius * sweep, sweepAngle: THREE.MathUtils.radToDeg(sweep) } : {}),
+    };
+    this.items.push(this.createItem(data, anchors));
+    return data;
+  }
+
   cancelPending(): void {
     this.pending = [];
     for (const d of this.pendingDots) this.group.remove(d);
@@ -206,7 +254,7 @@ export class MeasureController {
 
   private modelPoint(world: THREE.Vector3): [number, number, number] {
     const p = world.clone().applyMatrix4(this.toModel);
-    return [p.x, p.y, p.z];
+    return [p.x + this.originOffset[0], p.y + this.originOffset[1], p.z + this.originOffset[2]];
   }
 
   private compute(tool: MeasureTool, anchors: MeasureAnchor[]): Measurement | null {
@@ -245,6 +293,9 @@ export class MeasureController {
       case 'angle':
         return f.angle(m.angle ?? 0);
       case 'radius':
+        if (m.arcLength !== undefined && m.sweepAngle !== undefined) {
+          return `R ${f.length(m.radius ?? 0)} · ${f.angle(m.sweepAngle)} · L ${f.length(m.arcLength)}`;
+        }
         return `R ${f.length(m.radius ?? 0)} · Ø ${f.length((m.radius ?? 0) * 2)}`;
       case 'point':
         return f.point(m.points[0]);
@@ -289,17 +340,38 @@ export class MeasureController {
         if (!c) break;
         const u = w[0].clone().sub(c.center).normalize();
         const v = c.normal.clone().cross(u);
-        const seg = 96;
-        let prev = w[0].clone();
-        for (let i = 1; i <= seg; i++) {
-          const t = (i / seg) * Math.PI * 2;
-          const p = c.center.clone().addScaledVector(u, Math.cos(t) * c.radius).addScaledVector(v, Math.sin(t) * c.radius);
-          positions.push(...prev.toArray(), ...p.toArray());
-          prev = p;
+        const sweepDeg = item.data.sweepAngle;
+        if (sweepDeg !== undefined && sweepDeg < 359.5) {
+          const sweepRad = THREE.MathUtils.degToRad(sweepDeg);
+          const midVec = w[1].clone().sub(c.center);
+          const tau = Math.PI * 2;
+          const t1Pos = (((Math.atan2(v.dot(midVec), u.dot(midVec)) % tau) + tau) % tau);
+          const t1Neg = tau - t1Pos;
+          if (Math.abs(t1Neg - sweepRad * 0.5) < Math.abs(t1Pos - sweepRad * 0.5)) v.negate();
+          const seg = Math.max(12, Math.round((sweepRad / tau) * 96));
+          let prev = w[0].clone();
+          for (let i = 1; i <= seg; i++) {
+            const t = (i / seg) * sweepRad;
+            const p = c.center.clone().addScaledVector(u, Math.cos(t) * c.radius).addScaledVector(v, Math.sin(t) * c.radius);
+            positions.push(...prev.toArray(), ...p.toArray());
+            prev = p;
+          }
+          positions.push(...c.center.toArray(), ...w[1].toArray());
+          item.label.position.copy(w[1]);
+          item.dots[3]?.position.copy(c.center);
+        } else {
+          const seg = 96;
+          let prev = w[0].clone();
+          for (let i = 1; i <= seg; i++) {
+            const t = (i / seg) * Math.PI * 2;
+            const p = c.center.clone().addScaledVector(u, Math.cos(t) * c.radius).addScaledVector(v, Math.sin(t) * c.radius);
+            positions.push(...prev.toArray(), ...p.toArray());
+            prev = p;
+          }
+          positions.push(...c.center.toArray(), ...w[0].toArray());
+          item.label.position.copy(w[0]);
+          item.dots[3]?.position.copy(c.center);
         }
-        positions.push(...c.center.toArray(), ...w[0].toArray());
-        item.label.position.copy(c.center);
-        item.dots[3]?.position.copy(c.center);
         break;
       }
       case 'point':

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { TextAtlasBuilder } from './textAtlas';
 import type { LengthUnit } from './types';
 
 /**
@@ -14,7 +15,7 @@ export interface DocMaterial {
   doubleSided: boolean;
   /** DocTexture 下标 */
   texture?: number;
-  /** 使用网格的顶点颜色（DXF 的三维面等） */
+  /** 使用网格的顶点颜色（DXF 的三维面、实心填充等） */
   vertexColors?: boolean;
 }
 
@@ -51,6 +52,8 @@ export interface DocLines {
   colors?: Float32Array;
   /** 跟随主题变色（CAD 的 7 号色：亮底黑线、暗底白线） */
   auto?: boolean;
+  /** 标记是否为 HATCH 剖面填充线（不参与快速测量） */
+  hatch?: boolean;
 }
 
 export interface DocText {
@@ -64,6 +67,15 @@ export interface DocText {
   anchor: [number, number];
   color: [number, number, number];
   auto?: boolean;
+  layer?: string;
+}
+
+export interface DocCircle {
+  center: [number, number, number];
+  radius: number;
+  startAngle?: number;
+  endAngle?: number;
+  layer: string;
 }
 
 export interface DocNode {
@@ -83,6 +95,18 @@ export interface DocNode {
   color?: string;
 }
 
+export interface DocLayout {
+  name: string;
+  root: DocNode;
+  meshes: DocMesh[];
+  materials: DocMaterial[];
+  textures: DocTexture[];
+  lines?: DocLines[];
+  texts?: DocText[];
+  circles?: DocCircle[];
+  originOffset?: [number, number, number];
+}
+
 export interface ModelDoc {
   root: DocNode;
   meshes: DocMesh[];
@@ -90,12 +114,32 @@ export interface ModelDoc {
   textures: DocTexture[];
   lines?: DocLines[];
   texts?: DocText[];
+  circles?: DocCircle[];
+  /** 大坐标中心化偏移量（加回后等于原始 CAD 坐标） */
+  originOffset?: [number, number, number];
+  /** 多布局列表（含当前激活布局及其余布局） */
+  activeLayout?: string;
+  layouts?: DocLayout[];
   /** 文件里声明的单位（覆盖格式默认值） */
   unit?: LengthUnit;
   warnings: { key: string; params?: Record<string, string | number> }[];
 }
 
 export { transferables } from './transfer';
+
+const MAX_TEXTS = 50000;
+
+function srgbToLinearArray(srgb: Float32Array): Float32Array {
+  const out = new Float32Array(srgb.length);
+  const c = new THREE.Color();
+  for (let i = 0; i + 2 < srgb.length; i += 3) {
+    c.setRGB(srgb[i], srgb[i + 1], srgb[i + 2], THREE.SRGBColorSpace);
+    out[i] = c.r;
+    out[i + 1] = c.g;
+    out[i + 2] = c.b;
+  }
+  return out;
+}
 
 async function buildTexture(t: DocTexture): Promise<THREE.Texture | null> {
   try {
@@ -114,65 +158,23 @@ async function buildTexture(t: DocTexture): Promise<THREE.Texture | null> {
   }
 }
 
-const TEXT_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", Arial, sans-serif';
-const TEXT_PX = 64;
-const MAX_TEXTS = 4000;
-
-/** 文字：画到 Canvas 上，贴在一个平面上（白字 + 材质颜色相乘，方便跟随主题变色） */
-function buildText(t: DocText): THREE.Mesh | null {
-  const lines = t.text.split('\n');
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  if (!ctx || t.height <= 0) return null;
-  ctx.font = `${TEXT_PX}px ${TEXT_FONT}`;
-  const lineHeight = TEXT_PX * 1.25;
-  const width = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
-  canvas.width = Math.min(4096, Math.ceil(width) + 8);
-  canvas.height = Math.min(4096, Math.ceil(lineHeight * lines.length));
-  ctx.font = `${TEXT_PX}px ${TEXT_FONT}`;
-  ctx.fillStyle = '#fff';
-  ctx.textBaseline = 'alphabetic';
-  lines.forEach((l, i) => ctx.fillText(l, 4, TEXT_PX * 0.95 + i * lineHeight));
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  // CAD 字高约等于大写字母高度，Canvas 的字号更大一些
-  const worldPerPx = t.height / (TEXT_PX * 0.72);
-  const w = canvas.width * worldPerPx;
-  const h = canvas.height * worldPerPx;
-  const geometry = new THREE.PlaneGeometry(w, h);
-  // 把锚点移到原点
-  geometry.translate(w / 2 - t.anchor[0] * w, h / 2 - t.anchor[1] * h, 0);
-  const material = new THREE.MeshBasicMaterial({
-    map: texture,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    color: new THREE.Color().setRGB(t.color[0], t.color[1], t.color[2], THREE.SRGBColorSpace),
-  });
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.position.set(...t.position);
-  mesh.rotation.z = t.rotation;
-  mesh.userData.slAnnotation = true;
-  if (t.auto) mesh.userData.slAutoColor = true;
-  geometry.computeBoundingBox();
-  return mesh;
-}
-
 function buildLines(l: DocLines): THREE.LineSegments {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(l.positions, 3));
-  if (l.colors) g.setAttribute('color', new THREE.BufferAttribute(l.colors, 3));
+  if (l.colors && !l.auto) {
+    g.setAttribute('color', new THREE.BufferAttribute(srgbToLinearArray(l.colors), 3));
+    g.userData.slSrgbColors = l.colors;
+  }
   g.computeBoundingBox();
   g.computeBoundingSphere();
   const material = new THREE.LineBasicMaterial({ vertexColors: !!l.colors && !l.auto });
   const lines = new THREE.LineSegments(g, material);
   if (l.auto) lines.userData.slAutoColor = true;
+  if (l.hatch) lines.userData.slHatch = true;
   return lines;
 }
 
-export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
+async function buildSingleDoc(doc: Omit<ModelDoc, 'warnings' | 'layouts' | 'activeLayout'>, atlas: TextAtlasBuilder): Promise<THREE.Object3D> {
   const textures = await Promise.all(doc.textures.map(buildTexture));
 
   const materials = doc.materials.map((m) => {
@@ -197,7 +199,10 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
     g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
     if (m.normals && m.normals.length === m.positions.length) g.setAttribute('normal', new THREE.BufferAttribute(m.normals, 3));
     if (m.uvs && m.uvs.length) g.setAttribute('uv', new THREE.BufferAttribute(m.uvs, 2));
-    if (m.colors && m.colors.length === m.positions.length) g.setAttribute('color', new THREE.BufferAttribute(m.colors, 3));
+    if (m.colors && m.colors.length === m.positions.length) {
+      g.setAttribute('color', new THREE.BufferAttribute(srgbToLinearArray(m.colors), 3));
+      g.userData.slSrgbColors = m.colors;
+    }
     if (m.indices) g.setIndex(new THREE.BufferAttribute(m.indices, 1));
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     if (m.groups.length > 1) m.groups.forEach((gr, i) => g.addGroup(gr.start, gr.count, i));
@@ -214,14 +219,7 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
 
   const makeMesh = (index: number) => new THREE.Mesh(geometries[index], meshMaterials[index]);
 
-  let textCount = 0;
-  const makeText = (index: number) => {
-    const t = doc.texts?.[index];
-    if (!t || textCount >= MAX_TEXTS) return null;
-    textCount++;
-    return buildText(t);
-  };
-
+  let textBudget = MAX_TEXTS;
   const applyNode = (o: THREE.Object3D, n: DocNode) => {
     o.name = n.name;
     if (n.matrix) o.applyMatrix4(new THREE.Matrix4().fromArray(n.matrix));
@@ -248,13 +246,37 @@ export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
       const l = doc.lines?.[li];
       if (l) group.add(buildLines(l));
     }
-    for (const ti of textIdx) {
-      const t = makeText(ti);
-      if (t) group.add(t);
+    if (textIdx.length && doc.texts?.length && textBudget > 0) {
+      const slice = textIdx.slice(0, textBudget);
+      textBudget -= slice.length;
+      const items = slice.map((ti) => doc.texts![ti]).filter(Boolean);
+      for (const tm of atlas.buildLayerMeshes(items)) group.add(tm);
     }
     for (const c of n.children) group.add(build(c));
     return group;
   };
 
-  return build(doc.root);
+  const built = build(doc.root);
+  if (doc.originOffset) built.userData.slOriginOffset = doc.originOffset;
+  if (doc.circles?.length) built.userData.slCircles = doc.circles;
+  if (doc.texts?.length) built.userData.slTexts = doc.texts.slice(0, MAX_TEXTS);
+  return built;
+}
+
+export async function buildObject(doc: ModelDoc): Promise<THREE.Object3D> {
+  const atlas = new TextAtlasBuilder();
+  const root = await buildSingleDoc(doc, atlas);
+  if (doc.layouts?.length) {
+    const builtLayouts: { name: string; root: THREE.Object3D }[] = [];
+    for (const layout of doc.layouts) {
+      if (layout.name === doc.activeLayout) {
+        builtLayouts.push({ name: layout.name, root });
+      } else {
+        builtLayouts.push({ name: layout.name, root: await buildSingleDoc(layout, atlas) });
+      }
+    }
+    root.userData.slLayouts = builtLayouts;
+    root.userData.slActiveLayout = doc.activeLayout ?? builtLayouts[0]?.name;
+  }
+  return root;
 }

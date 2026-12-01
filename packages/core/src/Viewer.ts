@@ -9,7 +9,7 @@ import { TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, clearLibraryTextureCache, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
-import { QuickMeasure, type QuickHit } from './quickmeasure';
+import { QuickMeasure, type QuickCircleSource, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
 import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
 import { OUTLINE_LAYER, OutlinePass, type OutlineOptions } from './outline';
@@ -38,6 +38,8 @@ import type {
   CameraState,
   ClipState,
   DisplayMode,
+  DrawingBackground,
+  DrawingTextHit,
   ExplodeMode,
   ExportQuality,
   IllustrationSettings,
@@ -289,6 +291,11 @@ export class Viewer {
 
   private model: THREE.Object3D | null = null;
   private info: ModelInfo | null = null;
+  private drawing2dLock = true;
+  private drawingBg: DrawingBackground = 'theme';
+  private drawingLayouts: { name: string; root: THREE.Object3D; normalized?: boolean }[] = [];
+  private drawingHighlight: THREE.LineLoop | null = null;
+  private drawingHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   private theme: ViewerTheme = DEFAULT_VIEWER_THEME;
   private displayMode: DisplayMode = 'shaded';
   private projection: Projection = 'perspective';
@@ -382,19 +389,39 @@ export class Viewer {
 
   setModel(root: THREE.Object3D, info: ModelInfo): void {
     this.clearModel();
+    const rawLayouts = root.userData.slLayouts as { name: string; root: THREE.Object3D }[] | undefined;
+    const activeLayout = (root.userData.slActiveLayout as string | undefined) ?? rawLayouts?.[0]?.name;
+    this.drawingLayouts = rawLayouts ? rawLayouts.map((l) => ({ name: l.name, root: l.root, normalized: l.root === root })) : [];
     const model = normalizeModel(root, info.name);
     if (!model.name) model.name = info.name;
+    if (this.drawingLayouts.length) {
+      const first = this.drawingLayouts.find((l) => l.root === root);
+      if (first) {
+        first.root = model;
+        first.normalized = true;
+      }
+    }
+    this.activateModelRoot(model, {
+      ...info,
+      layouts: this.drawingLayouts.length > 1 ? this.drawingLayouts.map((l) => l.name) : undefined,
+      activeLayout: this.drawingLayouts.length > 1 ? activeLayout : undefined,
+    });
+  }
+
+  private activateModelRoot(model: THREE.Object3D, info: ModelInfo): void {
     this.model = model;
     this.wrapper.rotation.set(info.upAxis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.add(model);
     this.wrapper.updateMatrixWorld(true);
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
+    this.measure.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
 
     forEachMesh(model, (mesh) => {
       mesh.layers.enable(OUTLINE_LAYER);
       this.applyMaterials(mesh, false);
     });
     this.applyAutoColors();
+    this.applyDrawingColorContrast();
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
 
     const sphere = boxOf(model).getBoundingSphere(new THREE.Sphere());
@@ -403,11 +430,15 @@ export class Viewer {
     this.controls.maxDistance = this.radius * 60;
     this.updateOrthoFrustum();
 
-    // 平面图纸（例如二维 DXF）：沿上方向几乎没有厚度，默认俯视
+    // 平面图纸（例如二维 DXF / DWG）：沿上方向几乎没有厚度，默认俯视且锁定 2D 平移
     const size = this.modelBox(model).getSize(new THREE.Vector3());
     const thickness = info.upAxis === 'Z' ? size.z : size.y;
-    const flat = thickness <= Math.max(size.x, size.y, size.z) * 1e-6;
+    const flatRatio = info.drawing ? 1e-3 : 1e-6;
+    const flat = thickness <= Math.max(size.x, size.y, size.z) * flatRatio;
     this.info = { ...info, flat };
+    this.drawing2dLock = flat;
+    this.applyBackground();
+    this.applyNavigation();
     this.updateGround();
     this.markSceneDirty();
     this.auxFitDirty = true;
@@ -415,13 +446,44 @@ export class Viewer {
     this.setView(flat ? 'top' : 'iso', false);
 
     this.events.emit('model', this.info);
+    this.events.emit('drawing2dLock', this.drawing2dLock);
     this.events.emit('tree', null);
     this.events.emit('explode', 0);
     this.needsRender = true;
   }
 
+  getDrawingLayouts(): string[] {
+    return this.drawingLayouts.map((l) => l.name);
+  }
+
+  getActiveDrawingLayout(): string | null {
+    return this.info?.activeLayout ?? null;
+  }
+
+  setDrawingLayout(name: string): void {
+    if (!this.model || !this.info || this.info.activeLayout === name) return;
+    const entry = this.drawingLayouts.find((l) => l.name === name);
+    if (!entry) return;
+    this.measure.clear();
+    this.events.emit('measure', []);
+    this.events.emit('measurePending', 0);
+    this.clearDrawingHighlight();
+    if (this.selectedId !== null) {
+      this.selectedId = null;
+      this.events.emit('selection', null);
+    }
+    this.wrapper.remove(this.model);
+    if (!entry.normalized) {
+      entry.root = normalizeModel(entry.root, this.info.name);
+      if (!entry.root.name) entry.root.name = this.info.name;
+      entry.normalized = true;
+    }
+    this.activateModelRoot(entry.root, { ...this.info, activeLayout: name });
+  }
+
   clearModel(): void {
     if (!this.model) return;
+    this.clearDrawingHighlight();
     this.clip = { ...DEFAULT_CLIP };
     this.tile.reset();
     this.tileAnim = null;
@@ -436,6 +498,7 @@ export class Viewer {
     this.explodeAnim = null;
     this.explodeFactor = 0;
     this.measure.clear();
+    this.measure.setOriginOffset(undefined);
     this.events.emit('measure', []);
     this.events.emit('measurePending', 0);
     if (this.selectedId !== null) {
@@ -443,7 +506,15 @@ export class Viewer {
       this.events.emit('selection', null);
     }
     this.wrapper.remove(this.model);
+    const disposedRoots = new Set<THREE.Object3D>([this.model]);
     disposeObject(this.model);
+    for (const l of this.drawingLayouts) {
+      if (!disposedRoots.has(l.root)) {
+        disposedRoots.add(l.root);
+        disposeObject(l.root);
+      }
+    }
+    this.drawingLayouts = [];
     for (const g of this.edgesCache.values()) g.dispose();
     this.edgesCache.clear();
     for (const g of this.tangentCache.values()) g.dispose();
@@ -454,6 +525,9 @@ export class Viewer {
     this.illusCache.clear();
     this.model = null;
     this.info = null;
+    this.drawing2dLock = false;
+    this.applyBackground();
+    this.applyNavigation();
     this.updateClipPlane();
     this.events.emit('model', null);
     this.events.emit('tree', null);
@@ -542,17 +616,88 @@ export class Viewer {
     }
     this.applyEnvironmentIntensity();
     this.measure.setColor(theme.measure);
+    this.applyBackground();
     this.applyAutoColors();
+    this.applyDrawingColorContrast();
     this.needsRender = true;
+  }
+
+  setDrawingBackground(mode: DrawingBackground): void {
+    if (mode === this.drawingBg) return;
+    this.drawingBg = mode;
+    this.applyBackground();
+    this.applyAutoColors();
+    this.applyDrawingColorContrast();
+    this.needsRender = true;
+  }
+
+  getDrawingBackground(): DrawingBackground {
+    return this.drawingBg;
+  }
+
+  private isLightDrawingBackground(): boolean {
+    if (this.displayMode === 'illustration') return true;
+    if (this.info?.drawing || this.info?.flat) {
+      if (this.drawingBg === 'dark') return false;
+      if (this.drawingBg === 'light') return true;
+    }
+    const bg = new THREE.Color(this.theme.screenshotBackground);
+    return 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b > 0.45;
   }
 
   /** CAD 图纸里的 7 号色：亮色背景画黑线，暗色背景画白线 */
   private applyAutoColors(): void {
+    const isDrawing = this.info?.drawing || this.info?.flat;
+    const autoHex =
+      this.displayMode === 'illustration'
+        ? INK
+        : isDrawing && this.drawingBg === 'dark'
+          ? '#f2f4f8'
+          : isDrawing && this.drawingBg === 'light'
+            ? '#1a1d24'
+            : this.theme.lineOnBackground;
     this.model?.traverse((o) => {
       if (o.userData.slAutoColor !== true) return;
       const m = (o.userData.slOrig ?? (o as THREE.Mesh).material) as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
-      m.color?.set(this.displayMode === 'illustration' ? INK : this.theme.lineOnBackground);
+      m.color?.set(autoHex);
     });
+  }
+
+  /** 亮色背景下把高明度 CAD 色（黄、青、荧光绿等）适度压暗以保持可读性，切回暗底时无损恢复 */
+  private applyDrawingColorContrast(): void {
+    if (!this.model) return;
+    const light = this.isLightDrawingBackground();
+    const c = new THREE.Color();
+    const hsl = { h: 0, s: 0, l: 0 };
+    this.model.traverse((o) => {
+      const g = (o as THREE.Mesh | THREE.LineSegments).geometry;
+      if (!g) return;
+      const srgb = g.userData.slSrgbColors as Float32Array | undefined;
+      const attr = g.getAttribute('color') as THREE.BufferAttribute | undefined;
+      if (!srgb || !attr) return;
+      const out = attr.array as Float32Array;
+      for (let i = 0; i + 2 < srgb.length; i += 3) {
+        const r = srgb[i], gCol = srgb[i + 1], b = srgb[i + 2];
+        if (light) {
+          const lum = 0.2126 * r + 0.7152 * gCol + 0.0722 * b;
+          if (lum > 0.52) {
+            c.setRGB(r, gCol, b, THREE.SRGBColorSpace);
+            c.getHSL(hsl, THREE.SRGBColorSpace);
+            hsl.l = Math.min(hsl.l, 0.4);
+            c.setHSL(hsl.h, hsl.s, hsl.l, THREE.SRGBColorSpace);
+          } else {
+            c.setRGB(r, gCol, b, THREE.SRGBColorSpace);
+          }
+        } else {
+          c.setRGB(r, gCol, b, THREE.SRGBColorSpace);
+        }
+        out[i] = c.r;
+        out[i + 1] = c.g;
+        out[i + 2] = c.b;
+      }
+      attr.needsUpdate = true;
+    });
+    this.needsRender = true;
   }
 
   private refreshMaterials(): void {
@@ -845,9 +990,32 @@ export class Viewer {
     this.applyNavigation(mods);
   };
 
+  setDrawing2dLock(locked: boolean): void {
+    this.drawing2dLock = locked;
+    this.applyNavigation();
+    if (locked && this.info?.flat) {
+      if (this.projection !== 'orthographic') this.setProjection('orthographic');
+      this.lookFrom(new THREE.Vector3(...VIEW_DIRECTIONS.top), true);
+    }
+    this.events.emit('drawing2dLock', locked);
+  }
+
+  getDrawing2dLock(): boolean {
+    return this.drawing2dLock;
+  }
+
   private applyNavigation(mods: NavModifier[] = []): void {
     const A = CameraControls.ACTION;
     const ortho = this.projection === 'orthographic';
+    if (this.info?.flat && this.drawing2dLock) {
+      this.controls.mouseButtons.left = A.TRUCK as typeof A.ROTATE;
+      this.controls.mouseButtons.middle = A.TRUCK as typeof A.ROTATE;
+      this.controls.mouseButtons.right = A.TRUCK as typeof A.ROTATE;
+      this.controls.mouseButtons.wheel = ortho ? A.ZOOM : A.DOLLY;
+      this.controls.touches.one = A.TOUCH_TRUCK;
+      return;
+    }
+    this.controls.touches.one = A.TOUCH_ROTATE;
     const toAction = (a: NavBinding['action'] | undefined) =>
       a === 'rotate' ? A.ROTATE : a === 'pan' ? A.TRUCK : a === 'zoom' ? (ortho ? A.ZOOM : A.DOLLY) : A.NONE;
     for (const button of ['left', 'middle', 'right'] as const) {
@@ -1498,6 +1666,9 @@ export class Viewer {
       // 说明书视图：白纸背景，截图也是白底
       this.scene.background = null;
       this.renderer.setClearColor(PAPER, 1);
+    } else if ((this.info?.drawing || this.info?.flat) && this.drawingBg !== 'theme') {
+      this.scene.background = null;
+      this.renderer.setClearColor(this.drawingBg === 'dark' ? 0x16181d : 0xffffff, 1);
     } else {
       this.renderer.setClearColor(0x000000, 0);
       if (s.background === 'environment') {
@@ -1730,6 +1901,84 @@ export class Viewer {
     this.events.emit('tree', null);
   }
 
+  hideAll(): void {
+    if (!this.model) return;
+    for (const part of collectParts(this.model)) part.visible = false;
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tree', null);
+  }
+
+  invertVisibility(): void {
+    if (!this.model) return;
+    for (const part of collectParts(this.model)) {
+      part.visible = !part.visible;
+      if (part.visible) {
+        for (let p = part.parent; p && p !== this.wrapper; p = p.parent) p.visible = true;
+      }
+    }
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tree', null);
+  }
+
+  searchDrawingTexts(query: string): DrawingTextHit[] {
+    if (!this.model) return [];
+    const list = this.model.userData.slTexts as DrawingTextHit[] | undefined;
+    if (!list?.length) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const hits: DrawingTextHit[] = [];
+    for (const item of list) {
+      if (item.text.toLowerCase().includes(q)) hits.push(item);
+      if (hits.length >= 200) break;
+    }
+    return hits;
+  }
+
+  focusDrawingText(hit: DrawingTextHit): void {
+    if (!this.model) return;
+    const world = new THREE.Vector3(...hit.position).applyMatrix4(this.wrapper.matrixWorld);
+    const pad = Math.max(hit.height * 10, this.radius * 0.04);
+    const box = new THREE.Box3().setFromCenterAndSize(world, new THREE.Vector3(pad, pad, pad));
+    this.fitBox(box, true);
+    this.showDrawingHighlight(world, Math.max(hit.height * 1.8, pad * 0.18));
+  }
+
+  private showDrawingHighlight(center: THREE.Vector3, half: number): void {
+    this.clearDrawingHighlight();
+    const pts = [
+      new THREE.Vector3(-half, 0, -half),
+      new THREE.Vector3(half, 0, -half),
+      new THREE.Vector3(half, 0, half),
+      new THREE.Vector3(-half, 0, half),
+    ];
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    const m = new THREE.LineBasicMaterial({ color: this.theme.selection, depthTest: false });
+    const loop = new THREE.LineLoop(g, m);
+    loop.position.copy(center);
+    loop.userData.slInternal = true;
+    loop.renderOrder = 999;
+    this.scene.add(loop);
+    this.drawingHighlight = loop;
+    this.needsRender = true;
+    this.drawingHighlightTimer = setTimeout(() => this.clearDrawingHighlight(), 2200);
+  }
+
+  private clearDrawingHighlight(): void {
+    if (this.drawingHighlightTimer) {
+      clearTimeout(this.drawingHighlightTimer);
+      this.drawingHighlightTimer = null;
+    }
+    if (this.drawingHighlight) {
+      this.scene.remove(this.drawingHighlight);
+      this.drawingHighlight.geometry.dispose();
+      (this.drawingHighlight.material as THREE.Material).dispose();
+      this.drawingHighlight = null;
+      this.needsRender = true;
+    }
+  }
+
   getVisibilitySnapshot(): Map<number, boolean> {
     const snap = new Map<number, boolean>();
     if (!this.model) return snap;
@@ -1851,8 +2100,15 @@ export class Viewer {
 
   // ───────────────────────── 截图 ─────────────────────────
 
+  private effectiveScreenshotBackground(): string {
+    if ((this.info?.drawing || this.info?.flat) && this.drawingBg !== 'theme') {
+      return this.drawingBg === 'dark' ? '#16181d' : '#ffffff';
+    }
+    return this.theme.screenshotBackground;
+  }
+
   async screenshot(): Promise<Blob> {
-    return this.captureImage({ background: this.renderSettings.background === 'theme' ? this.theme.screenshotBackground : undefined });
+    return this.captureImage({ background: this.renderSettings.background === 'theme' ? this.effectiveScreenshotBackground() : undefined });
   }
 
   /**
@@ -2003,7 +2259,7 @@ export class Viewer {
     canvas.height = Math.max(1, Math.round((width * src.height) / src.width));
     const ctx = canvas.getContext('2d');
     if (!ctx) return '';
-    ctx.fillStyle = this.theme.screenshotBackground;
+    ctx.fillStyle = this.effectiveScreenshotBackground();
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.82);
@@ -2324,7 +2580,22 @@ export class Viewer {
       return;
     }
     if (this.measure.tool) {
-      const snap = this.snapAt(e, touch ? 2.2 : 1);
+      const pxScale = touch ? 2.2 : 1;
+      if (this.measure.tool === 'radius') {
+        const hitCircle = this.findDrawingCircleAt(e, pxScale);
+        if (hitCircle) {
+          const arcMeta =
+            hitCircle.startAngle !== undefined && hitCircle.endAngle !== undefined
+              ? { startAngle: hitCircle.startAngle, endAngle: hitCircle.endAngle, uAxis: hitCircle.uAxis, vAxis: hitCircle.vAxis }
+              : undefined;
+          this.measure.addCircleMeasurement(hitCircle.centerWorld, hitCircle.radius, hitCircle.normalWorld, hitCircle.object, arcMeta);
+          this.events.emit('measurePending', 0);
+          this.events.emit('measure', this.measure.list());
+          this.needsRender = true;
+          return;
+        }
+      }
+      const snap = this.snapAt(e, pxScale);
       if (!snap) return;
       const result = this.measure.addPoint(snap);
       this.events.emit('measurePending', this.measure.pendingCount);
@@ -2381,7 +2652,7 @@ export class Viewer {
 
   // ───────────────────────── 快速测量 ─────────────────────────
 
-  /** 收集当前可见的图纸线段（世界坐标） */
+  /** 收集当前可见的图纸线段与圆弧元数据（世界坐标） */
   private collectQuickSegments(): void {
     this.quickDirty = false;
     if (!this.model) return this.quick.setSource(null);
@@ -2392,7 +2663,7 @@ export class Viewer {
     forEachRenderable(
       this.model,
       (o) => {
-        if (!isLineObject(o)) return;
+        if (!isLineObject(o) || o.userData.slHatch === true) return;
         const pos = o.geometry.getAttribute('position');
         if (!pos) return;
         const segs = (o as THREE.LineSegments).isLineSegments === true;
@@ -2405,7 +2676,8 @@ export class Viewer {
       },
       true,
     );
-    this.quick.setSource({ world: Float32Array.from(world), owners });
+    const circles = this.visibleDrawingCircles();
+    this.quick.setSource({ world: Float32Array.from(world), owners, circles });
   }
 
   private updateQuick(): void {
@@ -2421,11 +2693,55 @@ export class Viewer {
     this.quick.draw(x, y, r, this.measureFormatter, this.theme.measure);
   }
 
-  /** 点击：把当前的水平 / 竖直净距固定成正式的距离测量 */
+  /** 点击：把当前快速测量到的圆弧、斜线、夹角或水平/竖直净距固定成正式测量 */
   private pinQuick(): void {
     const r = this.quick.lastResult();
     if (!r) return;
-    const snap = (h: QuickHit): SnapPoint => ({ world: h.world.clone(), kind: 'edge', anchor: { object: h.object, local: h.object.worldToLocal(h.world.clone()) } });
+    const anchorSnap = (world: THREE.Vector3, object: THREE.Object3D, kind: SnapPoint['kind']): SnapPoint => ({
+      world: world.clone(),
+      kind,
+      anchor: { object, local: object.worldToLocal(world.clone()) },
+    });
+
+    if (r.arc) {
+      const arcMeta =
+        r.arc.startAngle !== undefined && r.arc.endAngle !== undefined
+          ? { startAngle: r.arc.startAngle, endAngle: r.arc.endAngle, uAxis: r.arc.uAxis, vAxis: r.arc.vAxis }
+          : undefined;
+      this.measure.addCircleMeasurement(r.arc.centerWorld, r.arc.radius, r.arc.normal, r.arc.object, arcMeta);
+      this.events.emit('measure', this.measure.list());
+      this.needsRender = true;
+      return;
+    }
+
+    const hasHV = !!(r.left && r.right) || !!(r.up && r.down);
+    if (r.segment && (r.segment.slanted || !hasHV)) {
+      this.measure.setTool('distance');
+      this.measure.addPoint(anchorSnap(r.segment.aWorld, r.segment.object, 'vertex'));
+      const added = this.measure.addPoint(anchorSnap(r.segment.bWorld, r.segment.object, 'vertex'));
+      this.measure.setTool(null);
+      if (added) {
+        this.events.emit('measure', this.measure.list());
+        this.needsRender = true;
+      }
+      return;
+    }
+
+    if (!hasHV && r.angles?.length) {
+      const ang = r.angles[0];
+      this.measure.setTool('angle');
+      this.measure.addPoint(anchorSnap(ang.p1World, ang.object, 'edge'));
+      this.measure.addPoint(anchorSnap(ang.vertexWorld, ang.object, 'vertex'));
+      const added = this.measure.addPoint(anchorSnap(ang.p2World, ang.object, 'edge'));
+      this.measure.setTool(null);
+      if (added) {
+        this.events.emit('measure', this.measure.list());
+        this.needsRender = true;
+      }
+      return;
+    }
+
+    const snap = (h: QuickHit): SnapPoint => anchorSnap(h.world, h.object, 'edge');
     let added = false;
     this.measure.setTool('distance');
     for (const [p, q] of [
@@ -2498,17 +2814,234 @@ export class Viewer {
     return o ? o.id : null;
   }
 
+  private findLayerObject(layerName: string): THREE.Object3D | null {
+    if (!this.model) return null;
+    if (this.model.name === layerName) return this.model;
+    return this.model.children.find((c) => c.name === layerName) ?? null;
+  }
+
+  private isLayerVisible(layerName: string): boolean {
+    if (!this.model) return false;
+    const layer = this.findLayerObject(layerName);
+    return layer ? layer.visible : this.model.visible;
+  }
+
+  private visibleDrawingCircles(): QuickCircleSource[] {
+    if (!this.model || !(this.info?.drawing || this.info?.flat)) return [];
+    const circles = this.model.userData.slCircles as
+      | { center: [number, number, number]; radius: number; startAngle?: number; endAngle?: number; layer: string }[]
+      | undefined;
+    if (!circles?.length) return [];
+    this.model.updateMatrixWorld(true);
+    const q = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    this.model.matrixWorld.decompose(new THREE.Vector3(), q, scale);
+    const uAxis = new THREE.Vector3(1, 0, 0).applyQuaternion(q).normalize();
+    const vAxis = new THREE.Vector3(0, 1, 0).applyQuaternion(q).normalize();
+    const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(q).normalize();
+    const s = Math.abs(scale.x) || 1;
+
+    const out: QuickCircleSource[] = [];
+    for (const c of circles) {
+      if (c.radius <= 0 || !this.isLayerVisible(c.layer)) continue;
+      const center = new THREE.Vector3(...c.center).applyMatrix4(this.model.matrixWorld);
+      out.push({
+        center,
+        radius: c.radius * s,
+        uAxis,
+        vAxis,
+        normal,
+        startAngle: c.startAngle,
+        endAngle: c.endAngle,
+        object: this.findLayerObject(c.layer) ?? this.model,
+      });
+    }
+    return out;
+  }
+
+  private findDrawingCircleAt(
+    e: { clientX: number; clientY: number },
+    pxScale = 1,
+  ): {
+    centerWorld: THREE.Vector3;
+    radius: number;
+    normalWorld: THREE.Vector3;
+    uAxis: THREE.Vector3;
+    vAxis: THREE.Vector3;
+    startAngle?: number;
+    endAngle?: number;
+    object: THREE.Object3D;
+  } | null {
+    const circles = this.visibleDrawingCircles();
+    if (!circles.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const mouse = new THREE.Vector2(e.clientX - rect.left, e.clientY - rect.top);
+    const hitPx = SNAP_EDGE_PX * pxScale;
+    const tau = Math.PI * 2;
+    let best: { c: QuickCircleSource; dist: number } | null = null;
+
+    for (const c of circles) {
+      const cs = this.toScreen(c.center, rect);
+      const us = this.toScreen(c.center.clone().addScaledVector(c.uAxis, c.radius), rect);
+      const vs = this.toScreen(c.center.clone().addScaledVector(c.vAxis, c.radius), rect);
+      const ux = us.x - cs.x;
+      const uy = us.y - cs.y;
+      const vx = vs.x - cs.x;
+      const vy = vs.y - cs.y;
+      const det = ux * vy - vx * uy;
+      if (Math.abs(det) < 1e-4) continue;
+      if (Math.hypot(ux, uy) < 3 || Math.hypot(vx, vy) < 3) continue;
+
+      const dx = mouse.x - cs.x;
+      const dy = mouse.y - cs.y;
+      const theta = Math.atan2((ux * dy - uy * dx) / det, (dx * vy - dy * vx) / det);
+
+      let hitAngle = theta;
+      if (c.startAngle !== undefined && c.endAngle !== undefined) {
+        const span = c.endAngle - c.startAngle;
+        if (span > 1e-4 && span < tau - 1e-4) {
+          const rel = (((theta - c.startAngle) % tau) + tau) % tau;
+          if (rel <= span) {
+            hitAngle = c.startAngle + rel;
+          } else {
+            const sx = cs.x + ux * Math.cos(c.startAngle) + vx * Math.sin(c.startAngle);
+            const sy = cs.y + uy * Math.cos(c.startAngle) + vy * Math.sin(c.startAngle);
+            const ex = cs.x + ux * Math.cos(c.endAngle) + vx * Math.sin(c.endAngle);
+            const ey = cs.y + uy * Math.cos(c.endAngle) + vy * Math.sin(c.endAngle);
+            hitAngle = Math.hypot(mouse.x - sx, mouse.y - sy) <= Math.hypot(mouse.x - ex, mouse.y - ey) ? c.startAngle : c.endAngle;
+          }
+        }
+      }
+
+      const qx = cs.x + ux * Math.cos(hitAngle) + vx * Math.sin(hitAngle);
+      const qy = cs.y + uy * Math.cos(hitAngle) + vy * Math.sin(hitAngle);
+      const dist = Math.hypot(mouse.x - qx, mouse.y - qy);
+      if (dist <= hitPx && (!best || dist < best.dist - 0.8 || (Math.abs(dist - best.dist) <= 0.8 && c.radius < best.c.radius))) {
+        best = { c, dist };
+      }
+    }
+    if (!best) return null;
+    return {
+      centerWorld: best.c.center,
+      radius: best.c.radius,
+      normalWorld: best.c.normal,
+      uAxis: best.c.uAxis,
+      vAxis: best.c.vAxis,
+      startAngle: best.c.startAngle,
+      endAngle: best.c.endAngle,
+      object: best.c.object,
+    };
+  }
+
+  private snapCirclePoint(mouse: THREE.Vector2, rect: DOMRect, pxScale: number): SnapPoint | null {
+    const circles = this.visibleDrawingCircles();
+    if (!circles.length) return null;
+    const maxPx = SNAP_POINT_PX * pxScale;
+    const tau = Math.PI * 2;
+    let best: { world: THREE.Vector3; kind: 'center' | 'quadrant'; dist: number; object: THREE.Object3D } | null = null;
+    for (const c of circles) {
+      const dc = this.toScreen(c.center, rect).distanceTo(mouse);
+      if (dc <= maxPx && (!best || dc < best.dist)) {
+        best = { world: c.center, kind: 'center', dist: dc, object: c.object };
+      }
+      const isPartial = c.startAngle !== undefined && c.endAngle !== undefined && c.endAngle - c.startAngle > 1e-4 && c.endAngle - c.startAngle < tau - 1e-4;
+      for (const ang of [0, Math.PI / 2, Math.PI, (Math.PI * 3) / 2]) {
+        if (isPartial) {
+          const rel = (((ang - c.startAngle!) % tau) + tau) % tau;
+          if (rel > c.endAngle! - c.startAngle! + 1e-4) continue;
+        }
+        const qw = c.center
+          .clone()
+          .addScaledVector(c.uAxis, Math.cos(ang) * c.radius)
+          .addScaledVector(c.vAxis, Math.sin(ang) * c.radius);
+        const dq = this.toScreen(qw, rect).distanceTo(mouse);
+        if (dq <= maxPx && (!best || dq < best.dist)) {
+          best = { world: qw, kind: 'quadrant', dist: dq, object: c.object };
+        }
+      }
+    }
+    if (!best) return null;
+    return {
+      world: best.world,
+      kind: best.kind,
+      anchor: { object: best.object, local: best.object.worldToLocal(best.world.clone()) },
+    };
+  }
+
+  private snapLineIntersection(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    hitObj: THREE.Object3D,
+    hitSegIdx: number,
+    mouse: THREE.Vector2,
+    rect: DOMRect,
+    pxScale: number,
+  ): THREE.Vector3 | null {
+    if (!this.model || !(this.info?.drawing || this.info?.flat)) return null;
+    const sa = this.toScreen(a, rect);
+    const sb = this.toScreen(b, rect);
+    const dx1 = sb.x - sa.x;
+    const dy1 = sb.y - sa.y;
+    const maxPx = SNAP_POINT_PX * pxScale;
+    const p1 = new THREE.Vector3();
+    const p2 = new THREE.Vector3();
+    let bestWorld: THREE.Vector3 | null = null;
+    let bestDist = maxPx;
+    let checked = 0;
+
+    forEachRenderable(
+      this.model,
+      (o) => {
+        if (checked > 15000 || !isLineObject(o) || o.userData.slHatch === true) return;
+        const pos = o.geometry.getAttribute('position');
+        if (!pos) return;
+        const segs = (o as THREE.LineSegments).isLineSegments === true;
+        const step = segs ? 2 : 1;
+        for (let i = 0; i + 1 < pos.count; i += step) {
+          if (o === hitObj && Math.abs(i - hitSegIdx) < step) continue;
+          checked++;
+          if (checked > 15000) return;
+          p1.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+          p2.fromBufferAttribute(pos, i + 1).applyMatrix4(o.matrixWorld);
+          const sc = this.toScreen(p1, rect);
+          const sd = this.toScreen(p2, rect);
+          if (Math.max(sc.x, sd.x) < mouse.x - maxPx || Math.min(sc.x, sd.x) > mouse.x + maxPx) continue;
+          if (Math.max(sc.y, sd.y) < mouse.y - maxPx || Math.min(sc.y, sd.y) > mouse.y + maxPx) continue;
+          const dx2 = sd.x - sc.x;
+          const dy2 = sd.y - sc.y;
+          const denom = dx1 * dy2 - dy1 * dx2;
+          if (Math.abs(denom) < 1e-6) continue;
+          const u = ((sc.x - sa.x) * dy2 - (sc.y - sa.y) * dx2) / denom;
+          const v = ((sc.x - sa.x) * dy1 - (sc.y - sa.y) * dx1) / denom;
+          if (u < -0.001 || u > 1.001 || v < -0.001 || v > 1.001) continue;
+          const ix = sa.x + dx1 * u;
+          const iy = sa.y + dy1 * u;
+          const dist = Math.hypot(ix - mouse.x, iy - mouse.y);
+          if (dist <= bestDist) {
+            bestDist = dist;
+            bestWorld = a.clone().lerp(b, THREE.MathUtils.clamp(u, 0, 1));
+          }
+        }
+      },
+      true,
+    );
+    return bestWorld;
+  }
+
   /**
-   * 测量取点：优先吸附到端点、中点，其次是边上的点，最后是面上的点。
+   * 测量取点：优先吸附到圆心/象限点/端点/交点/中点，其次是边上的点，最后是面上的点。
    * 网格用特征边（和「着色 + 边线」显示的边一致），图纸用线段本身。
    */
   /** @param pxScale 吸附半径倍数（手指比鼠标粗，触屏用更大的半径） */
   private snapAt(e: { clientX: number; clientY: number }, pxScale = 1): SnapPoint | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const mouse = new THREE.Vector2(e.clientX - rect.left, e.clientY - rect.top);
+    const circleSnap = this.snapCirclePoint(mouse, rect, pxScale);
+    if (circleSnap) return circleSnap;
+
     const hit = this.raycast(e, false, pxScale);
     if (!hit) return null;
     const obj = hit.object;
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    const mouse = new THREE.Vector2(e.clientX - rect.left, e.clientY - rect.top);
     const anchorOf = (world: THREE.Vector3) => ({ object: obj, local: obj.worldToLocal(world.clone()) });
     const make = (world: THREE.Vector3, kind: SnapPoint['kind']): SnapPoint => ({ world, kind, anchor: anchorOf(world) });
 
@@ -2518,8 +3051,9 @@ export class Viewer {
 
     if (isLineObject(obj) && hit.index !== undefined) {
       const pos = obj.geometry.getAttribute('position');
-      a = new THREE.Vector3().fromBufferAttribute(pos, hit.index).applyMatrix4(obj.matrixWorld);
-      b = new THREE.Vector3().fromBufferAttribute(pos, Math.min(hit.index + 1, pos.count - 1)).applyMatrix4(obj.matrixWorld);
+      const segStartIdx = (obj as THREE.LineSegments).isLineSegments ? hit.index - (hit.index % 2) : hit.index;
+      a = new THREE.Vector3().fromBufferAttribute(pos, segStartIdx).applyMatrix4(obj.matrixWorld);
+      b = new THREE.Vector3().fromBufferAttribute(pos, Math.min(segStartIdx + 1, pos.count - 1)).applyMatrix4(obj.matrixWorld);
       onEdge = hit.point.clone();
     } else if (isRenderableMesh(obj)) {
       const edges = this.getEdges(obj.geometry).getAttribute('position');
@@ -2553,6 +3087,10 @@ export class Viewer {
       const da = this.toScreen(a, rect).distanceTo(mouse);
       const db = this.toScreen(b, rect).distanceTo(mouse);
       if (Math.min(da, db) <= SNAP_POINT_PX * pxScale) return make(da <= db ? a : b, 'vertex');
+      if (isLineObject(obj) && hit.index !== undefined) {
+        const inter = this.snapLineIntersection(a, b, obj, hit.index, mouse, rect, pxScale);
+        if (inter) return make(inter, 'intersection');
+      }
       const mid = a.clone().lerp(b, 0.5);
       if (this.toScreen(mid, rect).distanceTo(mouse) <= SNAP_POINT_PX * pxScale) return make(mid, 'midpoint');
       if (onEdge && this.toScreen(onEdge, rect).distanceTo(mouse) <= SNAP_EDGE_PX * pxScale) return make(onEdge, 'edge');

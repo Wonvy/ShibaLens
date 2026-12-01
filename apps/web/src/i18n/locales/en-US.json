@@ -251,9 +251,9 @@
     "measure.point": "Point",
     "measure.hintDistance": "Click two points",
     "measure.quick": "Quick measure",
-    "measure.hintQuick": "Move over the drawing to see horizontal and vertical gaps to the nearest lines; click to pin them",
+    "measure.hintQuick": "Hover circles/arcs for radius & arc length, corners for angles, edges for length, or gaps for H/V clearances; click to pin",
     "measure.hintAngle": "Click three points — the second one is the vertex",
-    "measure.hintRadius": "Click three points on a circle or arc",
+    "measure.hintRadius": "Click a circle or arc once, or click three points along any curve",
     "measure.hintPoint": "Click a point to read its coordinates",
     "measure.progress": "{count}/{total} points picked — Esc to cancel",
     "measure.snapHint": "Snaps to ■ endpoints · ▲ midpoints · ◆ edges",
@@ -706,6 +706,20 @@
     "bookmark.save": "Save current view",
     "bookmark.defaultName": "View {index}",
     "bookmark.saved": "Saved viewpoint \"{name}\"",
-    "bookmark.remove": "Remove viewpoint"
+    "bookmark.remove": "Remove viewpoint",
+    "tree.hideAll": "Hide all",
+    "tree.invertVisibility": "Invert visibility",
+    "drawing.lock2d": "Lock 2D view (left-drag to pan)",
+    "drawing.unlock3d": "Unlock 3D orbit (left-drag to rotate)",
+    "drawing.bg": "Drawing background",
+    "drawing.bgTheme": "Follow theme",
+    "drawing.bgDark": "Dark (CAD classic)",
+    "drawing.bgLight": "Light (high contrast)",
+    "drawing.search": "Search drawing texts (Ctrl+F)",
+    "drawing.searchPlaceholder": "Search text in drawing…",
+    "drawing.searchPrev": "Previous",
+    "drawing.searchNext": "Next",
+    "drawing.layouts": "Layouts",
+    "drawing.modelSpace": "Model"
   }
 }

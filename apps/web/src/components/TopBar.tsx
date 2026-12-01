@@ -1,4 +1,4 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Maximize, Monitor, Moon, Palette, QrCode, Redo2, Rotate3d, Ruler, Scissors, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, ListTree, Lock, Maximize, Monitor, Moon, Palette, QrCode, Redo2, Rotate3d, Ruler, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
 import type { StandardView } from '@shibalens/core';
 import {
   applyBookmark,
@@ -15,12 +15,15 @@ import {
   saveSvg,
   screenshot,
   setDisplayMode,
+  setDrawingBackground,
   setIllustration,
   setLanguage,
   setProjection,
   setThemePref,
   setUpAxis,
   setView,
+  toggleDrawing2dLock,
+  toggleDrawingSearch,
   toggleLayout,
   togglePanel,
   togglePartsMode,
@@ -57,6 +60,9 @@ export function TopBar() {
   const layout = useStore((s) => s.layout);
   const canUndo = useStore((s) => s.canUndo);
   const canRedo = useStore((s) => s.canRedo);
+  const drawingBg = useStore((s) => s.drawingBg);
+  const drawing2dLock = useStore((s) => s.drawing2dLock);
+  const drawingSearchOpen = useStore((s) => s.drawingSearchOpen);
   const bookmarksMap = useStore((s) => s.bookmarks);
   const modelBookmarks = model ? bookmarksMap[model.name] ?? [] : [];
   /** 二维图纸（DXF / DWG）：只留和图纸有关的按钮 */
@@ -229,6 +235,33 @@ export function TopBar() {
           <IconButton label={t('view.fit')} onClick={fitAll}>
             <Maximize size={17} />
           </IconButton>
+          {drawing && (
+            <>
+              <IconButton label={drawing2dLock ? t('drawing.unlock3d') : t('drawing.lock2d')} active={drawing2dLock} onClick={toggleDrawing2dLock}>
+                {drawing2dLock ? <Lock size={17} /> : <Unlock size={17} />}
+              </IconButton>
+              <Menu
+                align="center"
+                trigger={({ open, toggle }) => (
+                  <IconButton label={t('drawing.bg')} active={open || drawingBg !== 'theme'} onClick={toggle} tipSide={open ? 'none' : 'bottom'}>
+                    <Contrast size={17} />
+                  </IconButton>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuLabel>{t('drawing.bg')}</MenuLabel>
+                    <MenuItem icon={<Monitor size={15} />} label={t('drawing.bgTheme')} checked={drawingBg === 'theme'} onClick={() => { setDrawingBackground('theme'); close(); }} />
+                    <MenuItem icon={<Moon size={15} />} label={t('drawing.bgDark')} checked={drawingBg === 'dark'} onClick={() => { setDrawingBackground('dark'); close(); }} />
+                    <MenuItem icon={<Sun size={15} />} label={t('drawing.bgLight')} checked={drawingBg === 'light'} onClick={() => { setDrawingBackground('light'); close(); }} />
+                  </>
+                )}
+              </Menu>
+              <IconButton label={t('drawing.search')} active={drawingSearchOpen} onClick={() => toggleDrawingSearch()}>
+                <Search size={17} />
+              </IconButton>
+            </>
+          )}
           {!drawing && (
             <>
               <IconButton label={t('toolbar.quad')} active={layout === 'quad'} onClick={toggleLayout}>

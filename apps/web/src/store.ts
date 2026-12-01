@@ -7,6 +7,7 @@ import {
   type CameraState,
   type ClipState,
   type DisplayMode,
+  type DrawingBackground,
   type IllustrationSettings,
   type StandardView,
   type ExplodeMode,
@@ -93,6 +94,12 @@ export interface AppState {
   detectedLibraries: DetectedFolder[] | 'web' | 'searching' | null;
   /** 欢迎页隐藏的示例模型文件名 */
   hiddenSamples: string[];
+  /** 图纸背景模式（跟随主题 / 黑底 / 白底） */
+  drawingBg: DrawingBackground;
+  /** 二维图纸旋转锁定 */
+  drawing2dLock: boolean;
+  /** 图纸文字搜索框开关 */
+  drawingSearchOpen: boolean;
 
   // 视图
   displayMode: DisplayMode;
@@ -189,6 +196,7 @@ const KEYS = {
   hiddenSamples: 'shibalens.hiddenSamples',
   bookmarks: 'shibalens.bookmarks',
   panelWidths: 'shibalens.panelWidths',
+  drawingBg: 'shibalens.drawingBg',
 } as const;
 
 const storage = getPlatform().storage;
@@ -234,6 +242,12 @@ export const useStore = create<AppState>()(() => ({
   autoUpdate: storage.get(KEYS.autoUpdate) !== '0',
   detectedLibraries: null,
   hiddenSamples: readJson<string[]>(KEYS.hiddenSamples, []),
+  drawingBg: (() => {
+    const bg = storage.get(KEYS.drawingBg);
+    return bg === 'dark' || bg === 'light' || bg === 'theme' ? bg : 'theme';
+  })(),
+  drawing2dLock: true,
+  drawingSearchOpen: false,
   renderSettings: { ...DEFAULT_RENDER_SETTINGS, ...readJson<Partial<RenderSettings>>(KEYS.render, {}), environment: (() => {
     // 自定义 HDR 不会保存，下次启动回到默认环境
     const env = readJson<Partial<RenderSettings>>(KEYS.render, {}).environment;
@@ -313,6 +327,7 @@ useStore.subscribe((s, prev) => {
   if (s.tileLabels !== prev.tileLabels) storage.set(KEYS.tileLabels, s.tileLabels ? '1' : '0');
   if (s.hiddenSamples !== prev.hiddenSamples) storage.set(KEYS.hiddenSamples, JSON.stringify(s.hiddenSamples));
   if (s.bookmarks !== prev.bookmarks) storage.set(KEYS.bookmarks, JSON.stringify(s.bookmarks));
+  if (s.drawingBg !== prev.drawingBg) storage.set(KEYS.drawingBg, s.drawingBg);
 });
 
 export function useT(): TFunction {

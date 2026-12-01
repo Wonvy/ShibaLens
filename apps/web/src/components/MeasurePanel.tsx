@@ -38,7 +38,10 @@ export function MeasurePanel() {
       case 'radius':
         return {
           value: `R ${len(m.radius ?? 0)}`,
-          detail: `Ø ${len((m.radius ?? 0) * 2)} · ${t('measure.center')} ${m.center ? formatPoint(m.center, unit, lang) : ''}`,
+          detail:
+            m.arcLength !== undefined && m.sweepAngle !== undefined
+              ? `${formatAngle(m.sweepAngle, lang)} · L ${len(m.arcLength)} · Ø ${len((m.radius ?? 0) * 2)} · ${t('measure.center')} ${m.center ? formatPoint(m.center, unit, lang) : ''}`
+              : `Ø ${len((m.radius ?? 0) * 2)} · ${t('measure.center')} ${m.center ? formatPoint(m.center, unit, lang) : ''}`,
         };
       case 'point':
       case 'quick':

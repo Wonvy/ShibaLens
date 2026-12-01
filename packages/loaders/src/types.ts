@@ -58,6 +58,8 @@ export interface LoadResult {
   upAxis: UpAxis;
   /** 封闭实体（可以计算体积） */
   solid: boolean;
+  /** 图纸格式（DXF / DWG） */
+  drawing?: boolean;
   /** i18n key，UI 负责翻译 */
   warnings: { key: string; params?: Record<string, string | number> }[];
 }
