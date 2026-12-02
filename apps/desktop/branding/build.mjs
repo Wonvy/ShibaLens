@@ -4,7 +4,7 @@
  *
  * - SVG 用 macOS 的 QuickLook（qlmanage）按 2 倍尺寸栅格化，再 2×2 平均缩小，边缘更平滑
  * - Windows 安装器（NSIS / WiX）要 24 位 BMP；DMG 背景用 PNG
- * - 应用图标用 `tauri icon` 从 SVG 生成；macOS 的 .icns 用留了阴影边距的版本
+ * - 应用图标用 `tauri icon` 从 `app-icon.png` 生成；Windows `.ico` 使用 `app-icon.ico`
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -97,18 +97,15 @@ writeFileSync(join(here, 'preview', 'dmg-background.png'), PNG.sync.write(dmg));
 
 // 应用图标
 const tmp = mkdtempSync(join(tmpdir(), 'shibalens-icons-'));
-const run = (svg, out) => execFileSync('npx', ['tauri', 'icon', join(here, svg), '-o', out], { cwd: join(here, '..'), stdio: 'ignore' });
-run('app-icon.svg', join(tmp, 'all'));
-run('app-icon-macos.svg', join(tmp, 'mac'));
+execFileSync('npx', ['tauri', 'icon', join(here, 'app-icon.png'), '-o', join(tmp, 'all')], { cwd: join(here, '..'), stdio: 'ignore' });
 const icons = join(tauriDir, 'icons');
 for (const f of [
-  '32x32.png', '64x64.png', '128x128.png', '128x128@2x.png', 'icon.png', 'icon.ico',
+  '32x32.png', '64x64.png', '128x128.png', '128x128@2x.png', 'icon.png', 'icon.icns',
   'Square30x30Logo.png', 'Square44x44Logo.png', 'Square71x71Logo.png', 'Square89x89Logo.png', 'Square107x107Logo.png',
   'Square142x142Logo.png', 'Square150x150Logo.png', 'Square284x284Logo.png', 'Square310x310Logo.png', 'StoreLogo.png',
 ]) {
   copyFileSync(join(tmp, 'all', f), join(icons, f));
 }
-copyFileSync(join(tmp, 'mac', 'icon.icns'), join(icons, 'icon.icns'));
-copyFileSync(join(tmp, 'mac', 'icon.png'), join(here, 'preview', 'icon-macos.png'));
+copyFileSync(join(here, 'app-icon.ico'), join(icons, 'icon.ico'));
 rmSync(tmp, { recursive: true, force: true });
 console.log('done');

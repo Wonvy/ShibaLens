@@ -1,16 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="150" height="57" viewBox="0 0 150 57">
-  <defs><linearGradient id="logo" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FFB547"/>
-      <stop offset="1" stop-color="#FF6D3A"/>
-    </linearGradient></defs>
   <rect width="150" height="57" fill="#fff"/>
-  <text x="102" y="33" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#1d2433">ShibaLens</text>
-  <g transform="translate(124 28.5) scale(1.45) translate(-16 -15.85)">
-    <path d="M6.5 12 8.6 3.2 14.2 8.4Z" fill="url(#logo)"/>
-    <path d="M25.5 12 23.4 3.2 17.8 8.4Z" fill="url(#logo)"/>
-    <circle cx="16" cy="17.5" r="11" fill="url(#logo)"/>
-    <circle cx="16" cy="17.5" r="6.6" fill="#fff"/>
-    <circle cx="16" cy="17.5" r="3.4" fill="#1d2433"/>
-    <circle cx="17.4" cy="16.1" r="1.1" fill="#fff"/>
-  </g>
+  <text x="98" y="33" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#1d2433">ShibaLens</text>
+  <image href="app-icon.png" x="103" y="6.5" width="44" height="44"/>
 </svg>

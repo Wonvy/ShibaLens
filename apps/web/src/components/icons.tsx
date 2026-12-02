@@ -1,23 +1,19 @@
 import type { DisplayMode } from '@shibalens/core';
 import type { SVGProps } from 'react';
+import logoUrl from '../assets/logo.png';
 
-/** ShibaLens 标志：带柴犬耳朵的镜头 */
+/** ShibaLens 标志 */
 export function Logo({ size = 28 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <defs>
-        <linearGradient id="sl-logo" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#ffb547" />
-          <stop offset="1" stopColor="#ff6d3a" />
-        </linearGradient>
-      </defs>
-      <path d="M6.5 12 8.6 3.2 14.2 8.4Z" fill="url(#sl-logo)" />
-      <path d="M25.5 12 23.4 3.2 17.8 8.4Z" fill="url(#sl-logo)" />
-      <circle cx="16" cy="17.5" r="11" fill="url(#sl-logo)" />
-      <circle cx="16" cy="17.5" r="6.6" fill="#fff" />
-      <circle cx="16" cy="17.5" r="3.4" fill="#1d2433" />
-      <circle cx="17.4" cy="16.1" r="1.1" fill="#fff" />
-    </svg>
+    <img
+      src={logoUrl}
+      width={size}
+      height={size}
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      style={{ width: size, height: size, objectFit: 'contain', display: 'block', flexShrink: 0 }}
+    />
   );
 }
 
