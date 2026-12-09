@@ -7,9 +7,13 @@
  * - 相切边：STEP / IGES 里 B-rep 面之间的光滑分界线（加载时已经算好）
  * - 图纸线：DXF / DWG 的线段
  *
- * 消隐：先把模型的深度渲染到浮点缓冲区读回来，再沿每条线段逐像素比较深度，只保留没被挡住的部分。
+ * 消隐（混合深度缓冲 + 精确三维 BVH 射线检测）：
+ * - 先把模型深度渲染到浮点缓冲，用 3×3 深度范围快速通过「明显可见」和快速剔除「明显被挡」的采样点；
+ * - 落在边界、薄壁文字、凹角、斜坡等模糊区间的采样点，用 three-mesh-bvh 做精确三维射线遮挡检测，
+ *   并在可见/遮挡边界做二分查找，消除斜坡破线、薄字透穿与接缝缺口。
  */
 import * as THREE from 'three';
+import { INTERSECTED, MeshBVH, NOT_INTERSECTED } from 'three-mesh-bvh';
 import { forEachMesh, forEachRenderable, isLineObject } from './model';
 import { OUTLINE_LAYER } from './outline';
 
@@ -49,6 +53,14 @@ export interface LineArtOptions {
 const CREASE_COS = Math.cos(THREE.MathUtils.degToRad(25));
 /** 超过这个三角面数的网格不算轮廓线（太慢），只保留折边 */
 const MAX_SILHOUETTE_TRIS = 1_500_000;
+/** 超过这个总三角面数时跳过 BVH 构建，退回改进的深度缓冲消隐 */
+const MAX_BVH_TRIS = 800_000;
+/** 单次导出精确 BVH 射线的安全上限，避免极端网格卡顿 */
+const MAX_BVH_RAYS = 400_000;
+/** 重叠合并时判定「近似平行」的夹角阈值（25°） */
+const PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(25));
+/** 2D 屏幕网格分辨率（用于快速筛选可能遮挡射线的网格） */
+const OCCLUDER_GRID = 32;
 
 // ───────────────────────── 网格的边（按几何体缓存） ─────────────────────────
 
@@ -57,98 +69,257 @@ interface EdgeData {
   data: Float32Array;
   /** 1 = 折边或边界（不管朝向都要画） */
   crease: Uint8Array;
+  /** 每条边相邻的两个三角形下标 [t1, t2]；边界边 t2 = -1 */
+  tris: Int32Array;
+  /** 非流形边（3 个及以上三角形共用一条边）：edgeIndex → [nx, ny, nz, triIndex, …] */
+  extra: Map<number, number[]> | null;
   count: number;
+  /** 构建缓存时的 boundsTree 引用（非 indirect BVH 会重排 index，引用变化时重建） */
+  bvh: THREE.BufferGeometry['boundsTree'];
 }
 
 const edgeCache = new WeakMap<THREE.BufferGeometry, EdgeData>();
 
+/** 确保几何体已有 BVH；自己新建时用 indirect 模式，不改动原有 index 顺序 */
+function ensureBoundsTree(geometry: THREE.BufferGeometry): MeshBVH | null {
+  if (geometry.boundsTree instanceof MeshBVH) return geometry.boundsTree;
+  const pos = geometry.getAttribute('position');
+  if (!pos || pos.count < 3) return null;
+  const triCount = geometry.index ? Math.floor(geometry.index.count / 3) : Math.floor(pos.count / 3);
+  if (triCount < 1) return null;
+  try {
+    const bvh = new MeshBVH(geometry, { indirect: true });
+    geometry.boundsTree = bvh;
+    return bvh;
+  } catch {
+    return null;
+  }
+}
+
 function edgeDataOf(geometry: THREE.BufferGeometry): EdgeData | null {
   const cached = edgeCache.get(geometry);
-  if (cached) return cached;
+  if (cached && cached.bvh === geometry.boundsTree) return cached;
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
-  if (!pos) return null;
+  if (!pos || pos.count < 3) return null;
   const index = geometry.getIndex();
-  const triCount = index ? index.count / 3 : pos.count / 3;
-  if (triCount > MAX_SILHOUETTE_TRIS) return null;
+  const triCount = Math.floor((index ? index.count : pos.count) / 3);
+  if (triCount < 1 || triCount > MAX_SILHOUETTE_TRIS) return null;
   const vi = (i: number) => (index ? index.getX(i) : i);
 
-  // 按位置合并顶点（同一位置的顶点常常因为法线 / UV 不同被拆开）
-  if (!geometry.boundingBox) geometry.computeBoundingBox();
-  const size = geometry.boundingBox!.getSize(new THREE.Vector3()).length();
-  const tol = Math.max(size * 1e-6, 1e-9);
-  const ids = new Map<string, number>();
-  const weld = new Uint32Array(pos.count);
+  // 计算有限包围盒，并用无边界切分瑕疵的 3D 空间哈希按位置焊接顶点
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
   for (let v = 0; v < pos.count; v++) {
-    const key = `${Math.round(pos.getX(v) / tol)},${Math.round(pos.getY(v) / tol)},${Math.round(pos.getZ(v) / tol)}`;
-    let id = ids.get(key);
-    if (id === undefined) {
-      id = ids.size;
-      ids.set(key, id);
-    }
-    weld[v] = id;
+    const x = pos.getX(v);
+    const y = pos.getY(v);
+    const z = pos.getZ(v);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
   }
-  const n = ids.size;
+  const size = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
+  if (!(size > 0)) return null;
 
+  const tol = Math.max(size * 1e-6, 1e-9);
+  const tol2 = tol * tol;
+  // cellSize = 10 * tol，则所有坐标落在 [0, 100000]，+1 后严格小于 131072 = 2^17，
+  // 三维打包键严格小于 2^51 < MAX_SAFE_INTEGER，零字符串分配且无冲突。
+  const cellSize = Math.max(size * 1e-5, 1e-8);
+  const invCell = 1 / cellSize;
+  const borderRatio = tol * invCell;
+  const STRIDE = 131072;
+  const cells = new Map<number, number[]>();
+  const wx: number[] = [];
+  const wy: number[] = [];
+  const wz: number[] = [];
+  const weld = new Uint32Array(pos.count);
+
+  for (let v = 0; v < pos.count; v++) {
+    const x = pos.getX(v);
+    const y = pos.getY(v);
+    const z = pos.getZ(v);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      const id = wx.length;
+      wx.push(0);
+      wy.push(0);
+      wz.push(0);
+      weld[v] = id;
+      continue;
+    }
+    const ux = (x - minX) * invCell;
+    const uy = (y - minY) * invCell;
+    const uz = (z - minZ) * invCell;
+    const ix = Math.floor(ux);
+    const iy = Math.floor(uy);
+    const iz = Math.floor(uz);
+    const fx = ux - ix;
+    const fy = uy - iy;
+    const fz = uz - iz;
+
+    const dx0 = fx <= borderRatio ? -1 : 0;
+    const dx1 = fx >= 1 - borderRatio ? 1 : 0;
+    const dy0 = fy <= borderRatio ? -1 : 0;
+    const dy1 = fy >= 1 - borderRatio ? 1 : 0;
+    const dz0 = fz <= borderRatio ? -1 : 0;
+    const dz1 = fz >= 1 - borderRatio ? 1 : 0;
+
+    let found = -1;
+    search: for (let dz = dz0; dz <= dz1; dz++) {
+      const cz = iz + dz + 1;
+      for (let dy = dy0; dy <= dy1; dy++) {
+        const cy = iy + dy + 1;
+        for (let dx = dx0; dx <= dx1; dx++) {
+          const cx = ix + dx + 1;
+          const bucket = cells.get((cx * STRIDE + cy) * STRIDE + cz);
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const id = bucket[b];
+            const ex = x - wx[id];
+            const ey = y - wy[id];
+            const ez = z - wz[id];
+            if (ex * ex + ey * ey + ez * ez <= tol2) {
+              found = id;
+              break search;
+            }
+          }
+        }
+      }
+    }
+
+    if (found >= 0) {
+      weld[v] = found;
+    } else {
+      const id = wx.length;
+      wx.push(x);
+      wy.push(y);
+      wz.push(z);
+      weld[v] = id;
+      const key = ((ix + 1) * STRIDE + (iy + 1)) * STRIDE + (iz + 1);
+      const bucket = cells.get(key);
+      if (bucket) bucket.push(id);
+      else cells.set(key, [id]);
+    }
+  }
+  const n = wx.length;
+
+  // 跳过零面积/退化三角形，避免伪法线破坏相邻边的折角与轮廓判断
   const normals = new Float32Array(triCount * 3);
+  const validTri = new Uint8Array(triCount);
+  const areaEps = Math.max(size * size * 1e-14, 1e-18);
   const a = new THREE.Vector3();
   const b = new THREE.Vector3();
   const c = new THREE.Vector3();
   for (let t = 0; t < triCount; t++) {
-    a.fromBufferAttribute(pos, vi(t * 3));
-    b.fromBufferAttribute(pos, vi(t * 3 + 1));
-    c.fromBufferAttribute(pos, vi(t * 3 + 2));
+    const i0 = vi(t * 3);
+    const i1 = vi(t * 3 + 1);
+    const i2 = vi(t * 3 + 2);
+    const w0 = weld[i0];
+    const w1 = weld[i1];
+    const w2 = weld[i2];
+    if (w0 === w1 || w1 === w2 || w2 === w0) continue;
+    a.fromBufferAttribute(pos, i0);
+    b.fromBufferAttribute(pos, i1);
+    c.fromBufferAttribute(pos, i2);
     c.sub(b);
     a.sub(b);
     c.cross(a);
     const len = c.length();
-    if (len > 0) c.divideScalar(len);
+    if (!(len > areaEps)) continue;
+    c.divideScalar(len);
     normals[t * 3] = c.x;
     normals[t * 3 + 1] = c.y;
     normals[t * 3 + 2] = c.z;
+    validTri[t] = 1;
   }
 
-  // 每条边：第一次出现记下三角形和端点；第二次出现配成一对
+  // 每条边：第一次出现记下三角形、半边方向与端点；第二次出现对齐绕序配对；第 3+ 次记入非流形表
   const first = new Map<number, number>();
+  const firstDir = new Map<number, number>();
+  const firstVerts = new Map<number, [number, number]>();
   const out: number[] = [];
   const crease: number[] = [];
-  const push = (ia: number, ib: number, t1: number, t2: number) => {
+  const tris: number[] = [];
+  const extra = new Map<number, number[]>();
+
+  const pushPair = (ia: number, ib: number, t1: number, t2: number, flip2: number): number => {
+    const edgeIndex = crease.length;
     out.push(pos.getX(ia), pos.getY(ia), pos.getZ(ia), pos.getX(ib), pos.getY(ib), pos.getZ(ib));
-    out.push(normals[t1 * 3], normals[t1 * 3 + 1], normals[t1 * 3 + 2]);
+    const n1x = normals[t1 * 3];
+    const n1y = normals[t1 * 3 + 1];
+    const n1z = normals[t1 * 3 + 2];
+    out.push(n1x, n1y, n1z);
     if (t2 < 0) {
       out.push(NaN, NaN, NaN);
       crease.push(1);
     } else {
-      out.push(normals[t2 * 3], normals[t2 * 3 + 1], normals[t2 * 3 + 2]);
-      const dot = normals[t1 * 3] * normals[t2 * 3] + normals[t1 * 3 + 1] * normals[t2 * 3 + 1] + normals[t1 * 3 + 2] * normals[t2 * 3 + 2];
+      const n2x = normals[t2 * 3] * flip2;
+      const n2y = normals[t2 * 3 + 1] * flip2;
+      const n2z = normals[t2 * 3 + 2] * flip2;
+      out.push(n2x, n2y, n2z);
+      const dot = n1x * n2x + n1y * n2y + n1z * n2z;
       crease.push(dot <= CREASE_COS ? 1 : 0);
     }
+    tris.push(t1, t2);
+    return edgeIndex;
   };
-  // 记下第一次出现时的顶点（原始下标），边界边要用
-  const firstVerts = new Map<number, [number, number]>();
+
   for (let t = 0; t < triCount; t++) {
+    if (!validTri[t]) continue;
     for (let k = 0; k < 3; k++) {
       const ia = vi(t * 3 + k);
       const ib = vi(t * 3 + ((k + 1) % 3));
       const wa = weld[ia];
       const wb = weld[ib];
       if (wa === wb) continue;
+      const dir = wa < wb ? 1 : -1;
       const key = wa < wb ? wa * n + wb : wb * n + wa;
       const prev = first.get(key);
       if (prev === undefined) {
         first.set(key, t);
+        firstDir.set(key, dir);
         firstVerts.set(key, [ia, ib]);
       } else if (prev >= 0) {
-        first.set(key, -1);
-        push(ia, ib, prev, t);
+        // 一致绕序的相邻三角形沿公共边方向相反；方向相同时说明其中一面绕序翻转，对齐其法线
+        const flip = dir === firstDir.get(key)! ? -1 : 1;
+        const edgeIdx = pushPair(ia, ib, prev, t, flip);
+        first.set(key, -(edgeIdx + 1));
+      } else {
+        // 非流形边（3 个及以上面共享同一条边）：保留所有相邻面原始法线用于折边与轮廓判定
+        const edgeIdx = -prev - 1;
+        const nx = normals[t * 3];
+        const ny = normals[t * 3 + 1];
+        const nz = normals[t * 3 + 2];
+        let list = extra.get(edgeIdx);
+        if (!list) extra.set(edgeIdx, (list = []));
+        list.push(nx, ny, nz, t);
+        const o = edgeIdx * 12;
+        const d1 = Math.abs(out[o + 6] * nx + out[o + 7] * ny + out[o + 8] * nz);
+        const d2 = Math.abs(out[o + 9] * nx + out[o + 10] * ny + out[o + 11] * nz);
+        if (d1 <= CREASE_COS || d2 <= CREASE_COS) crease[edgeIdx] = 1;
       }
     }
   }
   for (const [key, t] of first) {
     if (t < 0) continue;
     const [ia, ib] = firstVerts.get(key)!;
-    push(ia, ib, t, -1);
+    pushPair(ia, ib, t, -1, 1);
   }
-  const result: EdgeData = { data: Float32Array.from(out), crease: Uint8Array.from(crease), count: crease.length };
+  const result: EdgeData = {
+    data: Float32Array.from(out),
+    crease: Uint8Array.from(crease),
+    tris: Int32Array.from(tris),
+    extra: extra.size ? extra : null,
+    count: crease.length,
+    bvh: geometry.boundsTree,
+  };
   edgeCache.set(geometry, result);
   return result;
 }
@@ -157,20 +328,25 @@ function edgeDataOf(geometry: THREE.BufferGeometry): EdgeData | null {
 
 const depthMaterial = new THREE.ShaderMaterial({
   side: THREE.DoubleSide,
+  clipping: true,
   vertexShader: /* glsl */ `
+    #include <clipping_planes_pars_vertex>
     varying float vDepth;
     void main() {
       vec4 p = vec4(position, 1.0);
       #ifdef USE_INSTANCING
         p = instanceMatrix * p;
       #endif
-      vec4 mv = modelViewMatrix * p;
-      vDepth = -mv.z;
-      gl_Position = projectionMatrix * mv;
+      vec4 mvPosition = modelViewMatrix * p;
+      vDepth = -mvPosition.z;
+      gl_Position = projectionMatrix * mvPosition;
+      #include <clipping_planes_vertex>
     }`,
   fragmentShader: /* glsl */ `
+    #include <clipping_planes_pars_fragment>
     varying float vDepth;
     void main() {
+      #include <clipping_planes_fragment>
       gl_FragColor = vec4(vDepth, 0.0, 0.0, 1.0);
     }`,
 });
@@ -204,107 +380,411 @@ function renderDepth(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: 
   }
 }
 
-// ───────────────────────── 提取 ─────────────────────────
+// ───────────────────────── BVH 精确三维遮挡索引 ─────────────────────────
 
-/** 把多段短线按端点连成折线，文件更小，转角也更圆滑 */
-function chain(pieces: number[][]): number[][] {
-  const key = (x: number, y: number) => `${Math.round(x * 20)},${Math.round(y * 20)}`;
-  const ends = new Map<string, number[]>();
-  pieces.forEach((p, i) => {
-    for (const k of [key(p[0], p[1]), key(p[2], p[3])]) {
-      const list = ends.get(k);
-      if (list) list.push(i);
-      else ends.set(k, [i]);
-    }
-  });
-  const used = new Uint8Array(pieces.length);
-  const take = (k: string): number[] | null => {
-    for (const i of ends.get(k) ?? []) {
-      if (used[i]) continue;
-      used[i] = 1;
-      const p = pieces[i];
-      return key(p[0], p[1]) === k ? [p[2], p[3]] : [p[0], p[1]];
-    }
-    return null;
-  };
-  const out: number[][] = [];
-  for (let i = 0; i < pieces.length; i++) {
-    if (used[i]) continue;
-    used[i] = 1;
-    const p = pieces[i];
-    const line = [p[0], p[1], p[2], p[3]];
-    // 先往尾部接
-    let next: number[] | null;
-    while ((next = take(key(line[line.length - 2], line[line.length - 1])))) line.push(next[0], next[1]);
-    // 再往头部接（找到的点是从头往外排的，最后倒过来放到前面）
-    const head: number[] = [];
-    let hx = line[0];
-    let hy = line[1];
-    while ((next = take(key(hx, hy)))) {
-      head.push(next[0], next[1]);
-      hx = next[0];
-      hy = next[1];
-    }
-    const full: number[] = [];
-    for (let j = head.length - 2; j >= 0; j -= 2) full.push(head[j], head[j + 1]);
-    full.push(...line);
-    out.push(simplify(full));
-  }
-  return out;
+interface OccluderEntry {
+  mesh: THREE.Mesh;
+  bvh: MeshBVH;
+  pos: THREE.BufferAttribute;
+  index: THREE.BufferAttribute | null;
+  indirect: boolean;
+  invMatrix: THREE.Matrix4;
+  normalMatrix: THREE.Matrix3;
+  minSx: number;
+  maxSx: number;
+  minSy: number;
+  maxSy: number;
+  minViewDepth: number;
 }
 
-/** 去掉几乎共线的中间点 */
-function simplify(points: number[]): number[] {
-  if (points.length <= 4) return points;
-  const out = [points[0], points[1]];
-  for (let i = 2; i < points.length - 2; i += 2) {
-    const ax = out[out.length - 2], ay = out[out.length - 1];
-    const bx = points[i], by = points[i + 1];
-    const cx = points[i + 2], cy = points[i + 3];
-    const cross = Math.abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
-    const len = Math.hypot(cx - ax, cy - ay);
-    if (len > 0 && cross / len < 0.04) continue;
-    out.push(bx, by);
-  }
-  out.push(points[points.length - 2], points[points.length - 1]);
-  return out;
+interface BvhOcclusionIndex {
+  entries: OccluderEntry[];
+  /** 32×32 屏幕瓦片，每格按 minViewDepth 从近到远排序 */
+  grid: (number[] | null)[];
+  sceneDiag: number;
+  hasUnindexedOccluder: boolean;
 }
 
-const round = (v: number) => Math.round(v * 100) / 100;
-
-/**
- * 从一个相机提取可见线。width / height 是视图的 CSS 尺寸；相机的宽高比必须已经和它一致。
- */
-export function extractLineArt(
-  renderer: THREE.WebGLRenderer,
-  scene: THREE.Scene,
+function buildBvhOcclusionIndex(
   model: THREE.Object3D,
   camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
-  width: number,
-  height: number,
-  options: LineArtOptions = {},
-): LineArtPath[] {
-  const scale = options.scale ?? 2;
-  const maxSize = renderer.capabilities.maxTextureSize;
-  const s = Math.min(scale, maxSize / Math.max(width, height));
-  const w = Math.max(1, Math.round(width * s));
-  const h = Math.max(1, Math.round(height * s));
-  camera.updateMatrixWorld();
-  scene.updateMatrixWorld();
-  const depth = renderDepth(renderer, scene, camera, w, h);
-
+  w: number,
+  h: number,
+): BvhOcclusionIndex {
   const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera === true;
   const view = camera.matrixWorldInverse;
   const proj = camera.projectionMatrix.elements;
   const near = camera.near;
-  // 每个深度像素对应的世界尺寸（透视时再乘以深度）
+
+  const meshes: THREE.Mesh[] = [];
+  let totalTris = 0;
+  const sceneBox = new THREE.Box3();
+  const tmpBox = new THREE.Box3();
+  forEachMesh(
+    model,
+    (mesh) => {
+      const pos = mesh.geometry.getAttribute('position');
+      if (!pos || pos.count < 3) return;
+      const triCount = Math.floor((mesh.geometry.index ? mesh.geometry.index.count : pos.count) / 3);
+      if (triCount < 1) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      if (mesh.geometry.boundingBox) {
+        tmpBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+        sceneBox.union(tmpBox);
+      }
+      totalTris += triCount;
+      meshes.push(mesh);
+    },
+    true,
+  );
+
+  const sceneDiag = sceneBox.isEmpty() ? 1 : Math.max(sceneBox.getSize(new THREE.Vector3()).length(), 1e-6);
+  const grid: (number[] | null)[] = new Array(OCCLUDER_GRID * OCCLUDER_GRID).fill(null);
+  if (totalTris > MAX_BVH_TRIS) {
+    return { entries: [], grid, sceneDiag, hasUnindexedOccluder: true };
+  }
+
+  const entries: OccluderEntry[] = [];
+  let hasUnindexedOccluder = false;
+  const corner = new THREE.Vector3();
+  const worldMat = new THREE.Matrix4();
+  const instMat = new THREE.Matrix4();
+
+  const registerInstance = (mesh: THREE.Mesh, bvh: MeshBVH, matWorld: THREE.Matrix4) => {
+    const geom = mesh.geometry;
+    const box = geom.boundingBox;
+    if (!box) return;
+    if (Math.abs(matWorld.determinant()) < 1e-18) return;
+
+    let minSx = Infinity;
+    let maxSx = -Infinity;
+    let minSy = Infinity;
+    let maxSy = -Infinity;
+    let minViewDepth = Infinity;
+    let maxViewDepth = -Infinity;
+    let crossesNear = false;
+
+    for (let c = 0; c < 8; c++) {
+      corner.set(c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z);
+      corner.applyMatrix4(matWorld).applyMatrix4(view);
+      const d = -corner.z;
+      if (d < minViewDepth) minViewDepth = d;
+      if (d > maxViewDepth) maxViewDepth = d;
+      if (!ortho && d <= near * 1.0001) {
+        crossesNear = true;
+        continue;
+      }
+      const cw = proj[3] * corner.x + proj[7] * corner.y + proj[11] * corner.z + proj[15];
+      if (Math.abs(cw) < 1e-12) {
+        crossesNear = true;
+        continue;
+      }
+      const nx = (proj[0] * corner.x + proj[4] * corner.y + proj[8] * corner.z + proj[12]) / cw;
+      const ny = (proj[1] * corner.x + proj[5] * corner.y + proj[9] * corner.z + proj[13]) / cw;
+      const sx = ((nx + 1) * 0.5) * w;
+      const sy = ((1 - ny) * 0.5) * h;
+      if (sx < minSx) minSx = sx;
+      if (sx > maxSx) maxSx = sx;
+      if (sy < minSy) minSy = sy;
+      if (sy > maxSy) maxSy = sy;
+    }
+
+    if (maxViewDepth < near) return;
+    if (crossesNear) {
+      minSx = 0;
+      maxSx = w;
+      minSy = 0;
+      maxSy = h;
+      minViewDepth = Math.min(minViewDepth, near);
+    } else {
+      minSx = Math.max(0, minSx - 1);
+      maxSx = Math.min(w, maxSx + 1);
+      minSy = Math.max(0, minSy - 1);
+      maxSy = Math.min(h, maxSy + 1);
+      if (maxSx < 0 || minSx > w || maxSy < 0 || minSy > h) return;
+    }
+
+    const invMatrix = matWorld.clone().invert();
+    const normalMatrix = new THREE.Matrix3().getNormalMatrix(matWorld);
+    const entryIndex = entries.length;
+    entries.push({
+      mesh,
+      bvh,
+      pos: geom.getAttribute('position') as THREE.BufferAttribute,
+      index: geom.getIndex(),
+      indirect: bvh.indirect,
+      invMatrix,
+      normalMatrix,
+      minSx,
+      maxSx,
+      minSy,
+      maxSy,
+      minViewDepth,
+    });
+
+    const tx0 = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((minSx / w) * OCCLUDER_GRID)));
+    const tx1 = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((maxSx / w) * OCCLUDER_GRID)));
+    const ty0 = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((minSy / h) * OCCLUDER_GRID)));
+    const ty1 = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((maxSy / h) * OCCLUDER_GRID)));
+    for (let ty = ty0; ty <= ty1; ty++) {
+      const row = ty * OCCLUDER_GRID;
+      for (let tx = tx0; tx <= tx1; tx++) {
+        let cell = grid[row + tx];
+        if (!cell) grid[row + tx] = cell = [];
+        cell.push(entryIndex);
+      }
+    }
+  };
+
+  for (const mesh of meshes) {
+    const bvh = ensureBoundsTree(mesh.geometry);
+    if (!bvh) {
+      hasUnindexedOccluder = true;
+      continue;
+    }
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh) {
+      const inst = mesh as THREE.InstancedMesh;
+      if (inst.count > 2000) {
+        hasUnindexedOccluder = true;
+        continue;
+      }
+      for (let k = 0; k < inst.count; k++) {
+        inst.getMatrixAt(k, instMat);
+        worldMat.multiplyMatrices(inst.matrixWorld, instMat);
+        registerInstance(mesh, bvh, worldMat);
+      }
+    } else {
+      registerInstance(mesh, bvh, mesh.matrixWorld);
+    }
+  }
+
+  for (let i = 0; i < grid.length; i++) {
+    const cell = grid[i];
+    if (cell && cell.length > 1) cell.sort((a, b) => entries[a].minViewDepth - entries[b].minViewDepth);
+  }
+  return { entries, grid, sceneDiag, hasUnindexedOccluder };
+}
+
+// ───────────────────────── 二维折线连接与共线简化 ─────────────────────────
+
+const round = (v: number) => Math.round(v * 100) / 100;
+
+function isClosedPoints(pts: number[], tol = 0.08): boolean {
+  if (pts.length < 8) return false;
+  return Math.hypot(pts[0] - pts[pts.length - 2], pts[1] - pts[pts.length - 1]) <= tol;
+}
+
+/** 去掉严格位于中间且几乎共线的点（绝不删 180° 折返尖角） */
+function simplifyCollinear(points: number[], eps = 0.02): number[] {
+  if (points.length <= 4) return points;
+  const closed = isClosedPoints(points, 1e-3);
+  const out = [points[0], points[1]];
+  for (let i = 2; i < points.length - 2; i += 2) {
+    const ax = out[out.length - 2];
+    const ay = out[out.length - 1];
+    const bx = points[i];
+    const by = points[i + 1];
+    const cx = points[i + 2];
+    const cy = points[i + 3];
+    // 检查 b 是否在 a→c 之间前进，避免把尖锐折返的顶点删掉
+    const abx = bx - ax;
+    const aby = by - ay;
+    const bcx = cx - bx;
+    const bcy = cy - by;
+    if (abx * bcx + aby * bcy > 0) {
+      const acx = cx - ax;
+      const acy = cy - ay;
+      const len = Math.hypot(acx, acy);
+      if (len > 0 && Math.abs(abx * acy - aby * acx) / len < eps) continue;
+    }
+    out.push(bx, by);
+  }
+  out.push(points[points.length - 2], points[points.length - 1]);
+  if (closed && out.length < 8) return points;
+  return out;
+}
+
+/**
+ * 把多段短线按端点连成折线：
+ * - 使用 3×3 邻域空间哈希，避免单一网格取整边界拆断端点
+ * - 在 T 型/十字路口优先沿切线最平顺的方向继续连接，不乱拐弯
+ * - 自动闭合首尾重合的环
+ */
+function chainSegments(pieces: number[][], snapTol = 0.08): number[][] {
+  const segs: number[][] = [];
+  for (const p of pieces) {
+    if (Math.hypot(p[2] - p[0], p[3] - p[1]) >= 1e-4) segs.push(p);
+  }
+  if (!segs.length) return [];
+
+  const invCell = 1 / snapTol;
+  const cellKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
+  // 每个端点编码为 segIdx * 2 + endBit（0 = 起点，1 = 终点）
+  const ends = new Map<number, number[]>();
+  const addEnd = (x: number, y: number, code: number) => {
+    const k = cellKey(Math.floor(x * invCell), Math.floor(y * invCell));
+    const list = ends.get(k);
+    if (list) list.push(code);
+    else ends.set(k, [code]);
+  };
+  for (let i = 0; i < segs.length; i++) {
+    const p = segs[i];
+    addEnd(p[0], p[1], i * 2);
+    addEnd(p[2], p[3], i * 2 + 1);
+  }
+
+  const used = new Uint8Array(segs.length);
+  const snapTol2 = snapTol * snapTol;
+
+  /** 寻找离 (x, y) 不超过 snapTol 且切线最顺接的未使用线段 */
+  const takeBest = (x: number, y: number, dirX: number, dirY: number): [number, number] | null => {
+    const cx = Math.floor(x * invCell);
+    const cy = Math.floor(y * invCell);
+    let bestSeg = -1;
+    let bestEnd = 0;
+    let bestScore = -Infinity;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const list = ends.get(cellKey(cx + dx, cy + dy));
+        if (!list) continue;
+        for (let m = 0; m < list.length; m++) {
+          const code = list[m];
+          const si = code >> 1;
+          if (used[si]) continue;
+          const endBit = code & 1;
+          const p = segs[si];
+          const ex = endBit === 0 ? p[0] : p[2];
+          const ey = endBit === 0 ? p[1] : p[3];
+          const d2 = (ex - x) * (ex - x) + (ey - y) * (ey - y);
+          if (d2 > snapTol2) continue;
+          const nx = endBit === 0 ? p[2] : p[0];
+          const ny = endBit === 0 ? p[3] : p[1];
+          const ndx = nx - ex;
+          const ndy = ny - ey;
+          const nlen = Math.hypot(ndx, ndy);
+          if (nlen < 1e-6) continue;
+          const dot = (dirX * ndx + dirY * ndy) / nlen;
+          // 优先切线平顺（dot ∈ [-1, 1]），距离极近时微弱加分打破平局
+          const score = dot - Math.sqrt(d2) * 0.25;
+          if (score > bestScore) {
+            bestScore = score;
+            bestSeg = si;
+            bestEnd = endBit;
+          }
+        }
+      }
+    }
+    if (bestSeg < 0) return null;
+    used[bestSeg] = 1;
+    const p = segs[bestSeg];
+    return bestEnd === 0 ? [p[2], p[3]] : [p[0], p[1]];
+  };
+
+  const out: number[][] = [];
+  for (let i = 0; i < segs.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const p = segs[i];
+    const line = [p[0], p[1], p[2], p[3]];
+
+    // 向尾部延伸
+    for (;;) {
+      const n = line.length;
+      const tx = line[n - 2];
+      const ty = line[n - 1];
+      const dx = tx - line[n - 4];
+      const dy = ty - line[n - 3];
+      const len = Math.hypot(dx, dy) || 1;
+      const next = takeBest(tx, ty, dx / len, dy / len);
+      if (!next) break;
+      line.push(next[0], next[1]);
+      if (line.length >= 8 && Math.hypot(next[0] - line[0], next[1] - line[1]) <= snapTol) {
+        line[line.length - 2] = line[0];
+        line[line.length - 1] = line[1];
+        break;
+      }
+    }
+
+    // 如果未闭合，再向头部延伸
+    const head: number[] = [];
+    if (!isClosedPoints(line, snapTol)) {
+      let hx = line[0];
+      let hy = line[1];
+      let hdx = line[0] - line[2];
+      let hdy = line[1] - line[3];
+      for (;;) {
+        const len = Math.hypot(hdx, hdy) || 1;
+        const next = takeBest(hx, hy, hdx / len, hdy / len);
+        if (!next) break;
+        head.push(next[0], next[1]);
+        hdx = next[0] - hx;
+        hdy = next[1] - hy;
+        hx = next[0];
+        hy = next[1];
+        if (Math.hypot(hx - line[line.length - 2], hy - line[line.length - 1]) <= snapTol) {
+          head[head.length - 2] = line[line.length - 2];
+          head[head.length - 1] = line[line.length - 1];
+          break;
+        }
+      }
+    }
+
+    const full: number[] = [];
+    for (let j = head.length - 2; j >= 0; j -= 2) full.push(head[j], head[j + 1]);
+    full.push(...line);
+    if (full.length >= 8 && Math.hypot(full[0] - full[full.length - 2], full[1] - full[full.length - 1]) <= snapTol) {
+      full[full.length - 2] = full[0];
+      full[full.length - 1] = full[1];
+    }
+    out.push(simplifyCollinear(full).map(round));
+  }
+  return out;
+}
+
+// ───────────────────────── 核心提取（支持混合深度+BVH 或纯 BVH） ─────────────────────────
+
+interface ExtractInternalParams {
+  model: THREE.Object3D;
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+  width: number;
+  height: number;
+  depth: Float32Array | null;
+  depthScale: number;
+  depthW: number;
+  depthH: number;
+  clippingPlanes: THREE.Plane[];
+  options: LineArtOptions;
+}
+
+function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
+  const { model, camera, depth, depthScale: s, depthW: w, depthH: h, clippingPlanes, options } = params;
+  camera.updateMatrixWorld();
+  model.updateMatrixWorld(true);
+
+  const bvhIndex = buildBvhOcclusionIndex(model, camera, w, h);
+  const { entries: occEntries, grid: occGrid, sceneDiag, hasUnindexedOccluder } = bvhIndex;
+  const useBvh = occEntries.length > 0;
+
+  const ortho = (camera as THREE.OrthographicCamera).isOrthographicCamera === true;
+  const view = camera.matrixWorldInverse;
+  const invView = camera.matrixWorld;
+  const proj = camera.projectionMatrix.elements;
+  const near = camera.near;
   const pixelWorld = ortho
     ? ((camera as THREE.OrthographicCamera).top - (camera as THREE.OrthographicCamera).bottom) / (camera as THREE.OrthographicCamera).zoom / h
     : (2 * Math.tan(THREE.MathUtils.degToRad((camera as THREE.PerspectiveCamera).fov) / 2)) / (camera as THREE.PerspectiveCamera).zoom / h;
 
-  /** 深度缓冲里 (px, py) 周围 3×3 最远的深度；没有几何体是无穷远 */
-  const farthest = (px: number, py: number): number => {
-    let m = -Infinity;
+  const camPos = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+  const camDir = new THREE.Vector3();
+  camera.getWorldDirection(camDir);
+
+  /** 查询深度缓冲 (px, py) 周围 3×3 的最小/最大深度以及是否包含背景 */
+  const depthStats = { min: Infinity, max: -Infinity, hasBg: false };
+  const queryDepth3x3 = (px: number, py: number) => {
+    let minD = Infinity;
+    let maxD = -Infinity;
+    let hasBg = false;
+    const dBuf = depth!;
     for (let dy = -1; dy <= 1; dy++) {
       const y = py + dy;
       if (y < 0 || y >= h) continue;
@@ -312,12 +792,314 @@ export function extractLineArt(
       for (let dx = -1; dx <= 1; dx++) {
         const x = px + dx;
         if (x < 0 || x >= w) continue;
-        const i = (row + x) * 4;
-        const d = depth[i + 3] > 0.5 ? depth[i] : Infinity;
-        if (d > m) m = d;
+        const idx = (row + x) * 4;
+        if (dBuf[idx + 3] > 0.5) {
+          const dv = dBuf[idx];
+          if (dv < minD) minD = dv;
+          if (dv > maxD) maxD = dv;
+        } else {
+          hasBg = true;
+          maxD = Infinity;
+        }
       }
     }
-    return m;
+    depthStats.min = minD;
+    depthStats.max = maxD;
+    depthStats.hasBg = hasBg;
+  };
+
+  // 复用的 BVH 射线检测临时变量（热循环零分配）
+  const _pw = new THREE.Vector3();
+  const _rayOrigW = new THREE.Vector3();
+  const _rayDirW = new THREE.Vector3();
+  const _rayVecW = new THREE.Vector3();
+  const _locOrig = new THREE.Vector3();
+  const _locTarget = new THREE.Vector3();
+  const _triNorm = new THREE.Vector3();
+
+  let bvhRayCount = 0;
+
+  // 当前正在检测的射线状态（被闭包回调复用，避免每条射线新建对象）
+  let curEntry: OccluderEntry | null = null;
+  let curSkipMesh: THREE.Mesh | null = null;
+  let curSkipT1 = -1;
+  let curSkipT2 = -1;
+  let curSkipExtra: number[] | null = null;
+  let curOx = 0;
+  let curOy = 0;
+  let curOz = 0;
+  let curVx = 0;
+  let curVy = 0;
+  let curVz = 0;
+  let curIvx = 0;
+  let curIvy = 0;
+  let curIvz = 0;
+  let curUMin = 0;
+  let curUMax = 1;
+  let curTargetDist = 1;
+  let curBaseEps = 1e-5;
+  let curMaxGrazingEps = 1e-3;
+  const hasClipPlanes = clippingPlanes.length > 0;
+
+  const shapecastCallbacks = {
+    intersectsBounds(box: THREE.Box3) {
+      let t0 = curUMin;
+      let t1 = curUMax;
+      if (curVx !== 0) {
+        let a = (box.min.x - curOx) * curIvx;
+        let b = (box.max.x - curOx) * curIvx;
+        if (a > b) {
+          const tmp = a;
+          a = b;
+          b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return NOT_INTERSECTED;
+      } else if (curOx < box.min.x || curOx > box.max.x) {
+        return NOT_INTERSECTED;
+      }
+      if (curVy !== 0) {
+        let a = (box.min.y - curOy) * curIvy;
+        let b = (box.max.y - curOy) * curIvy;
+        if (a > b) {
+          const tmp = a;
+          a = b;
+          b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return NOT_INTERSECTED;
+      } else if (curOy < box.min.y || curOy > box.max.y) {
+        return NOT_INTERSECTED;
+      }
+      if (curVz !== 0) {
+        let a = (box.min.z - curOz) * curIvz;
+        let b = (box.max.z - curOz) * curIvz;
+        if (a > b) {
+          const tmp = a;
+          a = b;
+          b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return NOT_INTERSECTED;
+      } else if (curOz < box.min.z || curOz > box.max.z) {
+        return NOT_INTERSECTED;
+      }
+      return INTERSECTED;
+    },
+    intersectsRange(offset: number, count: number): boolean {
+      const entry = curEntry!;
+      const pos = entry.pos;
+      const idx = entry.index;
+      const bvh = entry.bvh;
+      const indirect = entry.indirect;
+      const checkSkip = curSkipMesh === entry.mesh;
+      const skip1 = curSkipT1;
+      const skip2 = curSkipT2;
+      const skipEx = curSkipExtra;
+
+      for (let i = offset, end = offset + count; i < end; i++) {
+        const tri = indirect ? bvh.resolveTriangleIndex(i) : i;
+        if (checkSkip) {
+          if (tri === skip1 || tri === skip2) continue;
+          if (skipEx) {
+            let skipped = false;
+            for (let k = 3; k < skipEx.length; k += 4) {
+              if (skipEx[k] === tri) {
+                skipped = true;
+                break;
+              }
+            }
+            if (skipped) continue;
+          }
+        }
+        const t3 = tri * 3;
+        const ia = idx ? idx.getX(t3) : t3;
+        const ib = idx ? idx.getX(t3 + 1) : t3 + 1;
+        const ic = idx ? idx.getX(t3 + 2) : t3 + 2;
+        const ax = pos.getX(ia);
+        const ay = pos.getY(ia);
+        const az = pos.getZ(ia);
+        const e1x = pos.getX(ib) - ax;
+        const e1y = pos.getY(ib) - ay;
+        const e1z = pos.getZ(ib) - az;
+        const e2x = pos.getX(ic) - ax;
+        const e2y = pos.getY(ic) - ay;
+        const e2z = pos.getZ(ic) - az;
+
+        // Möller–Trumbore：射线 O + u * V 与三角形 (a, b, c) 求交（u ∈ [0, 1] 对仿射变换不变）
+        const px = curVy * e2z - curVz * e2y;
+        const py = curVz * e2x - curVx * e2z;
+        const pz = curVx * e2y - curVy * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (det > -1e-12 && det < 1e-12) continue;
+        const invDet = 1 / det;
+
+        const sx = curOx - ax;
+        const sy = curOy - ay;
+        const sz = curOz - az;
+        const baryU = (sx * px + sy * py + sz * pz) * invDet;
+        if (baryU < -1e-6 || baryU > 1 + 1e-6) continue;
+
+        const qx = sy * e1z - sz * e1y;
+        const qy = sz * e1x - sx * e1z;
+        const qz = sx * e1y - sy * e1x;
+        const baryV = (curVx * qx + curVy * qy + curVz * qz) * invDet;
+        if (baryV < -1e-6 || baryU + baryV > 1 + 1e-6) continue;
+
+        const u = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+        if (u <= curUMin || u >= curUMax) continue;
+
+        // 若开启剖切面，被剖切掉的三角形部分不遮挡视线
+        if (hasClipPlanes) {
+          const hx = _rayOrigW.x + _rayVecW.x * u;
+          const hy = _rayOrigW.y + _rayVecW.y * u;
+          const hz = _rayOrigW.z + _rayVecW.z * u;
+          let clipped = false;
+          for (let c = 0; c < clippingPlanes.length; c++) {
+            const pl = clippingPlanes[c];
+            if (pl.normal.x * hx + pl.normal.y * hy + pl.normal.z * hz + pl.constant < 0) {
+              clipped = true;
+              break;
+            }
+          }
+          if (clipped) continue;
+        }
+
+        // 掠射面保护：与视线几乎平行的相邻面（如 B-rep 折边所在侧壁）允许更宽松的浮点容差
+        _triNorm
+          .set(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x)
+          .applyMatrix3(entry.normalMatrix);
+        const nLen = _triNorm.length();
+        if (nLen > 1e-12) {
+          const cosAngle = Math.abs((_triNorm.x * _rayDirW.x + _triNorm.y * _rayDirW.y + _triNorm.z * _rayDirW.z) / nLen);
+          if (cosAngle < 0.1) {
+            const grazingEps = Math.min(curBaseEps / Math.max(cosAngle, 0.01), curMaxGrazingEps);
+            if (u >= 1 - grazingEps / curTargetDist) continue;
+          }
+        }
+        return true;
+      }
+      return false;
+    },
+  };
+
+  /** 判断视图空间点 (vx, vy, vz)（对应深度像素 sx, sy）是否被遮挡 */
+  const isOccludedByBvh = (
+    vx: number,
+    vy: number,
+    vz: number,
+    sx: number,
+    sy: number,
+    skipMesh: THREE.Mesh | null,
+    skipT1: number,
+    skipT2: number,
+    skipExtra: number[] | null,
+  ): boolean => {
+    const tx = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((sx / w) * OCCLUDER_GRID)));
+    const ty = Math.max(0, Math.min(OCCLUDER_GRID - 1, Math.floor((sy / h) * OCCLUDER_GRID)));
+    const cell = occGrid[ty * OCCLUDER_GRID + tx];
+    if (!cell) return false;
+
+    bvhRayCount++;
+    _pw.set(vx, vy, vz).applyMatrix4(invView);
+    const viewDepth = -vz;
+    if (ortho) {
+      const targetDist = viewDepth - near;
+      if (targetDist <= 1e-7) return false;
+      _rayDirW.copy(camDir);
+      _rayOrigW.copy(_pw).addScaledVector(camDir, -targetDist);
+      _rayVecW.subVectors(_pw, _rayOrigW);
+      curTargetDist = targetDist;
+      curUMin = 0;
+    } else {
+      _rayOrigW.copy(camPos);
+      _rayVecW.subVectors(_pw, _rayOrigW);
+      const targetDist = _rayVecW.length();
+      if (targetDist <= 1e-7) return false;
+      _rayDirW.copy(_rayVecW).divideScalar(targetDist);
+      curTargetDist = targetDist;
+      curUMin = viewDepth > 1e-7 ? Math.max(0, Math.min(1, near / viewDepth)) : 0;
+    }
+
+    const baseEps = Math.max(sceneDiag * 3e-5, curTargetDist * 3e-5, 1e-6);
+    curBaseEps = baseEps;
+    curMaxGrazingEps = Math.min(pixelWorld * (ortho ? 1 : viewDepth) * 0.6, sceneDiag * 2e-3);
+    curUMax = 1 - baseEps / curTargetDist;
+    if (curUMax <= curUMin) return false;
+
+    curSkipMesh = skipMesh;
+    curSkipT1 = skipT1;
+    curSkipT2 = skipT2;
+    curSkipExtra = skipExtra;
+
+    for (let i = 0; i < cell.length; i++) {
+      const entry = occEntries[cell[i]];
+      if (entry.minViewDepth > viewDepth + baseEps) break;
+      if (sx < entry.minSx || sx > entry.maxSx || sy < entry.minSy || sy > entry.maxSy) continue;
+
+      _locOrig.copy(_rayOrigW).applyMatrix4(entry.invMatrix);
+      _locTarget.copy(_pw).applyMatrix4(entry.invMatrix);
+      curOx = _locOrig.x;
+      curOy = _locOrig.y;
+      curOz = _locOrig.z;
+      curVx = _locTarget.x - curOx;
+      curVy = _locTarget.y - curOy;
+      curVz = _locTarget.z - curOz;
+      curIvx = curVx !== 0 ? 1 / curVx : 0;
+      curIvy = curVy !== 0 ? 1 / curVy : 0;
+      curIvz = curVz !== 0 ? 1 / curVz : 0;
+      curEntry = entry;
+
+      if (entry.bvh.shapecast(shapecastCallbacks)) return true;
+    }
+    return false;
+  };
+
+  /**
+   * 混合可见性判定：
+   * 返回 0 = 不可见（深度快拒或 BVH 确认被挡），1 = 可见（深度快通或 BVH 确认可见），
+   * 以及是否走了模糊区间（供长边抽样加速使用）。
+   */
+  let lastWasAmbiguous = false;
+  const isPointVisible = (
+    vx: number,
+    vy: number,
+    vz: number,
+    sx: number,
+    sy: number,
+    skipMesh: THREE.Mesh | null,
+    skipT1: number,
+    skipT2: number,
+    skipExtra: number[] | null,
+  ): boolean => {
+    lastWasAmbiguous = false;
+    if (sx < -1e-4 || sx > w + 1e-4 || sy < -1e-4 || sy > h + 1e-4) return false;
+    const d = -vz;
+    if (depth) {
+      const px = Math.min(w - 1, Math.max(0, Math.floor(sx)));
+      const py = Math.min(h - 1, Math.max(0, Math.floor(sy)));
+      queryDepth3x3(px, py);
+      const pw = pixelWorld * (ortho ? 1 : d);
+      const fastAcceptEps = Math.max(d * 1e-4, sceneDiag * 3e-5, 1e-7);
+      // 整个 3×3 邻域里没有任何几何体比当前点更近 → 必然可见
+      if (d <= depthStats.min + fastAcceptEps) return true;
+      // 整个 3×3 邻域都不是背景且全比当前点近很多 → 必然被遮挡
+      const rejectMargin = pw * 8 + sceneDiag * 1e-4 + 1e-7;
+      if (!depthStats.hasBg && d > depthStats.max + rejectMargin) return false;
+
+      lastWasAmbiguous = true;
+      if (!useBvh || hasUnindexedOccluder || bvhRayCount >= MAX_BVH_RAYS) {
+        const fallbackEps = pw * 3.0 + sceneDiag * 1e-4 + 1e-7;
+        return d <= depthStats.max + fallbackEps;
+      }
+      return !isOccludedByBvh(vx, vy, vz, sx, sy, skipMesh, skipT1, skipT2, skipExtra);
+    }
+    if (!useBvh) return true;
+    lastWasAmbiguous = true;
+    return !isOccludedByBvh(vx, vy, vz, sx, sy, skipMesh, skipT1, skipT2, skipExtra);
   };
 
   const buckets = new Map<string, { kind: LineKind; color?: string; pieces: number[][] }>();
@@ -331,82 +1113,196 @@ export function extractLineArt(
     return b.pieces;
   };
 
-  const va = new THREE.Vector3();
-  const vb = new THREE.Vector3();
-  /** 视图空间的点 → 深度像素坐标 */
   const toScreen = (x: number, y: number, z: number, out: number[]) => {
     const cw = proj[3] * x + proj[7] * y + proj[11] * z + proj[15];
     const nx = (proj[0] * x + proj[4] * y + proj[8] * z + proj[12]) / cw;
     const ny = (proj[1] * x + proj[5] * y + proj[9] * z + proj[13]) / cw;
-    out[0] = ((nx + 1) / 2) * w;
-    out[1] = ((1 - ny) / 2) * h;
+    out[0] = ((nx + 1) * 0.5) * w;
+    out[1] = ((1 - ny) * 0.5) * h;
   };
+
+  const wa3 = new THREE.Vector3();
+  const wb3 = new THREE.Vector3();
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
   const sa = [0, 0];
   const sb = [0, 0];
   const sp = [0, 0];
 
-  /** 世界坐标的一条线段：按像素采样，保留可见部分 */
-  const addSegment = (a: THREE.Vector3, b: THREE.Vector3, pieces: number[][]) => {
-    va.copy(a).applyMatrix4(view);
-    vb.copy(b).applyMatrix4(view);
-    // 裁掉相机后面的部分（视图空间 z 必须小于 -near）
-    const zc = -near * 1.0001;
-    if (!ortho) {
-      if (va.z > zc && vb.z > zc) return;
-      if (va.z > zc) va.lerp(vb, (va.z - zc) / (va.z - vb.z));
-      else if (vb.z > zc) vb.lerp(va, (vb.z - zc) / (vb.z - va.z));
+  /** 世界坐标线段裁掉剖切面外侧、再按视锥精确裁剪、逐点检测并在边界二分精化 */
+  const addSegment = (
+    aIn: THREE.Vector3,
+    bIn: THREE.Vector3,
+    pieces: number[][],
+    skipMesh: THREE.Mesh | null = null,
+    skipT1 = -1,
+    skipT2 = -1,
+    skipExtra: number[] | null = null,
+  ) => {
+    wa3.copy(aIn);
+    wb3.copy(bIn);
+    if (hasClipPlanes) {
+      for (let c = 0; c < clippingPlanes.length; c++) {
+        const pl = clippingPlanes[c];
+        const da = pl.distanceToPoint(wa3);
+        const db = pl.distanceToPoint(wb3);
+        if (da < -1e-6 && db < -1e-6) return;
+        if (da < 0) wa3.lerp(wb3, da / (da - db));
+        else if (db < 0) wb3.lerp(wa3, db / (db - da));
+      }
     }
+
+    va.copy(wa3).applyMatrix4(view);
+    vb.copy(wb3).applyMatrix4(view);
+
+    // 齐次裁剪空间六平面裁剪（同时精确处理近/远平面与视口四边，避免离屏长线浪费采样）
+    const cax = proj[0] * va.x + proj[4] * va.y + proj[8] * va.z + proj[12];
+    const cay = proj[1] * va.x + proj[5] * va.y + proj[9] * va.z + proj[13];
+    const caz = proj[2] * va.x + proj[6] * va.y + proj[10] * va.z + proj[14];
+    const caw = proj[3] * va.x + proj[7] * va.y + proj[11] * va.z + proj[15];
+    const cbx = proj[0] * vb.x + proj[4] * vb.y + proj[8] * vb.z + proj[12];
+    const cby = proj[1] * vb.x + proj[5] * vb.y + proj[9] * vb.z + proj[13];
+    const cbz = proj[2] * vb.x + proj[6] * vb.y + proj[10] * vb.z + proj[14];
+    const cbw = proj[3] * vb.x + proj[7] * vb.y + proj[11] * vb.z + proj[15];
+
+    let tMin = 0;
+    let tMax = 1;
+    const clipPlane = (fa: number, fb: number): boolean => {
+      if (fa < 0 && fb < 0) return false;
+      if (fa < 0) {
+        const t = fa / (fa - fb);
+        if (t > tMin) tMin = t;
+      } else if (fb < 0) {
+        const t = fa / (fa - fb);
+        if (t < tMax) tMax = t;
+      }
+      return tMin <= tMax;
+    };
+    if (
+      !clipPlane(caw + cax, cbw + cbx) ||
+      !clipPlane(caw - cax, cbw - cbx) ||
+      !clipPlane(caw + cay, cbw + cby) ||
+      !clipPlane(caw - cay, cbw - cby) ||
+      !clipPlane(caw + caz, cbw + cbz) ||
+      !clipPlane(caw - caz, cbw - cbz)
+    ) {
+      return;
+    }
+    if (tMax < 1) {
+      const bx = va.x + (vb.x - va.x) * tMax;
+      const by = va.y + (vb.y - va.y) * tMax;
+      const bz = va.z + (vb.z - va.z) * tMax;
+      if (tMin > 0) va.lerp(vb, tMin);
+      vb.set(bx, by, bz);
+    } else if (tMin > 0) {
+      va.lerp(vb, tMin);
+    }
+
     toScreen(va.x, va.y, va.z, sa);
     toScreen(vb.x, vb.y, vb.z, sb);
-    if ((sa[0] < 0 && sb[0] < 0) || (sa[0] > w && sb[0] > w) || (sa[1] < 0 && sb[1] < 0) || (sa[1] > h && sb[1] > h)) return;
-    const len = Math.hypot(sb[0] - sa[0], sb[1] - sa[1]);
-    const steps = Math.max(1, Math.ceil(len / 0.75));
-    let runStart = -1;
-    let lastVisible = -1;
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
+    const lenCss = Math.hypot(sb[0] - sa[0], sb[1] - sa[1]) / s;
+    if (lenCss < 1e-4) return;
+
+    // 屏幕均匀步长（透视下做透视校正，确保每一步都是精确的 0.5 CSS 像素）
+    const steps = Math.max(2, Math.ceil(lenCss / 0.5));
+    const waInv = !ortho ? -1 / Math.min(va.z, -1e-7) : 1;
+    const wbInv = !ortho ? -1 / Math.min(vb.z, -1e-7) : 1;
+    const tOf = (alpha: number) => (ortho ? alpha : (alpha * wbInv) / ((1 - alpha) * waInv + alpha * wbInv));
+
+    const testAlpha = (alpha: number): boolean => {
+      const t = tOf(alpha);
       const x = va.x + (vb.x - va.x) * t;
       const y = va.y + (vb.y - va.y) * t;
       const z = va.z + (vb.z - va.z) * t;
       toScreen(x, y, z, sp);
-      const px = Math.floor(sp[0]);
-      const py = Math.floor(sp[1]);
-      let visible = false;
-      if (px >= 0 && px < w && py >= 0 && py < h) {
-        const d = -z;
-        const eps = pixelWorld * (ortho ? 1 : d) * 2.5 + 1e-7;
-        visible = d <= farthest(px, py) + eps;
-      }
-      if (visible) {
-        if (runStart < 0) runStart = i;
-        lastVisible = i;
-      } else if (runStart >= 0) {
-        emit(runStart, lastVisible);
-        runStart = -1;
-      }
-    }
-    if (runStart >= 0) emit(runStart, lastVisible);
+      return isPointVisible(x, y, z, sp[0], sp[1], skipMesh, skipT1, skipT2, skipExtra);
+    };
 
-    function emit(i0: number, i1: number) {
-      if (i1 <= i0 && steps > 1) return; // 只有一个采样点，太短
-      const p0 = [0, 0];
-      const p1 = [0, 0];
-      const t0 = i0 / steps;
-      const t1 = i1 / steps;
-      toScreen(va.x + (vb.x - va.x) * t0, va.y + (vb.y - va.y) * t0, va.z + (vb.z - va.z) * t0, p0);
-      toScreen(va.x + (vb.x - va.x) * t1, va.y + (vb.y - va.y) * t1, va.z + (vb.z - va.z) * t1, p1);
-      pieces.push([round(p0[0] / s), round(p0[1] / s), round(p1[0] / s), round(p1[1] / s)]);
+    /** 在可见与不可见两个参数之间二分 5 次，将端点精确贴合到遮挡边界（误差 ≤ 0.016 CSS px） */
+    const refineBoundary = (alphaVis: number, alphaOcc: number): number => {
+      let v = alphaVis;
+      let o = alphaOcc;
+      for (let iter = 0; iter < 5; iter++) {
+        const mid = (v + o) * 0.5;
+        if (testAlpha(mid)) v = mid;
+        else o = mid;
+      }
+      return v;
+    };
+
+    const emitAlpha = (a0: number, a1: number) => {
+      const x0 = (sa[0] + (sb[0] - sa[0]) * a0) / s;
+      const y0 = (sa[1] + (sb[1] - sa[1]) * a0) / s;
+      const x1 = (sa[0] + (sb[0] - sa[0]) * a1) / s;
+      const y1 = (sa[1] + (sb[1] - sa[1]) * a1) / s;
+      if (Math.hypot(x1 - x0, y1 - y0) < 0.01) return;
+      pieces.push([x0, y0, x1, y1]);
+    };
+
+    // 长直线段在光滑模糊区间内每隔 3 步做一次 BVH，若翻转则回补中间步，兼顾速度与零漏检
+    const allowStride = depth !== null && useBvh && lenCss > 6;
+    const vis = new Uint8Array(steps + 1);
+    let lastChecked = -1;
+    let lastDepthMin = 0;
+    let lastDepthMax = 0;
+    let lastAmbig = false;
+
+    for (let i = 0; i <= steps; i++) {
+      const alpha = i / steps;
+      if (allowStride && lastAmbig && i < steps && i - lastChecked < 3) {
+        const t = tOf(alpha);
+        const x = va.x + (vb.x - va.x) * t;
+        const y = va.y + (vb.y - va.y) * t;
+        const z = va.z + (vb.z - va.z) * t;
+        toScreen(x, y, z, sp);
+        const px = Math.min(w - 1, Math.max(0, Math.floor(sp[0])));
+        const py = Math.min(h - 1, Math.max(0, Math.floor(sp[1])));
+        queryDepth3x3(px, py);
+        const d = -z;
+        const pw = pixelWorld * (ortho ? 1 : d);
+        const jumpTol = pw * 2.5 + sceneDiag * 1e-4;
+        if (Math.abs(depthStats.min - lastDepthMin) <= jumpTol && Math.abs(depthStats.max - lastDepthMax) <= jumpTol) {
+          vis[i] = vis[lastChecked];
+          continue;
+        }
+      }
+
+      const v = testAlpha(alpha) ? 1 : 0;
+      vis[i] = v;
+      if (lastChecked >= 0 && i - lastChecked > 1 && v !== vis[lastChecked]) {
+        // 中间发生了遮挡变化，补齐刚才跳过的采样点
+        for (let k = lastChecked + 1; k < i; k++) vis[k] = testAlpha(k / steps) ? 1 : 0;
+      }
+      lastChecked = i;
+      lastAmbig = lastWasAmbiguous;
+      if (lastAmbig && depth) {
+        lastDepthMin = depthStats.min;
+        lastDepthMax = depthStats.max;
+      }
     }
+
+    let inRun = false;
+    let runStartAlpha = 0;
+    for (let i = 0; i <= steps; i++) {
+      const v = vis[i] === 1;
+      if (v && !inRun) {
+        runStartAlpha = i === 0 ? 0 : refineBoundary(i / steps, (i - 1) / steps);
+        inRun = true;
+      } else if (!v && inRun) {
+        const runEndAlpha = refineBoundary((i - 1) / steps, i / steps);
+        emitAlpha(runStartAlpha, runEndAlpha);
+        inRun = false;
+      }
+    }
+    if (inRun) emitAlpha(runStartAlpha, 1);
   };
 
-  const camPos = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
-  const camDir = new THREE.Vector3();
-  camera.getWorldDirection(camDir);
   const normalMatrix = new THREE.Matrix3();
   const a = new THREE.Vector3();
   const b = new THREE.Vector3();
   const n1 = new THREE.Vector3();
   const n2 = new THREE.Vector3();
+  const nEx = new THREE.Vector3();
   const toCam = new THREE.Vector3();
   const silhouette = bucketOf('silhouette');
   const crease = bucketOf('crease');
@@ -424,25 +1320,44 @@ export function extractLineArt(
         for (let i = 0; i < sharp.length; i += 6) {
           a.set(sharp[i], sharp[i + 1], sharp[i + 2]).applyMatrix4(m);
           b.set(sharp[i + 3], sharp[i + 4], sharp[i + 5]).applyMatrix4(m);
-          addSegment(a, b, crease);
+          addSegment(a, b, crease, mesh);
         }
       }
       if (edges) {
         const d = edges.data;
+        const tris = edges.tris;
+        const extraMap = edges.extra;
         for (let e = 0; e < edges.count; e++) {
           const o = e * 12;
           a.set(d[o], d[o + 1], d[o + 2]).applyMatrix4(m);
           b.set(d[o + 3], d[o + 4], d[o + 5]).applyMatrix4(m);
           let isSilhouette = false;
+          const extraList = extraMap ? (extraMap.get(e) ?? null) : null;
           if (!Number.isNaN(d[o + 9])) {
             n1.set(d[o + 6], d[o + 7], d[o + 8]).applyMatrix3(normalMatrix);
             n2.set(d[o + 9], d[o + 10], d[o + 11]).applyMatrix3(normalMatrix);
             if (ortho) toCam.copy(camDir).negate();
             else toCam.copy(camPos).sub(a).add(camPos).sub(b).multiplyScalar(0.5);
-            isSilhouette = n1.dot(toCam) * n2.dot(toCam) < 0;
+            const dot1 = n1.dot(toCam);
+            const dot2 = n2.dot(toCam);
+            if (!extraList) {
+              isSilhouette = dot1 * dot2 < 0;
+            } else {
+              let hasPos = dot1 > 0 || dot2 > 0;
+              let hasNeg = dot1 < 0 || dot2 < 0;
+              for (let k = 0; k < extraList.length && !(hasPos && hasNeg); k += 4) {
+                nEx.set(extraList[k], extraList[k + 1], extraList[k + 2]).applyMatrix3(normalMatrix);
+                const dk = nEx.dot(toCam);
+                if (dk > 0) hasPos = true;
+                else if (dk < 0) hasNeg = true;
+              }
+              isSilhouette = hasPos && hasNeg;
+            }
           }
-          if (isSilhouette) addSegment(a, b, silhouette);
-          else if (edges.crease[e] && !sharp) addSegment(a, b, crease);
+          const t1 = tris[e * 2];
+          const t2 = tris[e * 2 + 1];
+          if (isSilhouette) addSegment(a, b, silhouette, mesh, t1, t2, extraList);
+          else if (edges.crease[e] && !sharp) addSegment(a, b, crease, mesh, t1, t2, extraList);
         }
       }
       const t = mesh.geometry.userData.slTangentEdges as Float32Array | undefined;
@@ -450,7 +1365,7 @@ export function extractLineArt(
         for (let i = 0; i < t.length; i += 6) {
           a.set(t[i], t[i + 1], t[i + 2]).applyMatrix4(m);
           b.set(t[i + 3], t[i + 4], t[i + 5]).applyMatrix4(m);
-          addSegment(a, b, tangent);
+          addSegment(a, b, tangent, mesh);
         }
       }
     },
@@ -508,17 +1423,77 @@ export function extractLineArt(
 
   const paths: LineArtPath[] = [];
   for (const bucket of buckets.values()) {
-    for (const points of chain(bucket.pieces)) paths.push({ kind: bucket.kind, color: bucket.color, points });
+    for (const points of chainSegments(bucket.pieces)) paths.push({ kind: bucket.kind, color: bucket.color, points });
   }
   return paths;
+}
+
+/**
+ * 从一个相机提取可见线。width / height 是视图的 CSS 尺寸；相机的宽高比必须已经和它一致。
+ */
+export function extractLineArt(
+  renderer: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  model: THREE.Object3D,
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+  width: number,
+  height: number,
+  options: LineArtOptions = {},
+): LineArtPath[] {
+  const scale = options.scale ?? 2;
+  const maxSize = Math.min(renderer.capabilities.maxTextureSize, 4096);
+  const s = Math.min(scale, maxSize / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * s));
+  const h = Math.max(1, Math.round(height * s));
+  camera.updateMatrixWorld();
+  scene.updateMatrixWorld();
+  const depth = renderDepth(renderer, scene, camera, w, h);
+  return extractLineArtCore({
+    model,
+    camera,
+    width,
+    height,
+    depth,
+    depthScale: s,
+    depthW: w,
+    depthH: h,
+    clippingPlanes: renderer.clippingPlanes ?? [],
+    options,
+  });
+}
+
+/** 纯 BVH 离线提取可见线（无 WebGL 依赖，便于自动化测试与无头验证） */
+export function extractLineArtBvh(
+  model: THREE.Object3D,
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+  width: number,
+  height: number,
+  options: LineArtOptions = {},
+  clippingPlanes: THREE.Plane[] = [],
+): LineArtPath[] {
+  const s = options.scale ?? 2;
+  const w = Math.max(1, Math.round(width * s));
+  const h = Math.max(1, Math.round(height * s));
+  return extractLineArtCore({
+    model,
+    camera,
+    width,
+    height,
+    depth: null,
+    depthScale: s,
+    depthW: w,
+    depthH: h,
+    clippingPlanes,
+    options,
+  });
 }
 
 // ───────────────────────── 线稿优化 ─────────────────────────
 
 export interface LineArtOptimizeOptions {
-  /** 两条线靠得比这个距离（CSS 像素）还近就算一条，后画的那条被剪掉；0 = 不合并 */
+  /** 两条近似平行的线靠得比这个距离（CSS 像素）还近就算一条，后画的那条被剪掉；0 = 不合并 */
   mergeDistance: number;
-  /** 比这个长度（CSS 像素）还短的线段直接丢掉（导出后是一个个小圆点） */
+  /** 比这个长度（CSS 像素）还短的孤立线段直接丢掉（导出后是一个个小圆点） */
   minLength: number;
 }
 
@@ -530,25 +1505,41 @@ function polylineLength(p: number[]): number {
   return len;
 }
 
-/** Douglas–Peucker：在误差 epsilon 内去掉多余的点 */
-function douglasPeucker(points: number[], epsilon: number): number[] {
+/** 开放折线的 Douglas–Peucker（使用点到线段距离，防止近闭合曲线误删点） */
+function douglasPeuckerOpen(points: number[], epsilon: number): number[] {
   const n = points.length / 2;
   if (n <= 2 || epsilon <= 0) return points;
   const keep = new Uint8Array(n);
   keep[0] = keep[n - 1] = 1;
   const stack: [number, number][] = [[0, n - 1]];
+  const eps2 = epsilon * epsilon;
   while (stack.length) {
     const [a, b] = stack.pop()!;
-    const ax = points[a * 2], ay = points[a * 2 + 1];
-    const bx = points[b * 2], by = points[b * 2 + 1];
-    const dx = bx - ax, dy = by - ay;
-    const len = Math.hypot(dx, dy) || 1;
+    const ax = points[a * 2];
+    const ay = points[a * 2 + 1];
+    const bx = points[b * 2];
+    const by = points[b * 2 + 1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
     let worst = -1;
-    let worstD = epsilon;
+    let worstD2 = eps2;
     for (let i = a + 1; i < b; i++) {
-      const d = Math.abs((points[i * 2] - ax) * dy - (points[i * 2 + 1] - ay) * dx) / len;
-      if (d > worstD) {
-        worstD = d;
+      const px = points[i * 2];
+      const py = points[i * 2 + 1];
+      let d2: number;
+      if (len2 < 1e-12) {
+        const ex = px - ax;
+        const ey = py - ay;
+        d2 = ex * ex + ey * ey;
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+        const ex = px - (ax + dx * t);
+        const ey = py - (ay + dy * t);
+        d2 = ex * ex + ey * ey;
+      }
+      if (d2 > worstD2) {
+        worstD2 = d2;
         worst = i;
       }
     }
@@ -563,94 +1554,306 @@ function douglasPeucker(points: number[], epsilon: number): number[] {
 }
 
 /**
- * 让线稿在小尺寸下也干净：
- * - 重叠 / 几乎重合的线只留一条（外轮廓优先，其次折边、图纸线、相切边；同类里长的优先）
- * - 去掉极短的碎线（导出后的小圆点）
- * - 折线去掉多余的点
+ * 闭环安全的 Douglas–Peucker：
+ * - 对开放折线直接简化
+ * - 对闭合环（如字母 O / B / P 的内外轮廓），从最尖锐拐角与最远对跖点拆成两段分别简化再合拢，
+ *   绝不会把闭合环坍缩成一个点
  */
+function douglasPeucker(points: number[], epsilon: number): number[] {
+  const n = points.length / 2;
+  if (n <= 2 || epsilon <= 0) return points;
+  if (!isClosedPoints(points, 1e-2)) return douglasPeuckerOpen(points, epsilon);
+  const m = n - 1; // 去掉末尾重复起点后的顶点数
+  if (m < 3) return points;
+
+  // 找最尖锐的拐角作为环起点（保护矩形/字母尖角）；全圆弧则自然落在第一个最弯曲点
+  let k1 = 0;
+  let minDot = 2;
+  for (let i = 0; i < m; i++) {
+    const prev = (i + m - 1) % m;
+    const next = (i + 1) % m;
+    const v1x = points[i * 2] - points[prev * 2];
+    const v1y = points[i * 2 + 1] - points[prev * 2 + 1];
+    const v2x = points[next * 2] - points[i * 2];
+    const v2y = points[next * 2 + 1] - points[i * 2 + 1];
+    const l1 = Math.hypot(v1x, v1y);
+    const l2 = Math.hypot(v2x, v2y);
+    if (l1 < 1e-6 || l2 < 1e-6) continue;
+    const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+    if (dot < minDot) {
+      minDot = dot;
+      k1 = i;
+    }
+  }
+
+  // 找距 k1 最远的顶点作为另一拆分点
+  let k2 = (k1 + Math.floor(m / 2)) % m;
+  let maxDist2 = -1;
+  const x1 = points[k1 * 2];
+  const y1 = points[k1 * 2 + 1];
+  for (let i = 0; i < m; i++) {
+    if (i === k1) continue;
+    const dx = points[i * 2] - x1;
+    const dy = points[i * 2 + 1] - y1;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > maxDist2) {
+      maxDist2 = d2;
+      k2 = i;
+    }
+  }
+
+  const arc1: number[] = [];
+  for (let i = k1; ; i = (i + 1) % m) {
+    arc1.push(points[i * 2], points[i * 2 + 1]);
+    if (i === k2) break;
+  }
+  const arc2: number[] = [];
+  for (let i = k2; ; i = (i + 1) % m) {
+    arc2.push(points[i * 2], points[i * 2 + 1]);
+    if (i === k1) break;
+  }
+
+  const s1 = douglasPeuckerOpen(arc1, epsilon);
+  const s2 = douglasPeuckerOpen(arc2, epsilon);
+  const combined = [...s1, ...s2.slice(2)];
+  // 确保非退化闭环至少保留 3 个不同顶点 + 闭合点
+  if (combined.length < 8) return points;
+  combined[combined.length - 2] = combined[0];
+  combined[combined.length - 1] = combined[1];
+  return combined;
+}
+
+/** 计算开放折线起点或终点的外向单位切线 */
+function endpointDir(pts: number[], atEnd: boolean): [number, number] {
+  const n = pts.length;
+  if (atEnd) {
+    for (let i = n - 4; i >= 0; i -= 2) {
+      const dx = pts[n - 2] - pts[i];
+      const dy = pts[n - 1] - pts[i + 1];
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-5) return [dx / len, dy / len];
+    }
+  } else {
+    for (let i = 2; i < n; i += 2) {
+      const dx = pts[0] - pts[i];
+      const dy = pts[1] - pts[i + 1];
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-5) return [dx / len, dy / len];
+    }
+  }
+  return [1, 0];
+}
+
 /**
- * 把端点几乎重合（距离 < tol）的同类同色折线接起来。
- * 曲面的轮廓线常常被三角面切成很多极短的小段，单独看每段都像「碎点」，接起来才是一条完整的轮廓。
+ * 安全拼接同类同色开放折线：
+ * - 已闭合的环直接保留，绝不扯开或拼接到其他路径
+ * - 极近端点（≤ 0.2 px）按切线最顺接优先合并
+ * - 稍宽微小断缝（≤ bridgeTol）仅在两端切线与连线三者平滑共线时才桥接，且保留拐角顶点，绝不跨笔画乱连
  */
-function joinPaths(paths: LineArtPath[], tol: number): LineArtPath[] {
+function joinPaths(paths: LineArtPath[], merge: number): LineArtPath[] {
   const groups = new Map<string, LineArtPath[]>();
   for (const p of paths) {
+    if (p.points.length < 4) continue;
     const k = `${p.kind}|${p.color ?? ''}`;
     let g = groups.get(k);
     if (!g) groups.set(k, (g = []));
     g.push(p);
   }
+
+  const tightTol = 0.2;
+  const bridgeTol = merge > 0 ? Math.min(0.6, Math.max(0.25, merge * 0.45)) : 0.25;
   const out: LineArtPath[] = [];
-  const cellKey = (x: number, y: number) => `${Math.floor(x / tol)},${Math.floor(y / tol)}`;
+  const invCell = 1 / bridgeTol;
+  const cellKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
+
   for (const group of groups.values()) {
-    const ends = new Map<string, number[]>();
-    const addEnd = (x: number, y: number, i: number) => {
-      const k = cellKey(x, y);
+    const open: LineArtPath[] = [];
+    for (const p of group) {
+      if (isClosedPoints(p.points, 0.1)) out.push(p);
+      else open.push(p);
+    }
+    if (!open.length) continue;
+
+    // 端点编码：idx * 2 + endBit（0 = 起点，1 = 终点）
+    const ends = new Map<number, number[]>();
+    const addEnd = (x: number, y: number, code: number) => {
+      const k = cellKey(Math.floor(x * invCell), Math.floor(y * invCell));
       const list = ends.get(k);
-      if (list) list.push(i);
-      else ends.set(k, [i]);
+      if (list) list.push(code);
+      else ends.set(k, [code]);
     };
-    group.forEach((p, i) => {
-      addEnd(p.points[0], p.points[1], i);
-      addEnd(p.points[p.points.length - 2], p.points[p.points.length - 1], i);
-    });
-    const used = new Uint8Array(group.length);
-    /** 找一条没用过、某个端点离 (x, y) 不到 tol 的折线，返回按「从这个端点出发」排好方向的点 */
-    const take = (x: number, y: number): number[] | null => {
-      const cx = Math.floor(x / tol);
-      const cy = Math.floor(y / tol);
+    for (let i = 0; i < open.length; i++) {
+      const pts = open[i].points;
+      addEnd(pts[0], pts[1], i * 2);
+      addEnd(pts[pts.length - 2], pts[pts.length - 1], i * 2 + 1);
+    }
+
+    const used = new Uint8Array(open.length);
+
+    /**
+     * 找最匹配 (x, y) 且顺着外向切线 (dirX, dirY) 接续的开放折线。
+     * 返回 { pts, dropFirst }：极近时合并重叠端点，桥接时保留两端顶点以免切掉圆角/拐角。
+     */
+    const takeBest = (x: number, y: number, dirX: number, dirY: number): { pts: number[]; dropFirst: boolean } | null => {
+      const cx = Math.floor(x * invCell);
+      const cy = Math.floor(y * invCell);
+      let bestIdx = -1;
+      let bestEnd = 0;
+      let bestDist = Infinity;
+      let bestScore = -Infinity;
+
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
-          for (const i of ends.get(`${cx + dx},${cy + dy}`) ?? []) {
-            if (used[i]) continue;
-            const q = group[i].points;
+          const list = ends.get(cellKey(cx + dx, cy + dy));
+          if (!list) continue;
+          for (let m = 0; m < list.length; m++) {
+            const code = list[m];
+            const idx = code >> 1;
+            if (used[idx]) continue;
+            const endBit = code & 1;
+            const q = open[idx].points;
             const n = q.length;
-            if (Math.hypot(q[0] - x, q[1] - y) <= tol) {
-              used[i] = 1;
-              return q.slice(2);
+            const ex = endBit === 0 ? q[0] : q[n - 2];
+            const ey = endBit === 0 ? q[1] : q[n - 1];
+            const dist = Math.hypot(ex - x, ey - y);
+            if (dist > bridgeTol) continue;
+
+            // 对方沿「从此端点出发」的切线方向
+            const [odx, ody] = endpointDir(q, endBit === 1);
+            const nextDirX = -odx;
+            const nextDirY = -ody;
+            const dotTangents = dirX * nextDirX + dirY * nextDirY;
+
+            if (dist > tightTol) {
+              // 较宽缝隙：要求两端切线及桥接方向三者顺滑对齐，避免跨平行笔画乱接
+              const bx = (ex - x) / dist;
+              const by = (ey - y) / dist;
+              if (dirX * bx + dirY * by < 0.85 || bx * nextDirX + by * nextDirY < 0.85 || dotTangents < 0.8) continue;
             }
-            if (Math.hypot(q[n - 2] - x, q[n - 1] - y) <= tol) {
-              used[i] = 1;
-              const r: number[] = [];
-              for (let j = n - 4; j >= 0; j -= 2) r.push(q[j], q[j + 1]);
-              return r;
+
+            // 极近端点始终优于远端点；距离相近时切线更平顺者胜出
+            const tierBonus = dist <= tightTol ? 4 : 0;
+            const score = tierBonus + dotTangents - dist * 2;
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = idx;
+              bestEnd = endBit;
+              bestDist = dist;
             }
           }
         }
       }
-      return null;
+
+      if (bestIdx < 0) return null;
+      used[bestIdx] = 1;
+      const q = open[bestIdx].points;
+      const n = q.length;
+      const ordered: number[] = [];
+      if (bestEnd === 0) {
+        for (let j = 0; j < n; j++) ordered.push(q[j]);
+      } else {
+        for (let j = n - 2; j >= 0; j -= 2) ordered.push(q[j], q[j + 1]);
+      }
+      return { pts: ordered, dropFirst: bestDist <= 0.12 };
     };
-    for (let i = 0; i < group.length; i++) {
+
+    for (let i = 0; i < open.length; i++) {
       if (used[i]) continue;
       used[i] = 1;
-      const line = [...group[i].points];
-      let next: number[] | null;
-      while ((next = take(line[line.length - 2], line[line.length - 1]))) line.push(...next);
-      const head: number[] = [];
-      let hx = line[0];
-      let hy = line[1];
-      while ((next = take(hx, hy))) {
-        // next 是从 (hx, hy) 往外走的点
-        for (let j = 0; j < next.length; j += 2) head.push(next[j], next[j + 1]);
-        hx = head[head.length - 2];
-        hy = head[head.length - 1];
+      const line = [...open[i].points];
+
+      // 往尾部接
+      for (;;) {
+        const [dx, dy] = endpointDir(line, true);
+        const hit = takeBest(line[line.length - 2], line[line.length - 1], dx, dy);
+        if (!hit) break;
+        const start = hit.dropFirst ? 2 : 0;
+        for (let j = start; j < hit.pts.length; j++) line.push(hit.pts[j]);
+        if (line.length >= 8 && Math.hypot(line[0] - line[line.length - 2], line[1] - line[line.length - 1]) <= tightTol) {
+          line[line.length - 2] = line[0];
+          line[line.length - 1] = line[1];
+          break;
+        }
       }
+
+      // 若未闭合，再往头部接
+      const head: number[] = [];
+      if (!isClosedPoints(line, tightTol)) {
+        const prefix = [...line];
+        let hx = prefix[0];
+        let hy = prefix[1];
+        let [hdx, hdy] = endpointDir(prefix, false);
+        for (;;) {
+          const hit = takeBest(hx, hy, hdx, hdy);
+          if (!hit) break;
+          const start = hit.dropFirst ? 2 : 0;
+          for (let j = start; j < hit.pts.length; j += 2) head.push(hit.pts[j], hit.pts[j + 1]);
+          if (head.length >= 2) {
+            const nx = head[head.length - 2];
+            const ny = head[head.length - 1];
+            const [odx, ody] = endpointDir(hit.pts, true);
+            hx = nx;
+            hy = ny;
+            hdx = odx;
+            hdy = ody;
+          }
+          if (Math.hypot(hx - line[line.length - 2], hy - line[line.length - 1]) <= tightTol) {
+            head[head.length - 2] = line[line.length - 2];
+            head[head.length - 1] = line[line.length - 1];
+            break;
+          }
+        }
+      }
+
       const full: number[] = [];
       for (let j = head.length - 2; j >= 0; j -= 2) full.push(head[j], head[j + 1]);
       full.push(...line);
-      out.push({ kind: group[i].kind, color: group[i].color, points: full });
+
+      // 若首尾非常接近（或顺滑闭合），收拢成严格闭环
+      if (full.length >= 8) {
+        const gap = Math.hypot(full[0] - full[full.length - 2], full[1] - full[full.length - 1]);
+        if (gap <= tightTol) {
+          full[full.length - 2] = full[0];
+          full[full.length - 1] = full[1];
+        } else if (gap <= bridgeTol) {
+          const [dEndX, dEndY] = endpointDir(full, true);
+          const [dStartX, dStartY] = endpointDir(full, false);
+          const bx = (full[0] - full[full.length - 2]) / gap;
+          const by = (full[1] - full[full.length - 1]) / gap;
+          if (dEndX * bx + dEndY * by >= 0.85 && bx * -dStartX + by * -dStartY >= 0.85) {
+            full.push(full[0], full[1]);
+          }
+        }
+      }
+      out.push({ kind: open[i].kind, color: open[i].color, points: full });
     }
   }
   return out;
 }
 
+/**
+ * 让线稿在小尺寸下也干净，且不破坏字母与精细转角：
+ * - 方向感知 + 区间精确的重叠线合并：仅合并近似平行（≤ 25°）且在投影区间内真正重合的重复线，
+ *   绝不在垂直拐角、T 字路口、轮廓↔折边衔接处咬出白缝
+ * - 二分精化修剪端点，无缝贴合覆盖线
+ * - 闭环安全的 Douglas–Peucker 简化（保护字母 O / B / P 的内外闭环与圆弧平滑度）
+ * - 去掉孤立碎点与重线残留毛刺
+ */
 export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptimizeOptions): LineArtPath[] {
-  const merge = options.mergeDistance;
-  // 已保留的线段放进空间哈希，查询时算点到线段的真实距离（用网格近似会让平行线时断时续，变成虚线）
+  const merge = Math.max(0, options.mergeDistance);
+  const dpEps = merge <= 0 ? 0.05 : Math.min(0.18, Math.max(0.06, merge * 0.12));
+
+  // 已保留线段存入空间哈希，每条存 7 个数：ax, ay, bx, by, ux, uy, len
   const bucket = Math.max(merge * 3, 4);
   const hash = new Map<number, number[]>();
   const hashKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
-  const addSegment = (ax: number, ay: number, bx: number, by: number) => {
+  const addStoredSegment = (ax: number, ay: number, bx: number, by: number) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) return;
+    const ux = dx / len;
+    const uy = dy / len;
     const x0 = Math.floor((Math.min(ax, bx) - merge) / bucket);
     const x1 = Math.floor((Math.max(ax, bx) + merge) / bucket);
     const y0 = Math.floor((Math.min(ay, by) - merge) / bucket);
@@ -660,72 +1863,181 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         const k = hashKey(cx, cy);
         let list = hash.get(k);
         if (!list) hash.set(k, (list = []));
-        list.push(ax, ay, bx, by);
+        list.push(ax, ay, bx, by, ux, uy, len);
       }
     }
   };
-  const covered = (x: number, y: number) => {
+
+  const endTol = 1e-3;
+  const isCovered = (x: number, y: number, dirX: number, dirY: number): boolean => {
     if (merge <= 0) return false;
     const list = hash.get(hashKey(Math.floor(x / bucket), Math.floor(y / bucket)));
     if (!list) return false;
-    const m2 = merge * merge;
-    for (let i = 0; i < list.length; i += 4) {
-      const ax = list[i], ay = list[i + 1], dx = list[i + 2] - ax, dy = list[i + 3] - ay;
-      const len2 = dx * dx + dy * dy;
-      const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len2)) : 0;
-      const ex = ax + dx * t - x;
-      const ey = ay + dy * t - y;
-      if (ex * ex + ey * ey <= m2) return true;
+    for (let i = 0; i < list.length; i += 7) {
+      const ux = list[i + 4];
+      const uy = list[i + 5];
+      // 必须近似平行才算重叠；垂直/斜交转角与路口绝不互吃
+      if (Math.abs(dirX * ux + dirY * uy) < PARALLEL_COS) continue;
+      const ax = list[i];
+      const ay = list[i + 1];
+      const len = list[i + 6];
+      const rx = x - ax;
+      const ry = y - ay;
+      // 投影必须落在已有线段内部（不向端点外扩张 merge 半径），轮廓接折边处零缺口
+      const s = rx * ux + ry * uy;
+      if (s < -endTol || s > len + endTol) continue;
+      const perp = Math.abs(rx * uy - ry * ux);
+      if (perp <= merge) return true;
     }
     return false;
   };
 
-  const order = joinPaths(paths, Math.max(1.25, merge * 0.8))
+  const order = joinPaths(paths, merge)
     .map((p) => ({ p, len: polylineLength(p.points) }))
     .sort((a, b) => KIND_PRIORITY[a.p.kind] - KIND_PRIORITY[b.p.kind] || b.len - a.len);
 
   const out: LineArtPath[] = [];
-  const step = Math.max(merge * 0.5, 0.25);
+  const sampleStep = merge > 0 ? Math.min(0.4, Math.max(0.15, merge * 0.25)) : 1;
+
   for (const { p } of order) {
     const pts = p.points;
-    // 沿折线采样，标记每个采样点有没有被已经保留的线盖住
-    const samples: number[] = [];
-    const hidden: boolean[] = [];
-    for (let i = 0; i + 3 < pts.length; i += 2) {
-      const ax = pts[i], ay = pts[i + 1], bx = pts[i + 2], by = pts[i + 3];
-      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
-      for (let j = i === 0 ? 0 : 1; j <= n; j++) {
-        const x = ax + ((bx - ax) * j) / n;
-        const y = ay + ((by - ay) * j) / n;
-        samples.push(x, y);
-        hidden.push(covered(x, y));
-      }
-    }
-    // 连续没被盖住的采样点组成一段；两端各多留一个点，和盖住它的线接上，不会断开
-    const runs: number[][] = [];
-    let run: number[] | null = null;
-    for (let k = 0; k < hidden.length; k++) {
-      if (!hidden[k]) {
-        if (!run) {
-          run = [];
-          if (k > 0) run.push(samples[(k - 1) * 2], samples[(k - 1) * 2 + 1]);
-        }
-        run.push(samples[k * 2], samples[k * 2 + 1]);
-      } else if (run) {
-        run.push(samples[k * 2], samples[k * 2 + 1]);
-        runs.push(run);
-        run = null;
-      }
-    }
-    if (run) runs.push(run);
+    if (pts.length < 4) continue;
 
-    const trimmed = runs.length !== 1 || hidden.some(Boolean);
+    if (merge <= 0) {
+      if (polylineLength(pts) < options.minLength) continue;
+      const simple = douglasPeucker(pts, dpEps);
+      if (simple.length < 4) continue;
+      out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
+      continue;
+    }
+
+    const closed = isClosedPoints(pts, 0.08);
+
+    // 逐段采样并保留每段真实方向；只有确实出现覆盖时才做精确裁剪，未受覆盖的路径原样保留全部顶点
+    interface SampleMeta {
+      x: number;
+      y: number;
+      ax: number;
+      ay: number;
+      bx: number;
+      by: number;
+      ux: number;
+      uy: number;
+      t: number;
+      hidden: boolean;
+    }
+    const samples: SampleMeta[] = [];
+    let anyHidden = false;
+    let allHidden = true;
+
+    for (let i = 0; i + 3 < pts.length; i += 2) {
+      const ax = pts[i];
+      const ay = pts[i + 1];
+      const bx = pts[i + 2];
+      const by = pts[i + 3];
+      const segLen = Math.hypot(bx - ax, by - ay);
+      if (segLen < 1e-5) continue;
+      const ux = (bx - ax) / segLen;
+      const uy = (by - ay) / segLen;
+      const n = Math.max(1, Math.ceil(segLen / sampleStep));
+      for (let j = 0; j <= n; j++) {
+        // 避免在拐角处合并前后两段不同方向的采样点：始终分别测试首尾点，确保方向准确
+        const t = j / n;
+        const x = ax + (bx - ax) * t;
+        const y = ay + (by - ay) * t;
+        const h = isCovered(x, y, ux, uy);
+        if (h) anyHidden = true;
+        else allHidden = false;
+        samples.push({ x, y, ax, ay, bx, by, ux, uy, t, hidden: h });
+      }
+    }
+
+    if (allHidden || samples.length < 2) continue;
+
+    if (!anyHidden) {
+      if (polylineLength(pts) < options.minLength) continue;
+      const simple = douglasPeucker(pts, dpEps);
+      if (simple.length < 4) continue;
+      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
+      out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
+      continue;
+    }
+
+    /** 在同一原始线段内的相邻可见/被覆盖采样之间二分 5 次，把裁剪断点贴死到覆盖线边界 */
+    const refineTrim = (visSample: SampleMeta, hidSample: SampleMeta): [number, number] => {
+      if (visSample.ax !== hidSample.ax || visSample.ay !== hidSample.ay || visSample.bx !== hidSample.bx || visSample.by !== hidSample.by) {
+        return [visSample.x, visSample.y];
+      }
+      let tv = visSample.t;
+      let th = hidSample.t;
+      const { ax, ay, bx, by, ux, uy } = visSample;
+      for (let iter = 0; iter < 5; iter++) {
+        const tm = (tv + th) * 0.5;
+        if (isCovered(ax + (bx - ax) * tm, ay + (by - ay) * tm, ux, uy)) th = tm;
+        else tv = tm;
+      }
+      const tMid = (tv + th) * 0.5;
+      return [ax + (bx - ax) * tMid, ay + (by - ay) * tMid];
+    };
+
+    interface Run {
+      points: number[];
+      startTrimmed: boolean;
+      endTrimmed: boolean;
+    }
+    const runs: Run[] = [];
+    let cur: Run | null = null;
+    const pushPoint = (arr: number[], x: number, y: number) => {
+      const n = arr.length;
+      if (n >= 2 && Math.hypot(x - arr[n - 2], y - arr[n - 1]) < 1e-4) return;
+      arr.push(x, y);
+    };
+
+    for (let k = 0; k < samples.length; k++) {
+      const curS = samples[k];
+      if (!curS.hidden) {
+        if (!cur) {
+          cur = { points: [], startTrimmed: k > 0, endTrimmed: false };
+          if (k > 0) {
+            const [bx, by] = refineTrim(curS, samples[k - 1]);
+            pushPoint(cur.points, bx, by);
+          }
+        }
+        pushPoint(cur.points, curS.x, curS.y);
+      } else if (cur) {
+        const [ex, ey] = refineTrim(samples[k - 1], curS);
+        pushPoint(cur.points, ex, ey);
+        cur.endTrimmed = true;
+        runs.push(cur);
+        cur = null;
+      }
+    }
+    if (cur) runs.push(cur);
+
+    // 闭环在任意起点处刚好都可见时，把首尾两段重新缝合，避免闭环在任意接缝处被一刀切开
+    if (closed && runs.length >= 2 && !runs[0].startTrimmed && !runs[runs.length - 1].endTrimmed) {
+      const first = runs[0];
+      const last = runs.pop()!;
+      const mergedPts = [...last.points];
+      for (let j = 0; j < first.points.length; j += 2) pushPoint(mergedPts, first.points[j], first.points[j + 1]);
+      runs[0] = { points: mergedPts, startTrimmed: last.startTrimmed, endTrimmed: first.endTrimmed };
+    }
+
     for (const r of runs) {
-      if (r.length < 4) continue;
-      // 只丢掉「孤立」的短线（小圆点）；被剪剩下的短段是在接缝处把线接上的，要留着
-      if (!trimmed && polylineLength(r) < options.minLength) continue;
-      const simple = douglasPeucker(r, Math.min(0.35, Math.max(merge, 0.25) * 0.4));
-      for (let k = 0; k + 3 < simple.length; k += 2) addSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
+      if (r.points.length < 4) continue;
+      const len = polylineLength(r.points);
+      if (!r.startTrimmed && !r.endTrimmed) {
+        if (len < options.minLength) continue;
+      } else if (r.startTrimmed && r.endTrimmed) {
+        // 两端都被平行线盖住的极短残留段只是重线毛刺，直接丢弃，避免平行线变成断断续续的小短点
+        if (len < Math.max(options.minLength, merge * 1.4)) continue;
+      } else {
+        // 一端接在覆盖线、一端向外延伸的合法续接段保留（仅过滤极微浮点噪声）
+        if (len < Math.min(0.25, options.minLength)) continue;
+      }
+      const simple = douglasPeucker(r.points, dpEps);
+      if (simple.length < 4) continue;
+      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
       out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
     }
   }

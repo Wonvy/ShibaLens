@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { optimizeLineArt } from '../packages/core/src/lineart';
+import { extractLineArtBvh, optimizeLineArt, optimizeLineArtPaths } from '../packages/core/src/lineart';
+import { lineArtToSvg } from '../apps/web/src/export/svg';
 import { areaAndVolume } from '../packages/core/src/model';
 import { groupCode } from '../packages/core/src/parts';
 import { resolveViewportBackground } from '../packages/core/src/Viewer';
@@ -61,6 +62,264 @@ describe('optimizeLineArt', () => {
     const pts = art.views[0].paths;
     expect(pts.length).toBe(1);
     expect(pts[0].points[0]).toBeCloseTo(10, 1);
+  });
+
+  it('preserves closed loops instead of collapsing them in Douglas-Peucker and emits Z in SVG', () => {
+    const circle: number[] = [];
+    for (let i = 0; i <= 32; i++) {
+      const a = (i / 32) * Math.PI * 2;
+      circle.push(50 + Math.cos(a) * 10, 50 + Math.sin(a) * 10);
+    }
+    const art = optimizeLineArt(
+      {
+        width: 100,
+        height: 100,
+        views: [{ x: 0, y: 0, width: 100, height: 100, paths: [{ kind: 'silhouette', points: circle }] }],
+      },
+      { mergeDistance: 0.9, minLength: 1 },
+    );
+
+    expect(art.views[0].paths.length).toBe(1);
+    const out = art.views[0].paths[0].points;
+    // Closed circle of radius 10 should keep smooth curve fidelity (>= 12 vertices) and stay closed
+    expect(out.length / 2).toBeGreaterThanOrEqual(12);
+    expect(Math.hypot(out[0] - out[out.length - 2], out[1] - out[out.length - 1])).toBeLessThan(0.05);
+
+    const svg = lineArtToSvg(art, 1.5);
+    expect(svg).toContain('Z');
+  });
+
+  it('does not chew gaps at perpendicular corners, T-junctions, or silhouette-to-crease continuations', () => {
+    const out = optimizeLineArtPaths(
+      [
+        // Horizontal silhouette from x=10..50
+        { kind: 'silhouette', points: [10, 20, 50, 20] },
+        // Perpendicular vertical crease meeting at (50, 20)
+        { kind: 'crease', points: [50, 20, 50, 60] },
+        // T-junction crease meeting midpoint (30, 20)
+        { kind: 'crease', points: [30, 20, 30, 55] },
+        // Collinear crease continuing smoothly past silhouette end (50, 20) -> (90, 20)
+        { kind: 'crease', points: [50, 20, 90, 20] },
+      ],
+      { mergeDistance: 2.0, minLength: 1 },
+    );
+
+    const creases = out.filter((p) => p.kind === 'crease');
+    expect(creases.length).toBe(3);
+
+    const hasEndpointNear = (x: number, y: number) =>
+      creases.some((p) => {
+        const pts = p.points;
+        return (
+          Math.hypot(pts[0] - x, pts[1] - y) <= 0.1 ||
+          Math.hypot(pts[pts.length - 2] - x, pts[pts.length - 1] - y) <= 0.1
+        );
+      });
+
+    expect(hasEndpointNear(50, 20)).toBe(true);
+    expect(hasEndpointNear(30, 20)).toBe(true);
+    // Collinear continuation starts right at (50, 20) and reaches (90, 20) without a merge-sized gap
+    const continuation = creases.find(
+      (p) => Math.abs(p.points[1] - 20) < 0.1 && Math.abs(p.points[p.points.length - 1] - 20) < 0.1,
+    );
+    expect(continuation).toBeDefined();
+    const minX = Math.min(continuation!.points[0], continuation!.points[continuation!.points.length - 2]);
+    const maxX = Math.max(continuation!.points[0], continuation!.points[continuation!.points.length - 2]);
+    expect(minX).toBeCloseTo(50, 1);
+    expect(maxX).toBeCloseTo(90, 1);
+  });
+
+  it('merges a partially-covered closed loop cleanly across its seam without splitting into two arcs', () => {
+    // Closed square (10,10)-(50,10)-(50,50)-(10,50)-(10,10); seam is at (10,10)
+    // Cover ONLY the bottom edge (50,50)-(10,50) with a silhouette; the remaining 3 edges should stay ONE continuous path
+    const out = optimizeLineArtPaths(
+      [
+        { kind: 'silhouette', points: [10, 50, 50, 50] },
+        { kind: 'crease', points: [10, 10, 50, 10, 50, 50, 10, 50, 10, 10] },
+      ],
+      { mergeDistance: 1.0, minLength: 1 },
+    );
+
+    const creases = out.filter((p) => p.kind === 'crease');
+    expect(creases.length).toBe(1);
+    expect(creases[0].points.length).toBe(8); // 4 vertices: (10,50)->(10,10)->(50,10)->(50,50)
+  });
+
+  it('does not wrongly bridge close parallel strokes across small letters', () => {
+    const out = optimizeLineArtPaths(
+      [
+        { kind: 'crease', points: [10, 10, 10, 30] },
+        { kind: 'crease', points: [11.1, 10, 11.1, 30] },
+      ],
+      { mergeDistance: 0, minLength: 1 },
+    );
+    expect(out.length).toBe(2);
+  });
+});
+
+describe('extractLineArtBvh (3D HLR)', () => {
+  it('extracts complete continuous outlines for 3D extruded letter B with flipped winding on oblique panel', () => {
+    const shape = new THREE.Shape();
+    shape.moveTo(0, 0);
+    shape.lineTo(24, 0);
+    shape.absarc(24, 15, 15, -Math.PI / 2, Math.PI / 2, false);
+    shape.absarc(22, 45, 15, -Math.PI / 2, Math.PI / 2, false);
+    shape.lineTo(0, 60);
+    shape.closePath();
+    const h1 = new THREE.Path();
+    h1.moveTo(10, 9);
+    h1.lineTo(22, 9);
+    h1.absarc(22, 15, 6, -Math.PI / 2, Math.PI / 2, false);
+    h1.lineTo(10, 21);
+    h1.closePath();
+    const h2 = new THREE.Path();
+    h2.moveTo(10, 39);
+    h2.lineTo(21, 39);
+    h2.absarc(21, 45, 6, -Math.PI / 2, Math.PI / 2, false);
+    h2.lineTo(10, 51);
+    h2.closePath();
+    shape.holes.push(h1, h2);
+
+    const buildLetterScene = (flipEveryThird: boolean) => {
+      const root = new THREE.Group();
+      const mat = new THREE.MeshStandardMaterial();
+      const panel = new THREE.Mesh(new THREE.BoxGeometry(120, 90, 20), mat);
+      root.add(panel);
+
+      const letterGeo = new THREE.ExtrudeGeometry(shape, { depth: 3, bevelEnabled: false, curveSegments: 10 });
+      if (flipEveryThird) {
+        const pos = letterGeo.getAttribute('position');
+        const arr = pos.array as Float32Array;
+        for (let t = 0; t + 8 < arr.length; t += 9) {
+          if ((t / 9) % 3 === 0) {
+            for (let k = 0; k < 3; k++) {
+              const tmp = arr[t + 3 + k];
+              arr[t + 3 + k] = arr[t + 6 + k];
+              arr[t + 6 + k] = tmp;
+            }
+          }
+        }
+        pos.needsUpdate = true;
+      }
+      const letter = new THREE.Mesh(letterGeo, mat);
+      letter.position.set(-20, -30, 10);
+      root.add(letter);
+      root.updateMatrixWorld(true);
+      return root;
+    };
+
+    const cam = new THREE.PerspectiveCamera(35, 1, 1, 2000);
+    cam.position.set(140, 90, 320);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+    cam.updateProjectionMatrix();
+
+    const cleanOpt = optimizeLineArtPaths(extractLineArtBvh(buildLetterScene(false), cam, 500, 500), {
+      mergeDistance: 0.9,
+      minLength: 1.0,
+    });
+    const flippedOpt = optimizeLineArtPaths(extractLineArtBvh(buildLetterScene(true), cam, 500, 500), {
+      mergeDistance: 0.9,
+      minLength: 1.0,
+    });
+
+    const totalLen = (list: typeof cleanOpt) =>
+      list.reduce((sum, p) => {
+        for (let i = 2; i < p.points.length; i += 2) {
+          sum += Math.hypot(p.points[i] - p.points[i - 2], p.points[i + 1] - p.points[i - 1]);
+        }
+        return sum;
+      }, 0);
+
+    // Flipped-winding triangles must produce identical silhouette/crease coverage as clean winding
+    expect(flippedOpt.length).toBe(cleanOpt.length);
+    expect(totalLen(flippedOpt)).toBeCloseTo(totalLen(cleanOpt), 0);
+    expect(flippedOpt.some((p) => p.kind === 'silhouette')).toBe(true);
+    expect(flippedOpt.some((p) => p.kind === 'crease')).toBe(true);
+    // Panel outer silhouette stays a single closed loop (never deleted by Douglas-Peucker)
+    const closedLoops = flippedOpt.filter((p) => {
+      const pts = p.points;
+      return pts.length >= 8 && Math.hypot(pts[0] - pts[pts.length - 2], pts[1] - pts[pts.length - 1]) < 0.1;
+    });
+    expect(closedLoops.length).toBeGreaterThanOrEqual(1);
+    // Crease inner-hole and bevel arcs meet or tangentially merge into silhouettes without overshoot gaps
+    const creaseArcs = flippedOpt.filter((p) => p.kind === 'crease' && p.points.length >= 10);
+    expect(creaseArcs.length).toBeGreaterThanOrEqual(2);
+    const silPaths = flippedOpt.filter((p) => p.kind === 'silhouette');
+    const distToSeg = (x: number, y: number, ax: number, ay: number, bx: number, by: number) => {
+      const dx = bx - ax;
+      const dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+      return Math.hypot(x - (ax + dx * t), y - (ay + dy * t));
+    };
+    const minDistToSils = (x: number, y: number) => {
+      let m = Infinity;
+      for (const p of silPaths) {
+        for (let i = 0; i + 3 < p.points.length; i += 2) {
+          m = Math.min(m, distToSeg(x, y, p.points[i], p.points[i + 1], p.points[i + 2], p.points[i + 3]));
+        }
+      }
+      return m;
+    };
+    let exactTouchCount = 0;
+    for (const arc of creaseArcs) {
+      const d0 = minDistToSils(arc.points[0], arc.points[1]);
+      const d1 = minDistToSils(arc.points[arc.points.length - 2], arc.points[arc.points.length - 1]);
+      expect(d0).toBeLessThanOrEqual(0.95);
+      expect(d1).toBeLessThanOrEqual(0.95);
+      if (d0 < 0.05) exactTouchCount++;
+      if (d1 < 0.05) exactTouchCount++;
+    }
+    expect(exactTouchCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps coplanar flush shapes fully visible and supports orthographic cameras and clipping planes', () => {
+    const root = new THREE.Group();
+    const mat = new THREE.MeshStandardMaterial();
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(120, 80, 10), mat);
+    root.add(panel);
+
+    const rect = new THREE.Shape();
+    rect.moveTo(-20, -15);
+    rect.lineTo(20, -15);
+    rect.lineTo(20, 15);
+    rect.lineTo(-20, 15);
+    rect.closePath();
+    const flush = new THREE.Mesh(new THREE.ShapeGeometry(rect), mat);
+    // Exact z = 5 coplanar with panel front face!
+    flush.position.set(0, 0, 5);
+    root.add(flush);
+    root.updateMatrixWorld(true);
+
+    const cam = new THREE.OrthographicCamera(-100, 100, 100, -100, 1, 1000);
+    cam.position.set(80, 50, 150);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+    cam.updateProjectionMatrix();
+
+    const raw = extractLineArtBvh(root, cam, 400, 400);
+    const opt = optimizeLineArtPaths(raw, { mergeDistance: 0.9, minLength: 1.0 });
+    // Flush rectangle must remain a complete closed crease loop
+    const flushLoop = opt.find(
+      (p) =>
+        p.kind === 'crease' &&
+        p.points.length === 10 &&
+        Math.hypot(p.points[0] - p.points[8], p.points[1] - p.points[9]) < 0.1,
+    );
+    expect(flushLoop).toBeDefined();
+
+    // Clipping plane x <= 0 should slice the model cleanly and reduce total projected length
+    const clipped = extractLineArtBvh(root, cam, 400, 400, {}, [new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0)]);
+    const totalLen = (list: typeof raw) =>
+      list.reduce((sum, p) => {
+        for (let i = 2; i < p.points.length; i += 2) {
+          sum += Math.hypot(p.points[i] - p.points[i - 2], p.points[i + 1] - p.points[i - 1]);
+        }
+        return sum;
+      }, 0);
+    expect(totalLen(clipped)).toBeGreaterThan(0);
+    expect(totalLen(clipped)).toBeLessThan(totalLen(raw) * 0.8);
   });
 });
 

@@ -756,7 +756,8 @@ function currentLineArt(): LineArt | null {
   const art = viewer?.exportLineArt({ tangentEdges: illustration.tangentEdges });
   if (!art) return null;
   const merge = illustration.lineWidth * SIMPLIFY_FACTOR[illustration.simplify ?? 'auto'];
-  return optimizeLineArt(art, { mergeDistance: merge, minLength: Math.max(0.8, merge * 1.5, illustration.lineWidth * 0.6) });
+  const minLength = merge <= 0 ? Math.max(0.5, illustration.lineWidth * 0.4) : Math.max(0.6, merge * 1.1, illustration.lineWidth * 0.5);
+  return optimizeLineArt(art, { mergeDistance: merge, minLength });
 }
 
 function buildSvg(): string | null {

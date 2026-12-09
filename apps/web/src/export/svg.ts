@@ -19,8 +19,12 @@ export function lineArtToSvg(art: LineArt, lineWidth: number, title?: string): s
         groups.set(key, g);
       }
       const pts = p.points;
+      if (pts.length < 4) continue;
+      const closed = pts.length >= 8 && Math.hypot(pts[0] - pts[pts.length - 2], pts[1] - pts[pts.length - 1]) < 0.02;
+      const end = closed ? pts.length - 2 : pts.length;
       let d = `M${num(pts[0] + view.x)} ${num(pts[1] + view.y)}`;
-      for (let i = 2; i < pts.length; i += 2) d += `L${num(pts[i] + view.x)} ${num(pts[i + 1] + view.y)}`;
+      for (let i = 2; i < end; i += 2) d += `L${num(pts[i] + view.x)} ${num(pts[i + 1] + view.y)}`;
+      if (closed) d += 'Z';
       g.d.push(d);
     }
   }

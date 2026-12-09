@@ -101,9 +101,12 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string): Bl
       current = state;
     }
     const pts = p.points;
+    if (pts.length < 4) continue;
+    const closed = pts.length >= 8 && Math.hypot(pts[0] - pts[pts.length - 2], pts[1] - pts[pts.length - 1]) < 0.02;
+    const end = closed ? pts.length - 2 : pts.length;
     let d = `${X(pts[0] + v.x)} ${Y(pts[1] + v.y)} m`;
-    for (let i = 2; i < pts.length; i += 2) d += ` ${X(pts[i] + v.x)} ${Y(pts[i + 1] + v.y)} l`;
-    ops.push(`${d} S`);
+    for (let i = 2; i < end; i += 2) d += ` ${X(pts[i] + v.x)} ${Y(pts[i + 1] + v.y)} l`;
+    ops.push(closed ? `${d} s` : `${d} S`);
   }
   return writePdf(pw, ph, ops.join('\n'), title);
 }
