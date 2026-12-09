@@ -12,7 +12,7 @@ import { MeasureController, type SnapPoint } from './measure';
 import { QuickMeasure, type QuickCircleSource, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
 import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
-import { OUTLINE_LAYER, OutlinePass, type OutlineOptions } from './outline';
+import { OUTLINE_LAYER, OutlinePass, resolveIllustrationPreviewStyle, type OutlineOptions } from './outline';
 import { MaterialPreview } from './preview';
 import { ViewCube } from './viewcube';
 import {
@@ -224,8 +224,8 @@ function createModeMaterials(matcap: THREE.Texture): ModeMaterials {
     illusWhite: new THREE.MeshBasicMaterial({ color: PAPER, side: THREE.DoubleSide, ...offset }),
     illusShaded: new THREE.MeshMatcapMaterial({ matcap, side: THREE.DoubleSide, ...offset }),
     illusSelected: new THREE.MeshMatcapMaterial({ matcap, side: THREE.DoubleSide, ...offset }),
-    edgeInk: new THREE.LineBasicMaterial({ color: INK }),
-    tangentInk: new THREE.LineBasicMaterial({ color: INK, transparent: true, opacity: 0.55 }),
+    edgeInk: new THREE.LineBasicMaterial({ color: INK, transparent: true, opacity: 1, depthWrite: false }),
+    tangentInk: new THREE.LineBasicMaterial({ color: INK, transparent: true, opacity: 0.3, depthWrite: false }),
     tangentLine: new THREE.LineBasicMaterial({ transparent: true, opacity: 0.5 }),
     selected: new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.05, side: THREE.DoubleSide, ...offset }),
     wire: new THREE.MeshBasicMaterial({ wireframe: true }),
@@ -2484,12 +2484,12 @@ export class Viewer {
   // ───────────────────────── 内部：渲染循环、尺寸、拾取 ─────────────────────────
 
   /** 哪些显示模式要补画曲面轮廓线 */
-  private outlineOptions(): OutlineOptions | null {
+  private outlineOptions(dpr = this.renderer.getPixelRatio()): OutlineOptions | null {
     if (this.renderMode !== 'raster' || !this.model || this.isDrawingModel() || this.editMode) return null;
     switch (this.displayMode) {
       case 'illustration': {
-        const w = this.illustration.lineWidth * (this.auxViews.length > 0 ? 0.72 : 1);
-        return { width: w * 0.5, outerWidth: w * 0.9, color: INK, creases: w >= 1.6, creaseAngle: 35 };
+        const s = resolveIllustrationPreviewStyle(this.illustration.lineWidth, this.auxViews.length > 0, dpr);
+        return { width: s.innerWidth, outerWidth: s.outerWidth, color: INK, creases: s.creases, creaseAngle: 35 };
       }
       case 'hiddenLine':
         return { width: 0.5, outerWidth: 0.75, color: this.theme.lineOnBackground, creases: false, creaseAngle: 35 };
@@ -2500,9 +2500,19 @@ export class Viewer {
     }
   }
 
+  /** 按当前渲染器的像素密度同步说明书硬边/相切边的光学笔重 */
+  private syncIllustrationInk(dpr: number): void {
+    if (this.displayMode !== 'illustration' || this.renderMode !== 'raster') return;
+    const s = resolveIllustrationPreviewStyle(this.illustration.lineWidth, this.auxViews.length > 0, dpr);
+    this.mats.edgeInk.opacity = s.edgeOpacity;
+    this.mats.tangentInk.opacity = s.tangentOpacity;
+  }
+
   private renderFrame(): void {
+    const dpr = this.renderer.getPixelRatio();
+    this.syncIllustrationInk(dpr);
     this.renderer.render(this.scene, this.camera);
-    const options = this.outlineOptions();
+    const options = this.outlineOptions(dpr);
     if (options) (this.outline ??= new OutlinePass()).render(this.renderer, this.scene, this.camera, options);
   }
 
@@ -2696,8 +2706,10 @@ export class Viewer {
     // 头灯临时挂到这个视图的相机上，光照不跟着主视口变
     this.attachHeadlight(v.camera);
     try {
+      const dpr = r.getPixelRatio();
+      this.syncIllustrationInk(dpr);
       r.render(this.scene, v.camera);
-      const options = this.displayMode === 'shaded' || this.renderMode !== 'raster' ? null : this.outlineOptions();
+      const options = this.displayMode === 'shaded' || this.renderMode !== 'raster' ? null : this.outlineOptions(dpr);
       if (options) (v.outline ??= new OutlinePass()).render(r, this.scene, v.camera, options);
     } finally {
       this.attachHeadlight(this.camera);

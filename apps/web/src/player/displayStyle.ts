@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { OUTLINE_LAYER, OutlinePass, type OutlineOptions } from '../../../../packages/core/src/outline';
+import { OUTLINE_LAYER, OutlinePass, resolveIllustrationPreviewStyle, type OutlineOptions } from '../../../../packages/core/src/outline';
 import type { DisplayMode, IllustrationSettings } from '../../../../packages/core/src/types';
 
 const PAPER = '#ffffff';
@@ -58,7 +58,7 @@ export class PlayerDisplayController {
 
   private readonly edgeSurface = new THREE.LineBasicMaterial({ color: '#1c2230', transparent: true, opacity: 0.55 });
   private readonly edgeLine = new THREE.LineBasicMaterial({ color: '#2a3346' });
-  private readonly edgeInk = new THREE.LineBasicMaterial({ color: INK });
+  private readonly edgeInk = new THREE.LineBasicMaterial({ color: INK, transparent: true, opacity: 1, depthWrite: false });
   private readonly edgeXray = new THREE.LineBasicMaterial({ color: '#2a3346', transparent: true, opacity: 0.45, depthWrite: false });
   private readonly edgeSelected = new THREE.LineBasicMaterial({ color: ACCENT });
 
@@ -159,16 +159,21 @@ export class PlayerDisplayController {
   }
 
   render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera | THREE.OrthographicCamera): void {
+    const dpr = renderer.getPixelRatio();
+    if (this.mode === 'illustration') {
+      const s = resolveIllustrationPreviewStyle(this.illustration.lineWidth || 1.5, false, dpr);
+      this.edgeInk.opacity = s.edgeOpacity;
+    }
     renderer.render(scene, camera);
-    const opts = this.outlineOptions();
+    const opts = this.outlineOptions(dpr);
     if (opts) (this.outline ??= new OutlinePass()).render(renderer, scene, camera, opts);
   }
 
-  private outlineOptions(): OutlineOptions | null {
+  private outlineOptions(dpr: number): OutlineOptions | null {
     switch (this.mode) {
       case 'illustration': {
-        const w = this.illustration.lineWidth || 1.5;
-        return { width: w * 0.75, outerWidth: w * 1.4, color: INK, creases: true, creaseAngle: 35 };
+        const s = resolveIllustrationPreviewStyle(this.illustration.lineWidth || 1.5, false, dpr);
+        return { width: s.innerWidth, outerWidth: s.outerWidth, color: INK, creases: s.creases, creaseAngle: 35 };
       }
       case 'hiddenLine':
         return { width: 0.5, outerWidth: 0.75, color: this.theme === 'dark' ? '#d4d9e4' : '#2a3346', creases: false, creaseAngle: 35 };

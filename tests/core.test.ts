@@ -5,6 +5,7 @@ import { lineArtToSvg } from '../apps/web/src/export/svg';
 import { effectiveLineWidth, strokeStyle, strokeWidthMap } from '../apps/web/src/export/lineStyle';
 import { areaAndVolume } from '../packages/core/src/model';
 import { groupCode } from '../packages/core/src/parts';
+import { resolveIllustrationPreviewStyle, resolveOutlinePassConfig } from '../packages/core/src/outline';
 import { resolveViewportBackground } from '../packages/core/src/Viewer';
 
 describe('areaAndVolume', () => {
@@ -501,5 +502,61 @@ describe('resolveViewportBackground', () => {
         renderBgColor: '#20232a',
       }),
     ).toEqual({ kind: 'transparent' });
+  });
+});
+
+describe('illustration preview outline configuration', () => {
+  it('enables 2x supersampling on low/medium DPR and preserves distinct thin/medium/bold widths without clamping to 2px+', () => {
+    const thin = resolveIllustrationPreviewStyle(1.0, false, 1);
+    const medium = resolveIllustrationPreviewStyle(1.5, false, 1);
+    const bold = resolveIllustrationPreviewStyle(2.2, false, 1);
+
+    expect(thin.innerWidth).toBeLessThan(medium.innerWidth);
+    expect(medium.innerWidth).toBeLessThan(bold.innerWidth);
+    expect(thin.outerWidth).toBeLessThan(medium.outerWidth);
+    expect(medium.outerWidth).toBeLessThan(bold.outerWidth);
+    expect(thin.edgeOpacity).toBeLessThan(medium.edgeOpacity);
+    expect(medium.edgeOpacity).toBeLessThan(bold.edgeOpacity);
+    expect(thin.creases).toBe(false);
+    expect(medium.creases).toBe(false);
+    expect(bold.creases).toBe(true);
+
+    const cfgThin = resolveOutlinePassConfig(1280, 800, 1, { width: thin.innerWidth, outerWidth: thin.outerWidth });
+    const cfgMed = resolveOutlinePassConfig(1280, 800, 1, { width: medium.innerWidth, outerWidth: medium.outerWidth });
+    expect(cfgThin.supersample).toBe(2);
+    expect(cfgThin.samples).toBe(0);
+    expect(cfgThin.targetWidth).toBe(2560);
+    expect(cfgThin.targetHeight).toBe(1600);
+    // Thin inner width stays sub-pixel (< 1 CSS px = < 2 target texels at 2x SSAA) and strictly finer than Medium
+    expect(cfgThin.innerWidthPx).toBeLessThan(1.0);
+    expect(cfgThin.innerWidthPx).toBeLessThan(cfgMed.innerWidthPx);
+    expect(cfgThin.outerWidthPx).toBeLessThan(cfgMed.outerWidthPx);
+  });
+
+  it('uses 1x + 4x MSAA on 2x HiDPI screens or oversized targets while keeping matching CSS optical widths', () => {
+    const med1x = resolveIllustrationPreviewStyle(1.5, false, 1);
+    const med2x = resolveIllustrationPreviewStyle(1.5, false, 2);
+    const cfg1x = resolveOutlinePassConfig(1280, 800, 1, { width: med1x.innerWidth, outerWidth: med1x.outerWidth });
+    const cfg2x = resolveOutlinePassConfig(2560, 1600, 2, { width: med2x.innerWidth, outerWidth: med2x.outerWidth });
+
+    expect(cfg2x.supersample).toBe(1);
+    expect(cfg2x.samples).toBe(4);
+    expect(cfg2x.targetWidth).toBe(2560);
+    expect(cfg2x.innerWidthPx).toBeCloseTo(cfg1x.innerWidthPx, 5);
+    expect(cfg2x.outerWidthPx).toBeCloseTo(cfg1x.outerWidthPx, 5);
+
+    // Oversized 1x target gracefully falls back to 1x to stay within texture limits
+    const huge = resolveOutlinePassConfig(3000, 2000, 1, { width: med1x.innerWidth, outerWidth: med1x.outerWidth }, 4096);
+    expect(huge.supersample).toBe(1);
+    expect(huge.samples).toBe(4);
+  });
+
+  it('scales down quad-view illustration stroke widths and tangent opacity for dense multi-view layouts', () => {
+    const single = resolveIllustrationPreviewStyle(1.5, false, 1);
+    const quad = resolveIllustrationPreviewStyle(1.5, true, 1);
+    expect(quad.innerWidth).toBeLessThan(single.innerWidth);
+    expect(quad.outerWidth).toBeLessThan(single.outerWidth);
+    expect(quad.edgeOpacity).toBeLessThan(single.edgeOpacity);
+    expect(quad.tangentOpacity).toBeLessThan(single.tangentOpacity);
   });
 });
