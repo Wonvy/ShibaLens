@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { extractLineArtBvh, optimizeLineArt, optimizeLineArtPaths } from '../packages/core/src/lineart';
 import { lineArtToSvg } from '../apps/web/src/export/svg';
+import { effectiveLineWidth, strokeStyle, strokeWidthMap } from '../apps/web/src/export/lineStyle';
 import { areaAndVolume } from '../packages/core/src/model';
 import { groupCode } from '../packages/core/src/parts';
 import { resolveViewportBackground } from '../packages/core/src/Viewer';
@@ -154,6 +155,70 @@ describe('optimizeLineArt', () => {
       { mergeDistance: 0, minLength: 1 },
     );
     expect(out.length).toBe(2);
+  });
+
+  it('always deduplicates exact coincident and partially-split overlapping lines even when mergeDistance is 0', () => {
+    const out = optimizeLineArtPaths(
+      [
+        { kind: 'silhouette', points: [10, 20, 110, 20] },
+        // Reversed identical duplicate from adjacent CAD part
+        { kind: 'silhouette', points: [110, 20, 10, 20] },
+        // Differently-tessellated crease sitting right underneath silhouette
+        { kind: 'crease', points: [10, 20, 60, 20] },
+        { kind: 'crease', points: [60, 20, 110, 20] },
+        // Self-overlapping backtrack fold A -> B -> A
+        { kind: 'crease', points: [10, 50, 80, 50, 10, 50] },
+      ],
+      { mergeDistance: 0, minLength: 1 },
+    );
+
+    const sils = out.filter((p) => p.kind === 'silhouette');
+    const creases = out.filter((p) => p.kind === 'crease');
+    expect(sils.length).toBe(1);
+    expect(sils[0].points).toEqual([10, 20, 110, 20]);
+    // Coincident creases at y=20 are dropped; backtrack at y=50 collapses to single pass
+    expect(creases.length).toBe(1);
+    expect(creases[0].points).toEqual([10, 50, 80, 50]);
+  });
+
+  it('merges visually-overlapping strokes using per-kind strokeWidths and scales quad view SVG widths', () => {
+    const sw = strokeWidthMap(1.5); // silhouette=1.275, crease=0.75
+    // At distance 1.0px: two silhouettes (sum half-widths 1.275) visually overlap -> merge to 1;
+    // two creases (sum half-widths 0.75) stay cleanly separated -> keep 2!
+    const out = optimizeLineArtPaths(
+      [
+        { kind: 'silhouette', points: [10, 10, 90, 10] },
+        { kind: 'silhouette', points: [10, 11.0, 90, 11.0] },
+        { kind: 'crease', points: [10, 40, 90, 40] },
+        { kind: 'crease', points: [10, 41.0, 90, 41.0] },
+      ],
+      { mergeDistance: 0.6, minLength: 1, strokeWidths: sw, strokeMergeFactor: 0.95 },
+    );
+
+    expect(out.filter((p) => p.kind === 'silhouette').length).toBe(1);
+    expect(out.filter((p) => p.kind === 'crease').length).toBe(2);
+
+    // Single view vs quad view SVG stroke widths
+    const singleSvg = lineArtToSvg(
+      { width: 200, height: 200, views: [{ x: 0, y: 0, width: 200, height: 200, paths: out }] },
+      1.5,
+    );
+    const quadSvg = lineArtToSvg(
+      {
+        width: 400,
+        height: 400,
+        views: [
+          { x: 0, y: 0, width: 200, height: 200, paths: out },
+          { x: 200, y: 0, width: 200, height: 200, paths: out },
+        ],
+      },
+      1.5,
+    );
+    const silSingle = Number(singleSvg.match(/data-kind="silhouette"[^>]*stroke-width="([^"]+)"/)?.[1]);
+    const silQuad = Number(quadSvg.match(/data-kind="silhouette"[^>]*stroke-width="([^"]+)"/)?.[1]);
+    expect(silSingle).toBeCloseTo(strokeStyle('silhouette', effectiveLineWidth(1.5, 1)).width, 2);
+    expect(silQuad).toBeCloseTo(strokeStyle('silhouette', effectiveLineWidth(1.5, 2)).width, 2);
+    expect(silQuad).toBeLessThan(silSingle);
   });
 });
 

@@ -57,8 +57,10 @@ const MAX_SILHOUETTE_TRIS = 1_500_000;
 const MAX_BVH_TRIS = 800_000;
 /** 单次导出精确 BVH 射线的安全上限，避免极端网格卡顿 */
 const MAX_BVH_RAYS = 400_000;
-/** 重叠合并时判定「近似平行」的夹角阈值（25°） */
-const PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(25));
+/** 重叠合并时判定「近似平行」的夹角阈值（28°） */
+const PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(28));
+/** 始终生效的精确重合去重容差（CSS 像素）：即使「不合并」模式也确保完全重合的边只保留一条 */
+const EXACT_DEDUP_TOL = 0.12;
 /** 2D 屏幕网格分辨率（用于快速筛选可能遮挡射线的网格） */
 const OCCLUDER_GRID = 32;
 
@@ -611,14 +613,12 @@ function simplifyCollinear(points: number[], eps = 0.02): number[] {
  * - 自动闭合首尾重合的环
  */
 function chainSegments(pieces: number[][], snapTol = 0.08): number[][] {
-  const segs: number[][] = [];
-  for (const p of pieces) {
-    if (Math.hypot(p[2] - p[0], p[3] - p[1]) >= 1e-4) segs.push(p);
-  }
-  if (!segs.length) return [];
-
   const invCell = 1 / snapTol;
   const cellKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
+  const snapTol2 = snapTol * snapTol;
+
+  // 先去掉完全重合的重复原始线段（多零件装配体中相邻零件常共用同一条边），并同时建立端点索引
+  const segs: number[][] = [];
   // 每个端点编码为 segIdx * 2 + endBit（0 = 起点，1 = 终点）
   const ends = new Map<number, number[]>();
   const addEnd = (x: number, y: number, code: number) => {
@@ -627,16 +627,41 @@ function chainSegments(pieces: number[][], snapTol = 0.08): number[][] {
     if (list) list.push(code);
     else ends.set(k, [code]);
   };
-  for (let i = 0; i < segs.length; i++) {
-    const p = segs[i];
-    addEnd(p[0], p[1], i * 2);
-    addEnd(p[2], p[3], i * 2 + 1);
+  const isDuplicateSeg = (x0: number, y0: number, x1: number, y1: number): boolean => {
+    const cx = Math.floor(x0 * invCell);
+    const cy = Math.floor(y0 * invCell);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const list = ends.get(cellKey(cx + dx, cy + dy));
+        if (!list) continue;
+        for (let m = 0; m < list.length; m++) {
+          const code = list[m];
+          const s = segs[code >> 1];
+          const endBit = code & 1;
+          const ax = endBit === 0 ? s[0] : s[2];
+          const ay = endBit === 0 ? s[1] : s[3];
+          if ((ax - x0) * (ax - x0) + (ay - y0) * (ay - y0) > snapTol2) continue;
+          const bx = endBit === 0 ? s[2] : s[0];
+          const by = endBit === 0 ? s[3] : s[1];
+          if ((bx - x1) * (bx - x1) + (by - y1) * (by - y1) <= snapTol2) return true;
+        }
+      }
+    }
+    return false;
+  };
+  for (const p of pieces) {
+    if (Math.hypot(p[2] - p[0], p[3] - p[1]) < 1e-4) continue;
+    if (isDuplicateSeg(p[0], p[1], p[2], p[3])) continue;
+    const idx = segs.length;
+    segs.push(p);
+    addEnd(p[0], p[1], idx * 2);
+    addEnd(p[2], p[3], idx * 2 + 1);
   }
+  if (!segs.length) return [];
 
   const used = new Uint8Array(segs.length);
-  const snapTol2 = snapTol * snapTol;
 
-  /** 寻找离 (x, y) 不超过 snapTol 且切线最顺接的未使用线段 */
+  /** 寻找离 (x, y) 不超过 snapTol 且切线最顺接的未使用线段（禁止 180° 原路折返叠画） */
   const takeBest = (x: number, y: number, dirX: number, dirY: number): [number, number] | null => {
     const cx = Math.floor(x * invCell);
     const cy = Math.floor(y * invCell);
@@ -664,6 +689,8 @@ function chainSegments(pieces: number[][], snapTol = 0.08): number[][] {
           const nlen = Math.hypot(ndx, ndy);
           if (nlen < 1e-6) continue;
           const dot = (dirX * ndx + dirY * ndy) / nlen;
+          // 禁止近似 180° 原路折返，避免重合线段首尾折叠成来回描两遍的折线
+          if (dot < -0.985) continue;
           // 优先切线平顺（dot ∈ [-1, 1]），距离极近时微弱加分打破平局
           const score = dot - Math.sqrt(d2) * 0.25;
           if (score > bestScore) {
@@ -1491,10 +1518,14 @@ export function extractLineArtBvh(
 // ───────────────────────── 线稿优化 ─────────────────────────
 
 export interface LineArtOptimizeOptions {
-  /** 两条近似平行的线靠得比这个距离（CSS 像素）还近就算一条，后画的那条被剪掉；0 = 不合并 */
+  /** 两条近似平行的线靠得比这个距离（CSS 像素）还近就算一条，后画的那条被剪掉；0 = 仅去除完全重合的重复线 */
   mergeDistance: number;
   /** 比这个长度（CSS 像素）还短的孤立线段直接丢掉（导出后是一个个小圆点） */
   minLength: number;
+  /** 可选：各类线的实际描边宽度（CSS 像素），传入后自动按两线实际描边重叠半径合并成单线 */
+  strokeWidths?: Partial<Record<LineKind, number>>;
+  /** 可选：按描边宽度合并的倍率（默认在传了 strokeWidths 且 mergeDistance > 0 时为 1；0 = 仅精确去重） */
+  strokeMergeFactor?: number;
 }
 
 const KIND_PRIORITY: Record<LineKind, number> = { silhouette: 0, crease: 1, line: 2, tangent: 3 };
@@ -1723,6 +1754,7 @@ function joinPaths(paths: LineArtPath[], merge: number): LineArtPath[] {
             const nextDirX = -odx;
             const nextDirY = -ody;
             const dotTangents = dirX * nextDirX + dirY * nextDirY;
+            if (dotTangents < -0.985) continue;
 
             if (dist > tightTol) {
               // 较宽缝隙：要求两端切线及桥接方向三者顺滑对齐，避免跨平行笔画乱接
@@ -1841,77 +1873,132 @@ function joinPaths(paths: LineArtPath[], merge: number): LineArtPath[] {
  */
 export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptimizeOptions): LineArtPath[] {
   const merge = Math.max(0, options.mergeDistance);
-  const dpEps = merge <= 0 ? 0.05 : Math.min(0.18, Math.max(0.06, merge * 0.12));
+  const strokeWidths = options.strokeWidths;
+  const strokeFactor =
+    options.strokeMergeFactor !== undefined
+      ? Math.max(0, options.strokeMergeFactor)
+      : strokeWidths && merge > 0
+        ? 1
+        : 0;
+  const halfWidthOf = (kind: LineKind): number => ((strokeWidths?.[kind] ?? 0) * 0.5);
+  let maxStrokeWidth = 0;
+  if (strokeWidths) {
+    for (const w of Object.values(strokeWidths)) {
+      if (w && w > maxStrokeWidth) maxStrokeWidth = w;
+    }
+  }
+  const maxRadius = Math.max(EXACT_DEDUP_TOL, merge, maxStrokeWidth * strokeFactor);
+  const mergingNear = merge > 0 || strokeFactor > 0;
+  const dpEps = !mergingNear ? 0.05 : Math.min(0.18, Math.max(0.06, maxRadius * 0.12));
 
-  // 已保留线段存入空间哈希，每条存 7 个数：ax, ay, bx, by, ux, uy, len
-  const bucket = Math.max(merge * 3, 4);
+  // 已保留线段存入空间哈希，每条存 8 个数：ax, ay, bx, by, ux, uy, len, halfWidth
+  const bucket = Math.max(maxRadius * 3, 4);
   const hash = new Map<number, number[]>();
   const hashKey = (cx: number, cy: number) => (cx + 1048576) * 2097152 + (cy + 1048576);
-  const addStoredSegment = (ax: number, ay: number, bx: number, by: number) => {
+  const addStoredSegment = (ax: number, ay: number, bx: number, by: number, halfW: number) => {
     const dx = bx - ax;
     const dy = by - ay;
     const len = Math.hypot(dx, dy);
     if (len < 1e-4) return;
     const ux = dx / len;
     const uy = dy / len;
-    const x0 = Math.floor((Math.min(ax, bx) - merge) / bucket);
-    const x1 = Math.floor((Math.max(ax, bx) + merge) / bucket);
-    const y0 = Math.floor((Math.min(ay, by) - merge) / bucket);
-    const y1 = Math.floor((Math.max(ay, by) + merge) / bucket);
+    const x0 = Math.floor((Math.min(ax, bx) - maxRadius) / bucket);
+    const x1 = Math.floor((Math.max(ax, bx) + maxRadius) / bucket);
+    const y0 = Math.floor((Math.min(ay, by) - maxRadius) / bucket);
+    const y1 = Math.floor((Math.max(ay, by) + maxRadius) / bucket);
     for (let cy = y0; cy <= y1; cy++) {
       for (let cx = x0; cx <= x1; cx++) {
         const k = hashKey(cx, cy);
         let list = hash.get(k);
         if (!list) hash.set(k, (list = []));
-        list.push(ax, ay, bx, by, ux, uy, len);
+        list.push(ax, ay, bx, by, ux, uy, len, halfW);
       }
     }
   };
 
   const endTol = 1e-3;
-  const isCovered = (x: number, y: number, dirX: number, dirY: number): boolean => {
-    if (merge <= 0) return false;
+  // 当前折线已扫描通过的自身线段，每条 9 个数：ax, ay, bx, by, ux, uy, len, arcStart, arcEnd
+  const selfSegs: number[] = [];
+
+  const isCovered = (
+    x: number,
+    y: number,
+    dirX: number,
+    dirY: number,
+    candHalfW: number,
+    sampleArc: number,
+    totalArc: number,
+    isClosed: boolean,
+  ): boolean => {
+    // 1. 检查已保留的其他折线（按实际描边重叠半径或固定 merge 距离，且始终执行精确重合去重）
     const list = hash.get(hashKey(Math.floor(x / bucket), Math.floor(y / bucket)));
-    if (!list) return false;
-    for (let i = 0; i < list.length; i += 7) {
-      const ux = list[i + 4];
-      const uy = list[i + 5];
-      // 必须近似平行才算重叠；垂直/斜交转角与路口绝不互吃
-      if (Math.abs(dirX * ux + dirY * uy) < PARALLEL_COS) continue;
-      const ax = list[i];
-      const ay = list[i + 1];
-      const len = list[i + 6];
-      const rx = x - ax;
-      const ry = y - ay;
-      // 投影必须落在已有线段内部（不向端点外扩张 merge 半径），轮廓接折边处零缺口
-      const s = rx * ux + ry * uy;
-      if (s < -endTol || s > len + endTol) continue;
-      const perp = Math.abs(rx * uy - ry * ux);
-      if (perp <= merge) return true;
+    if (list) {
+      for (let i = 0; i < list.length; i += 8) {
+        const ux = list[i + 4];
+        const uy = list[i + 5];
+        // 必须近似平行才算重叠；垂直/斜交转角与路口绝不互吃
+        if (Math.abs(dirX * ux + dirY * uy) < PARALLEL_COS) continue;
+        const ax = list[i];
+        const ay = list[i + 1];
+        const len = list[i + 6];
+        const rx = x - ax;
+        const ry = y - ay;
+        // 投影必须落在已有线段内部（不向端点外扩张 merge 半径），轮廓接折边处零缺口
+        const s = rx * ux + ry * uy;
+        if (s < -endTol || s > len + endTol) continue;
+        const existHalfW = list[i + 7];
+        const strokeLimit = strokeFactor > 0 ? (existHalfW + candHalfW) * strokeFactor : 0;
+        const limit = Math.max(EXACT_DEDUP_TOL, merge, strokeLimit);
+        const perp = Math.abs(rx * uy - ry * ux);
+        if (perp <= limit) return true;
+      }
+    }
+
+    // 2. 检查同一条折线自身较早经过的线段（消除薄管/薄板 U 形回折与原路折返的自我重叠）
+    if (selfSegs.length > 0) {
+      const selfLimit = Math.max(EXACT_DEDUP_TOL, merge, strokeFactor > 0 ? candHalfW * 2 * strokeFactor : 0);
+      const selfGuard = Math.max(selfLimit * 2.5, 1.5);
+      for (let i = 0; i < selfSegs.length; i += 9) {
+        // 只与当前位置之前已经过并保留的自身线段比较，保证二分精化与扫描期状态完全一致
+        if (selfSegs[i + 8] > sampleArc + 1e-4) break;
+        const ux = selfSegs[i + 4];
+        const uy = selfSegs[i + 5];
+        const dot = dirX * ux + dirY * uy;
+        if (Math.abs(dot) < PARALLEL_COS) continue;
+        const ax = selfSegs[i];
+        const ay = selfSegs[i + 1];
+        const len = selfSegs[i + 6];
+        const rx = x - ax;
+        const ry = y - ay;
+        const s = rx * ux + ry * uy;
+        if (s < -endTol || s > len + endTol) continue;
+        const perp = Math.abs(rx * uy - ry * ux);
+        // 严格 180° 原路折返：哪怕紧邻折返点也必定是重复叠画
+        if (dot < -0.99 && perp <= EXACT_DEDUP_TOL) return true;
+        if (perp <= selfLimit) {
+          const footArc = selfSegs[i + 7] + Math.max(0, Math.min(len, s));
+          const rawDiff = Math.abs(sampleArc - footArc);
+          const arcDist = isClosed ? Math.min(rawDiff, totalArc - rawDiff) : rawDiff;
+          if (arcDist > selfGuard) return true;
+        }
+      }
     }
     return false;
   };
 
-  const order = joinPaths(paths, merge)
+  const order = joinPaths(paths, mergingNear ? maxRadius : 0)
     .map((p) => ({ p, len: polylineLength(p.points) }))
     .sort((a, b) => KIND_PRIORITY[a.p.kind] - KIND_PRIORITY[b.p.kind] || b.len - a.len);
 
   const out: LineArtPath[] = [];
-  const sampleStep = merge > 0 ? Math.min(0.4, Math.max(0.15, merge * 0.25)) : 1;
+  const sampleStep = mergingNear ? Math.min(0.4, Math.max(0.15, maxRadius * 0.25)) : 0.5;
 
-  for (const { p } of order) {
+  for (const { p, len: totalArc } of order) {
     const pts = p.points;
     if (pts.length < 4) continue;
-
-    if (merge <= 0) {
-      if (polylineLength(pts) < options.minLength) continue;
-      const simple = douglasPeucker(pts, dpEps);
-      if (simple.length < 4) continue;
-      out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
-      continue;
-    }
-
+    const candHalfW = halfWidthOf(p.kind);
     const closed = isClosedPoints(pts, 0.08);
+    selfSegs.length = 0;
 
     // 逐段采样并保留每段真实方向；只有确实出现覆盖时才做精确裁剪，未受覆盖的路径原样保留全部顶点
     interface SampleMeta {
@@ -1924,11 +2011,14 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       ux: number;
       uy: number;
       t: number;
+      arcStart: number;
+      segLen: number;
       hidden: boolean;
     }
     const samples: SampleMeta[] = [];
     let anyHidden = false;
     let allHidden = true;
+    let curArc = 0;
 
     for (let i = 0; i + 3 < pts.length; i += 2) {
       const ax = pts[i];
@@ -1940,25 +2030,33 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       const ux = (bx - ax) / segLen;
       const uy = (by - ay) / segLen;
       const n = Math.max(1, Math.ceil(segLen / sampleStep));
+      let segHasVisible = false;
       for (let j = 0; j <= n; j++) {
         // 避免在拐角处合并前后两段不同方向的采样点：始终分别测试首尾点，确保方向准确
         const t = j / n;
         const x = ax + (bx - ax) * t;
         const y = ay + (by - ay) * t;
-        const h = isCovered(x, y, ux, uy);
+        const h = isCovered(x, y, ux, uy, candHalfW, curArc + t * segLen, totalArc, closed);
         if (h) anyHidden = true;
-        else allHidden = false;
-        samples.push({ x, y, ax, ay, bx, by, ux, uy, t, hidden: h });
+        else {
+          allHidden = false;
+          segHasVisible = true;
+        }
+        samples.push({ x, y, ax, ay, bx, by, ux, uy, t, arcStart: curArc, segLen, hidden: h });
       }
+      if (segHasVisible) {
+        selfSegs.push(ax, ay, bx, by, ux, uy, segLen, curArc, curArc + segLen);
+      }
+      curArc += segLen;
     }
 
     if (allHidden || samples.length < 2) continue;
 
     if (!anyHidden) {
-      if (polylineLength(pts) < options.minLength) continue;
+      if (totalArc < options.minLength) continue;
       const simple = douglasPeucker(pts, dpEps);
       if (simple.length < 4) continue;
-      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
+      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3], candHalfW);
       out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
       continue;
     }
@@ -1970,10 +2068,10 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       }
       let tv = visSample.t;
       let th = hidSample.t;
-      const { ax, ay, bx, by, ux, uy } = visSample;
+      const { ax, ay, bx, by, ux, uy, arcStart, segLen } = visSample;
       for (let iter = 0; iter < 5; iter++) {
         const tm = (tv + th) * 0.5;
-        if (isCovered(ax + (bx - ax) * tm, ay + (by - ay) * tm, ux, uy)) th = tm;
+        if (isCovered(ax + (bx - ax) * tm, ay + (by - ay) * tm, ux, uy, candHalfW, arcStart + tm * segLen, totalArc, closed)) th = tm;
         else tv = tm;
       }
       const tMid = (tv + th) * 0.5;
@@ -2023,6 +2121,7 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       runs[0] = { points: mergedPts, startTrimmed: last.startTrimmed, endTrimmed: first.endTrimmed };
     }
 
+    const sliverLimit = mergingNear ? Math.max(options.minLength, maxRadius * 1.4) : Math.min(0.25, options.minLength);
     for (const r of runs) {
       if (r.points.length < 4) continue;
       const len = polylineLength(r.points);
@@ -2030,14 +2129,14 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         if (len < options.minLength) continue;
       } else if (r.startTrimmed && r.endTrimmed) {
         // 两端都被平行线盖住的极短残留段只是重线毛刺，直接丢弃，避免平行线变成断断续续的小短点
-        if (len < Math.max(options.minLength, merge * 1.4)) continue;
+        if (len < sliverLimit) continue;
       } else {
         // 一端接在覆盖线、一端向外延伸的合法续接段保留（仅过滤极微浮点噪声）
         if (len < Math.min(0.25, options.minLength)) continue;
       }
       const simple = douglasPeucker(r.points, dpEps);
       if (simple.length < 4) continue;
-      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3]);
+      for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3], candHalfW);
       out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
     }
   }

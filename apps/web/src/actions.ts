@@ -11,6 +11,7 @@ import { imageToPdf, lineArtToPdf } from './export/pdf';
 import { buildStaticPage, PLAYER_URL } from './export/page';
 import type { PlayerBookmark, PlayerFeatures } from './player/types';
 import { lineArtToSvg } from './export/svg';
+import { effectiveLineWidth, strokeWidthMap } from './export/lineStyle';
 import { formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
 import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/scan';
@@ -747,17 +748,25 @@ export function copyImage(): void {
   );
 }
 
-/** 线稿简化程度 → 合并距离（CSS 像素）。「自动」按线宽：比线宽还近的两条线看起来本来就是一条 */
-const SIMPLIFY_FACTOR = { off: 0, auto: 0.6, more: 1.4, max: 3 } as const;
+/** 线稿简化程度 → 视觉描边重叠合并倍率。「自动」按两条线的实际描边宽度合并：凡是视觉上糊在一起的重合线只留一条 */
+const SIMPLIFY_STROKE_FACTOR = { off: 0, auto: 0.95, more: 1.7, max: 3.2 } as const;
 
 /** 取当前视图的线稿，并按设置合并重叠的线、去掉碎点 */
 function currentLineArt(): LineArt | null {
   const { illustration } = getState();
   const art = viewer?.exportLineArt({ tangentEdges: illustration.tangentEdges });
   if (!art) return null;
-  const merge = illustration.lineWidth * SIMPLIFY_FACTOR[illustration.simplify ?? 'auto'];
-  const minLength = merge <= 0 ? Math.max(0.5, illustration.lineWidth * 0.4) : Math.max(0.6, merge * 1.1, illustration.lineWidth * 0.5);
-  return optimizeLineArt(art, { mergeDistance: merge, minLength });
+  const lw = effectiveLineWidth(illustration.lineWidth, art.views.length);
+  const factor = SIMPLIFY_STROKE_FACTOR[illustration.simplify ?? 'auto'];
+  const strokeWidths = strokeWidthMap(lw);
+  const merge = factor > 0 ? lw * factor * 0.45 : 0;
+  const minLength = factor <= 0 ? Math.max(0.45, lw * 0.35) : Math.max(0.6, strokeWidths.crease * factor * 1.1, lw * 0.45);
+  return optimizeLineArt(art, {
+    mergeDistance: merge,
+    minLength,
+    strokeWidths,
+    strokeMergeFactor: factor,
+  });
 }
 
 function buildSvg(): string | null {

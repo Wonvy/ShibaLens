@@ -5,7 +5,7 @@
  */
 import { zlibSync } from 'fflate';
 import type { LineArt } from '@shibalens/core';
-import { DRAW_ORDER, INK, strokeStyle } from './lineStyle';
+import { DRAW_ORDER, effectiveLineWidth, INK, strokeStyle } from './lineStyle';
 
 const A4 = { long: 841.89, short: 595.28 };
 const MARGIN = 36;
@@ -82,6 +82,7 @@ function writePdf(pw: number, ph: number, content: string, title: string, image?
 
 /** 矢量线稿 PDF */
 export function lineArtToPdf(art: LineArt, lineWidth: number, title: string): Blob {
+  const lw = effectiveLineWidth(lineWidth, art.views.length);
   const { pw, ph, scale, ox, oy } = pageFor(art.width, art.height);
   const X = (x: number) => n2(ox + x * scale);
   const Y = (y: number) => n2(ph - (oy + y * scale));
@@ -91,7 +92,7 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string): Bl
   );
   let current = '';
   for (const { p, v } of byKind) {
-    const s = strokeStyle(p.kind, lineWidth);
+    const s = strokeStyle(p.kind, lw);
     // PDF 1.4 的透明度要额外资源，这里用「混白」的颜色代替半透明（打印效果一样）
     const color = p.color ?? INK;
     const rgb = s.opacity < 1 ? mixWithWhite(color, s.opacity) : hexToRgb(color);

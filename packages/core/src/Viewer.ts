@@ -2488,8 +2488,8 @@ export class Viewer {
     if (this.renderMode !== 'raster' || !this.model || this.isDrawingModel() || this.editMode) return null;
     switch (this.displayMode) {
       case 'illustration': {
-        const w = this.illustration.lineWidth;
-        return { width: w * 0.75, outerWidth: w * 1.4, color: INK, creases: true, creaseAngle: 35 };
+        const w = this.illustration.lineWidth * (this.auxViews.length > 0 ? 0.72 : 1);
+        return { width: w * 0.5, outerWidth: w * 0.9, color: INK, creases: w >= 1.6, creaseAngle: 35 };
       }
       case 'hiddenLine':
         return { width: 0.5, outerWidth: 0.75, color: this.theme.lineOnBackground, creases: false, creaseAngle: 35 };
