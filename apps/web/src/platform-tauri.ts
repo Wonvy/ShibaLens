@@ -20,6 +20,7 @@ import {
 import { documentDir, homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { readDir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -306,5 +307,42 @@ export function createTauriPlatform(): Platform {
     revealInFolder(path) {
       return invoke<void>('reveal_in_folder', { path });
     },
+
+    writeLogs(lines) {
+      return invoke<void>('log_write', { lines });
+    },
+
+    logDir() {
+      return invoke<string>('log_dir').catch(() => null);
+    },
+
+    windowControls: (() => {
+      const win = getCurrentWindow();
+      return {
+        startDragging: () => win.startDragging(),
+        minimize: () => win.minimize(),
+        toggleMaximize: () => win.toggleMaximize(),
+        close: () => win.close(),
+        isMaximized: () => win.isMaximized(),
+        onMaximizedChange(cb) {
+          let disposed = false;
+          let last: boolean | null = null;
+          const sync = () => {
+            void win.isMaximized().then((m) => {
+              if (!disposed && m !== last) {
+                last = m;
+                cb(m);
+              }
+            });
+          };
+          sync();
+          const unlistenPromise = win.onResized(sync);
+          return () => {
+            disposed = true;
+            void unlistenPromise.then((u) => u());
+          };
+        },
+      };
+    })(),
   };
 }

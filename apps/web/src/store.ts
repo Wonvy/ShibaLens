@@ -47,6 +47,8 @@ import type {
   RectArrayOptions,
 } from './cad/types';
 
+export type SettingsTab = 'general' | 'navigation' | 'shortcuts' | 'thumbnails' | 'logs' | 'about';
+
 export interface Toast {
   id: number;
   kind: 'info' | 'success' | 'warn' | 'error';
@@ -223,6 +225,7 @@ export interface AppState {
 
   // 其他界面状态
   settingsOpen: boolean;
+  settingsTab: SettingsTab;
   shareOpen: boolean;
   exportPageOpen: boolean;
   toasts: Toast[];
@@ -399,6 +402,7 @@ export const useStore = create<AppState>()(() => ({
   libraryScanning: {},
 
   settingsOpen: false,
+  settingsTab: 'general',
   shareOpen: false,
   exportPageOpen: false,
   toasts: [],

@@ -70,8 +70,10 @@ export class LoadError extends Error {
   constructor(
     readonly code: LoadErrorCode,
     readonly detail = '',
+    options?: { cause?: unknown; stack?: string },
   ) {
-    super(detail ? `${code}: ${detail}` : code);
+    super(detail ? `${code}: ${detail}` : code, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'LoadError';
+    if (options?.stack) this.stack = options.stack;
   }
 }

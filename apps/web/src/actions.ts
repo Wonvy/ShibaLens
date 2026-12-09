@@ -4,7 +4,7 @@
  */
 import { DEFAULT_CLIP, optimizeLineArt, Viewer, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
-import { getPlatform, type ShareInfo } from '@shibalens/platform';
+import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPdf } from './export/bom';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
@@ -26,6 +26,7 @@ let viewCube: ViewCube | null = null;
 let currentLoad: AbortController | null = null;
 /** 当前模型的来源（共享时用） */
 let currentSource: { files?: File[]; url?: string; sharedPath?: string } = {};
+const loadLog = createLogger('loader');
 
 // ───────────────────────── 撤销 / 重做历史栈 ─────────────────────────
 
@@ -245,31 +246,64 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
   currentLoad = controller;
   setState({ loading: { fileName, stage: 'reading' } });
   const started = performance.now();
+  let lastStage: string = 'reading';
+  const totalBytes = sourceFiles?.reduce((sum, f) => sum + f.size, 0);
+  loadLog.info(`Loading started: ${fileName}`, {
+    files: sourceFiles?.length ?? (sourceUrl ? 1 : 0),
+    bytes: totalBytes,
+    url: sourceUrl,
+    quality: getState().quality,
+  });
   try {
     const result = await load({
       signal: controller.signal,
       quality: getState().quality,
       onProgress: (p) => {
+        if (p.stage !== lastStage) {
+          lastStage = p.stage;
+          loadLog.debug(`Loading stage: ${fileName} -> ${p.stage}`, p.ratio !== undefined ? { ratio: p.ratio } : undefined);
+        }
         if (currentLoad === controller) setState({ loading: { fileName, stage: p.stage, ratio: p.ratio } });
       },
     });
     if (controller.signal.aborted || !viewer) return;
     if (getState().cadEditMode) await exitCadEditMode(false);
     viewer.setModel(result.root, { name: result.name, format: result.formatLabel, unit: result.unit, upAxis: result.upAxis, solid: result.solid, drawing: result.drawing });
-    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    const elapsedMs = Math.round(performance.now() - started);
+    const seconds = (elapsedMs / 1000).toFixed(1);
+    loadLog.info(`Loaded: ${result.name}`, {
+      format: result.format,
+      unit: result.unit,
+      drawing: !!result.drawing,
+      elapsedMs,
+      warnings: result.warnings.length,
+    });
+    for (const w of result.warnings) {
+      loadLog.warn(`Load warning (${result.name}): ${w.key}`, w.params);
+    }
     toast('success', 'toast.loaded', { name: result.name, time: seconds });
     for (const w of result.warnings) toast('warn', w.key as never, w.params, 8000);
     document.title = `${result.name} · ShibaLens`;
     if (sourceFiles) void rememberRecent(sourceFiles, result.name, result.formatLabel);
     currentSource = sourceFiles ? { files: sourceFiles } : sourceUrl ? { url: sourceUrl } : {};
   } catch (err) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      loadLog.info(`Loading aborted: ${fileName}`);
+      return;
+    }
     const e = err instanceof LoadError ? err : new LoadError('parse', err instanceof Error ? err.message : String(err));
     if (e.code !== 'aborted') {
+      loadLog.error(`Loading failed (${e.code}): ${fileName}`, {
+        error: err instanceof Error ? err : e,
+        stage: lastStage,
+        elapsedMs: Math.round(performance.now() - started),
+      });
       const key = ({ unsupported: 'error.unsupported', parse: 'error.parse', empty: 'error.empty', network: 'error.network' } as const)[e.code];
-      toast('error', key, { detail: e.detail || fileName });
+      toast('error', key, { detail: e.detail || fileName }, 8000, {
+        key: 'logs.view',
+        run: () => setState({ settingsOpen: true, settingsTab: 'logs' }),
+      });
     }
-    console.error(err);
   } finally {
     if (currentLoad === controller) {
       currentLoad = null;

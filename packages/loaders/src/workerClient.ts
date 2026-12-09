@@ -4,7 +4,7 @@ import { LoadError, type LoadOptions, type LoadProgress } from './types';
 export type WorkerMessage =
   | { type: 'progress'; progress: LoadProgress }
   | { type: 'result'; doc: ModelDoc }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; stack?: string };
 
 /**
  * 每次加载新建一个 Worker，用完就销毁：WASM 的内存只增不减，
@@ -41,7 +41,7 @@ export function runWorker(
         resolve(msg.doc);
       } else {
         cleanup();
-        reject(new LoadError('parse', msg.message));
+        reject(new LoadError('parse', msg.message, { stack: msg.stack }));
       }
     };
     worker.onerror = (e) => {

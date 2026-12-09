@@ -1,5 +1,7 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import type { StandardView } from '@shibalens/core';
+import { getPlatform } from '@shibalens/platform';
 import {
   cadExportPureMachiningDxf,
   cadExportSvg,
@@ -84,6 +86,24 @@ export function TopBar() {
   /** 二维图纸（DXF / DWG）：只留和图纸有关的按钮 */
   const drawing = !!model?.flat;
   const ThemeIcon = THEME_ICONS[themePref];
+  const winControls = getPlatform().windowControls;
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!winControls) return;
+    return winControls.onMaximizedChange(setMaximized);
+  }, [winControls]);
+
+  const handleTitlebarMouseDown = (e: MouseEvent) => {
+    if (!winControls || e.buttons !== 1) return;
+    if ((e.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"], [role="menu"]')) return;
+    e.preventDefault();
+    if (e.detail === 2) {
+      void winControls.toggleMaximize();
+    } else {
+      void winControls.startDragging();
+    }
+  };
 
   const brandBody = (
     <>
@@ -96,7 +116,9 @@ export function TopBar() {
   );
 
   return (
-    <header className="topbar">
+    <>
+      {winControls && <div className="window-drag-strip" onMouseDown={handleTitlebarMouseDown} />}
+      <header className="topbar">
       {model ? (
         <button
           type="button"
@@ -108,7 +130,9 @@ export function TopBar() {
           {brandBody}
         </button>
       ) : (
-        <div className="panel topbar-group brand">{brandBody}</div>
+        <div className="panel topbar-group brand" onMouseDown={handleTitlebarMouseDown}>
+          {brandBody}
+        </div>
       )}
 
       <div className="panel topbar-group">
@@ -535,8 +559,43 @@ export function TopBar() {
         <IconButton label={t('toolbar.settings')} onClick={() => setState({ settingsOpen: true })}>
           <Settings size={18} />
         </IconButton>
+        {winControls && (
+          <>
+            <div className="divider-v" />
+            <div className="window-controls">
+              <button
+                type="button"
+                className="win-btn"
+                onClick={() => void winControls.minimize()}
+                title={t('window.minimize')}
+                aria-label={t('window.minimize')}
+              >
+                <Minus size={15} />
+              </button>
+              <button
+                type="button"
+                className="win-btn"
+                onClick={() => void winControls.toggleMaximize()}
+                title={t(maximized ? 'window.restore' : 'window.maximize')}
+                aria-label={t(maximized ? 'window.restore' : 'window.maximize')}
+              >
+                {maximized ? <Copy size={13} /> : <Square size={13} />}
+              </button>
+              <button
+                type="button"
+                className="win-btn win-close"
+                onClick={() => void winControls.close()}
+                title={t('window.close')}
+                aria-label={t('window.close')}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </>
+        )}
       </div>
-    </header>
+      </header>
+    </>
   );
 }
 

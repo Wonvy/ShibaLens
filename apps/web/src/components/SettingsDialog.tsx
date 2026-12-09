@@ -10,12 +10,13 @@ import {
   Palette,
   Shapes,
   SlidersHorizontal,
+  Terminal,
   Trash,
   Upload,
   X,
 } from 'lucide-react';
 import type { MeshQuality } from '@shibalens/loaders';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   checkForUpdates,
@@ -33,19 +34,19 @@ import {
 } from '../actions';
 import { listLanguages, type MessageKey } from '../i18n';
 import { keyLabel, NAV_PRESETS, navPreset, type ViewCommand } from '../navigation';
-import { setState, useStore, useT } from '../store';
+import { setState, useStore, useT, type SettingsTab } from '../store';
 import { THEME_PREFS } from '../theme';
+import { LogsTab } from './LogsTab';
 import { ThumbnailsTab } from './ThumbnailsTab';
 import { THEME_ICONS } from './TopBar';
 import { cls, IconButton, Segmented, Toggle } from './ui';
-
-type SettingsTab = 'general' | 'navigation' | 'shortcuts' | 'thumbnails' | 'about';
 
 const SETTINGS_TABS: { id: SettingsTab; icon: typeof SlidersHorizontal; key: MessageKey }[] = [
   { id: 'general', icon: SlidersHorizontal, key: 'settings.tabGeneral' },
   { id: 'navigation', icon: Mouse, key: 'settings.tabNavigation' },
   { id: 'shortcuts', icon: Keyboard, key: 'settings.tabShortcuts' },
   { id: 'thumbnails', icon: Image, key: 'settings.tabThumbnails' },
+  { id: 'logs', icon: Terminal, key: 'settings.tabLogs' },
   { id: 'about', icon: Info, key: 'settings.tabAbout' },
 ];
 
@@ -102,7 +103,8 @@ export function SettingsDialog() {
   const invertWheel = useStore((s) => s.invertWheel);
   const autoUpdate = useStore((s) => s.autoUpdate);
   const preset = navPreset(navId);
-  const [tab, setTab] = useState<SettingsTab>('general');
+  const tab = useStore((s) => s.settingsTab);
+  const setTab = (next: SettingsTab) => setState({ settingsTab: next });
   const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -341,6 +343,8 @@ export function SettingsDialog() {
           )}
 
           {tab === 'thumbnails' && <ThumbnailsTab />}
+
+          {tab === 'logs' && <LogsTab />}
 
           {tab === 'about' && (
             <section>

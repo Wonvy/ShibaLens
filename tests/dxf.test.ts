@@ -623,4 +623,39 @@ describe('QuickMeasure arcs, polyline bulges, angles, and segments', () => {
       (globalThis as { document?: unknown }).document = origDoc;
     }
   });
+
+  it('builds TextAtlasBuilder glyph meshes on first page without pageIdx=-1 crash', async () => {
+    const origDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          font: '',
+          textBaseline: '',
+          fillStyle: '',
+          measureText: (s: string) => ({ width: s.length * 32 }),
+          fillText: () => {},
+        }),
+      }),
+    };
+    try {
+      const dxf = dxfWrap({
+        entities:
+          '0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n' +
+          '0\nTEXT\n8\n0\n10\n10\n20\n10\n40\n5\n1\n拍照机 1208\n',
+      });
+      const doc = dxfToDoc(dxf, 'text_atlas.dxf');
+      const obj = await buildObject(doc);
+      const textMeshes: THREE.Mesh[] = [];
+      obj.traverse((child) => {
+        if (child instanceof THREE.Mesh && child.userData.slAnnotation) textMeshes.push(child);
+      });
+      expect(textMeshes.length).toBe(1);
+      const mat = textMeshes[0].material as THREE.MeshBasicMaterial;
+      expect(mat.map).toBeInstanceOf(THREE.CanvasTexture);
+    } finally {
+      (globalThis as { document?: unknown }).document = origDoc;
+    }
+  });
 });

@@ -80,6 +80,7 @@ export class TextAtlasBuilder {
     let pageIdx = this.pages.length - 1;
     let page = pageIdx >= 0 ? this.pages[pageIdx] : this.createPage();
     if (!page) return null;
+    pageIdx = this.pages.length - 1;
 
     page.ctx.font = `${TEXT_PX}px ${TEXT_FONT}`;
     const adv = Math.max(1, page.ctx.measureText(ch).width);
@@ -234,6 +235,7 @@ export class TextAtlasBuilder {
     for (const b of buckets.values()) {
       if (!b.positions.length) continue;
       const page = this.pages[b.pageIdx];
+      if (!page) continue;
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.Float32BufferAttribute(b.positions, 3));
       geometry.setAttribute('uv', new THREE.Float32BufferAttribute(b.uvs, 2));

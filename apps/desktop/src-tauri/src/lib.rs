@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 use tauri::Manager;
 
+mod logs;
 mod share;
 mod thumbnails;
 
@@ -45,6 +46,8 @@ pub fn run() {
             share::share_activity,
             thumbnails::inspect_thumbnails,
             thumbnails::reveal_in_folder,
+            logs::log_dir,
+            logs::log_write,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShibaLens")

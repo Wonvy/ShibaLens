@@ -11,6 +11,20 @@ export { createRecentStore } from './recent';
 export type { RecentEntry, RecentStore, RecentStoreOptions } from './recent';
 export { createLibraryStore, isLibraryFile, LIBRARY_EXTENSIONS } from './libraries';
 export type { DesktopLibraryAccess, DetectedFolder, LibraryFile, LibraryStore, MaterialLibrary } from './libraries';
+export {
+  clearLogs,
+  createLogger,
+  formatLogEntry,
+  formatLogsText,
+  formatTimestamp,
+  getLogs,
+  installGlobalErrorHandlers,
+  LOG_LEVEL_WEIGHT,
+  setLogSink,
+  subscribeLogs,
+  writeLog,
+} from './logger';
+export type { LogEntry, LogLevel, ScopedLogger } from './logger';
 
 export interface PickFilesOptions {
   /** 例如 ['.step', '.skp']，为空表示不限 */
@@ -166,6 +180,16 @@ export interface ShareTransport {
   sendActivity(id: string): Promise<void>;
 }
 
+/** 自定义标题栏的窗口控制（仅桌面端可用） */
+export interface WindowControls {
+  startDragging(): Promise<void>;
+  minimize(): Promise<void>;
+  toggleMaximize(): Promise<void>;
+  close(): Promise<void>;
+  isMaximized(): Promise<boolean>;
+  onMaximizedChange(cb: (maximized: boolean) => void): () => void;
+}
+
 export interface Platform {
   readonly kind: 'web' | 'desktop';
   /** 桌面版内置的共享服务；网页版用开发服务器提供的接口（不在这里） */
@@ -177,12 +201,18 @@ export interface Platform {
   /** 本地材质库（引用文件夹） */
   readonly libraries: LibraryStore;
   readonly updater?: Updater;
+  /** 自定义标题栏的窗口控制（仅桌面端可用） */
+  readonly windowControls?: WindowControls;
   /** 应用外部要求打开的文件（桌面端的文件关联、拖到程序图标上） */
   onOpenFiles?(handler: (files: File[]) => void): () => void;
   /** 查看本机 3D / CAD 格式引用的系统缩略图处理程序（仅桌面端可用） */
   inspectThumbnails?(): Promise<ThumbnailInspection>;
   /** 在系统文件管理器中定位文件（仅桌面端可用） */
   revealInFolder?(path: string): Promise<void>;
+  /** 将日志行追加写入本地日志文件（仅桌面端可用） */
+  writeLogs?(lines: string[]): Promise<void>;
+  /** 获取本地日志文件目录路径（仅桌面端可用） */
+  logDir?(): Promise<string | null>;
 }
 
 /** 浏览器存储可能被禁用（隐私模式、第三方嵌入等），所有读写都要容错 */
