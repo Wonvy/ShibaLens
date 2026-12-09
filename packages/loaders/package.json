@@ -1,6 +1,6 @@
 {
   "name": "@shibalens/loaders",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "private": true,
   "type": "module",
   "description": "各格式解析器：网格格式走 three.js，STEP/IGES/BREP 走 OpenCASCADE WASM，SKP 走 OpenSKP，DXF 走 dxf-renew（均在 Web Worker 中运行）",
