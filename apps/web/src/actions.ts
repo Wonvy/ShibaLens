@@ -2,13 +2,14 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { DEFAULT_CLIP, optimizeLineArt, Viewer, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { DEFAULT_CLIP, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPdf } from './export/bom';
 import { imageToPdf, lineArtToPdf } from './export/pdf';
 import { buildStaticPage, PLAYER_URL } from './export/page';
+import { exportAssemblyBlob } from './export/animationExport';
 import type { PlayerBookmark, PlayerFeatures } from './player/types';
 import { lineArtToSvg } from './export/svg';
 import { effectiveLineWidth, strokeWidthMap } from './export/lineStyle';
@@ -18,7 +19,7 @@ import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { reportModel } from './presence';
 import { getShare } from './share';
-import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore, type CameraBookmark } from './store';
+import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore, type AssemblyPartItem, type AssemblyStepItem, type AssemblyUiSettings, type CameraBookmark, type SavedAssemblyPreset, type SavedAssemblyStepPreset } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 import { cadEscape, cadFitAll, cadRedo, cadUndo, exitCadEditMode, getCadController } from './cad/cadActions';
 
@@ -87,6 +88,7 @@ function clearHistory(): void {
 
 function withVisibilityHistory(fn: () => void): void {
   if (!viewer) return;
+  if (viewer.getAssemblyState().active) viewer.stopAssembly();
   flushPendingMaterialEdit();
   const before = viewer.getVisibilitySnapshot();
   fn();
@@ -167,6 +169,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   v.setTileOptions({ stack: s.tileStack });
   v.setRenderSettings(s.renderSettings);
   v.setDrawingBackground(s.drawingBg);
+  v.setAssemblyLoop(s.assemblySettings.loop);
   // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
   v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
 
@@ -177,8 +180,9 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
 
   const offs = [
     v.events.on('model', (info) => {
-      // 换了模型：零件清单和撤销栈作废，退出零件模式与剖切模式
+      // 换了模型：零件清单、装配动画和撤销栈作废，退出零件模式与剖切模式
       partsRequest++;
+      cancelAssemblyExport();
       clearHistory();
       setState((st) => ({
         model: info,
@@ -188,8 +192,10 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         partsAnalyzing: null,
         clip: { ...DEFAULT_CLIP },
         drawingSearchOpen: false,
+        leftTab: !info || info.flat ? 'tree' : st.leftTab,
         panels: st.panels.parts || st.panels.clip ? { ...st.panels, parts: false, clip: false } : st.panels,
       }));
+      initAssemblyForModel(info);
       updateFormatter();
       // 平面图纸默认正交俯视
       if (info?.flat && getState().projection !== 'orthographic') setProjection('orthographic');
@@ -212,6 +218,15 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     v.events.on('projection', (p) => setState({ projection: p })),
     v.events.on('drawing2dLock', (locked) => setState({ drawing2dLock: locked })),
     v.events.on('tile', (f) => setState({ tile: f })),
+    v.events.on('assembly', (state) => {
+      const settings = getState().assemblySettings;
+      const anchor =
+        state.active && state.activePartIds.length > 0 && settings.showText && settings.textStyle === 'callout'
+          ? v.getPartsScreenAnchor(state.activePartIds)
+          : null;
+      setState({ assemblyState: state, assemblyAnchor: anchor });
+    }),
+    v.events.on('camera', () => syncAssemblyAnchor()),
     // 改了材质，相同零件的分组可能变了：重新取清单，已经平铺的话按新清单重新摆
     v.events.on('parts', () => {
       if (!getState().panels.parts) return setState({ partsReport: null });
@@ -374,9 +389,10 @@ export function cancelLoading(): void {
 }
 
 export function closeModel(): void {
+  cancelAssemblyExport();
   if (getState().cadEditMode) void exitCadEditMode(false);
   viewer?.clearModel();
-  setState({ stats: null, explode: 0, drawingSearchOpen: false });
+  setState({ stats: null, explode: 0, drawingSearchOpen: false, leftTab: 'tree', assemblySteps: [], assemblyAnchor: null });
   document.title = 'ShibaLens';
 }
 
@@ -500,6 +516,7 @@ export async function setPartsMode(on: boolean): Promise<void> {
     return;
   }
   const panels = { ...st.panels, parts: true, explode: false };
+  if (viewer.getAssemblyState().active) viewer.stopAssembly();
   if (isNarrow()) panels.info = false;
   setState({ panels });
   const report = await loadPartsReport();
@@ -584,6 +601,10 @@ export function partThumbnail(group: number, width?: number, height?: number): s
   return viewer?.partThumbnail(group, width, height) ?? '';
 }
 
+export function objectThumbnail(ids: number[], width = 128, height = 96): string {
+  return viewer?.objectThumbnail(ids, width, height) ?? '';
+}
+
 function bomContext() {
   const st = getState();
   return { t: getT(), lang: st.lang, unit: st.model?.unit ?? 'unknown', name: exportName() } as const;
@@ -650,6 +671,12 @@ export function select(id: number | null): void {
 
 export function focusObject(id: number): void {
   viewer?.fitObject(id);
+}
+
+export function focusObjects(ids: number[]): void {
+  if (!ids.length) return;
+  if (ids.length === 1) viewer?.fitObject(ids[0]);
+  else viewer?.fitObjects(ids);
 }
 
 export function setVisible(id: number, visible: boolean): void {
@@ -1671,4 +1698,709 @@ export async function removeLibrary(id: string): Promise<void> {
 export async function renameLibrary(id: string, name: string): Promise<void> {
   await getPlatform().libraries.rename(id, name);
   await refreshLibraries();
+}
+
+// ───────────────────────── 装配动画 ─────────────────────────
+
+let assemblyOriginalIds: number[] = [];
+let assemblyExportAbort: AbortController | null = null;
+let assemblyStepSeq = 1;
+
+function nextStepId(): string {
+  return `step-${assemblyStepSeq++}`;
+}
+
+function makeSingleStep(part: AssemblyPartItem, enabled = true): AssemblyStepItem {
+  return {
+    stepId: nextStepId(),
+    parts: [part],
+    customName: part.customName,
+    description: part.description,
+    enabled,
+  };
+}
+
+function buildAssemblyConfig(steps: AssemblyStepItem[], settings: AssemblyUiSettings): AssemblyConfig {
+  return {
+    steps: steps.filter((s) => s.enabled && s.parts.length > 0).map((s) => s.parts.map((p) => p.id)),
+    stepDuration: settings.stepDuration,
+    endHold: settings.endHold,
+    insertMode: settings.insertMode,
+    insertDistance: settings.insertDistance,
+    rotate: settings.rotate,
+    rotationAxis: settings.rotationAxis,
+    rotationDegrees: settings.rotationDegrees,
+    rotationDirection: settings.rotationDirection,
+  };
+}
+
+export function resolveAssemblyPartName(part: AssemblyPartItem, t = getT()): string {
+  const custom = part.customName.trim();
+  if (custom) return custom;
+  if (part.defaultName) return part.defaultName;
+  if (part.nameKey) return t(part.nameKey as never);
+  return t('tree.unnamedPart');
+}
+
+/** 去掉尾部的编号后缀（例如 "Bolt 1" -> "Bolt"、"Bearing block A2" -> "Bearing block A"） */
+export function similarNameGroupKey(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(/[\s_-]*(?:#?\d+|\(\d+\))$/, '').trim();
+  return stripped.length >= 2 ? stripped : '';
+}
+
+export function resolveAssemblyStepDefaultName(step: AssemblyStepItem, t = getT()): string {
+  if (step.parts.length === 0) return t('tree.unnamedPart');
+  if (step.parts.length === 1) {
+    const p = step.parts[0];
+    if (p.defaultName) return p.defaultName;
+    if (p.nameKey) return t(p.nameKey as never);
+    return t('tree.unnamedPart');
+  }
+  const assemblies = new Set(step.parts.map((p) => p.assemblyName.trim()).filter(Boolean));
+  if (assemblies.size === 1 && step.parts.every((p) => p.assemblyName.trim() !== '')) {
+    return [...assemblies][0];
+  }
+  const names = step.parts.map((p) => resolveAssemblyPartName(p, t));
+  const keys = names.map(similarNameGroupKey);
+  if (keys[0] && keys.every((k) => k.toLowerCase() === keys[0].toLowerCase())) {
+    return keys[0];
+  }
+  return t('anim.groupDefaultName', { name: names[0], count: step.parts.length });
+}
+
+export function resolveAssemblyStepName(step: AssemblyStepItem, t = getT()): string {
+  const custom = step.customName.trim();
+  if (custom) return custom;
+  return resolveAssemblyStepDefaultName(step, t);
+}
+
+function syncAssemblyAnchor(): void {
+  if (!viewer) return;
+  const { assemblyState, assemblySettings, assemblyAnchor } = getState();
+  if (
+    !assemblyState.active ||
+    assemblyState.activePartIds.length === 0 ||
+    !assemblySettings.showText ||
+    assemblySettings.textStyle !== 'callout'
+  ) {
+    if (assemblyAnchor !== null) setState({ assemblyAnchor: null });
+    return;
+  }
+  const next = viewer.getPartsScreenAnchor(assemblyState.activePartIds);
+  if (
+    next &&
+    assemblyAnchor &&
+    next.visible === assemblyAnchor.visible &&
+    Math.abs(next.x - assemblyAnchor.x) < 0.0008 &&
+    Math.abs(next.y - assemblyAnchor.y) < 0.0008
+  ) {
+    return;
+  }
+  setState({ assemblyAnchor: next });
+}
+
+function initAssemblyForModel(info: { name: string; flat?: boolean } | null): void {
+  const settings = getState().assemblySettings;
+  if (!viewer || !info || info.flat) {
+    assemblyOriginalIds = [];
+    setState({
+      assemblySteps: [],
+      assemblyState: { ...IDLE_ASSEMBLY_STATE, loop: settings.loop },
+      assemblyAnchor: null,
+    });
+    return;
+  }
+
+  const parts = viewer.getAssemblyParts();
+  assemblyOriginalIds = parts.map((p) => p.id);
+  const counts = new Map<string, number>();
+  const rawParts: AssemblyPartItem[] = parts.map((p) => {
+    const base = p.name || p.nameKey || 'part';
+    const seq = counts.get(base) ?? 0;
+    counts.set(base, seq + 1);
+    return {
+      id: p.id,
+      defaultName: p.name,
+      nameKey: p.nameKey,
+      customName: '',
+      description: p.description,
+      persistKey: `${base}#${seq}`,
+      assemblyName: p.assemblyName,
+      centerY: p.centerY,
+      radialDist: p.radialDist,
+    };
+  });
+
+  const saved = getState().assemblyPresets[info.name];
+  let steps: AssemblyStepItem[] = rawParts.map((p) => makeSingleStep(p, true));
+
+  if (saved) {
+    const byKey = new Map(rawParts.map((p) => [p.persistKey, p]));
+    const seen = new Set<string>();
+    const restored: AssemblyStepItem[] = [];
+
+    if (Array.isArray(saved.steps) && saved.steps.length > 0) {
+      for (const entry of saved.steps) {
+        const groupParts: AssemblyPartItem[] = [];
+        for (const key of entry.keys ?? []) {
+          const found = byKey.get(key);
+          if (found && !seen.has(key)) {
+            seen.add(key);
+            groupParts.push(found);
+          }
+        }
+        if (groupParts.length === 0) continue;
+        const customName = typeof entry.customName === 'string' ? entry.customName : '';
+        const description =
+          typeof entry.description === 'string'
+            ? entry.description
+            : groupParts.length === 1
+              ? groupParts[0].description
+              : '';
+        if (groupParts.length === 1) {
+          groupParts[0] = { ...groupParts[0], customName, description };
+        }
+        restored.push({
+          stepId: nextStepId(),
+          parts: groupParts,
+          customName,
+          description,
+          enabled: typeof entry.enabled === 'boolean' ? entry.enabled : true,
+        });
+      }
+      for (const p of rawParts) {
+        if (!seen.has(p.persistKey)) restored.push(makeSingleStep(p, true));
+      }
+      steps = restored;
+    } else if (Array.isArray(saved.order)) {
+      // 兼容旧版平铺预设格式
+      for (const key of saved.order) {
+        const found = byKey.get(key);
+        if (!found || seen.has(key)) continue;
+        seen.add(key);
+        const meta = saved.items?.[key];
+        const part: AssemblyPartItem = {
+          ...found,
+          customName: typeof meta?.customName === 'string' ? meta.customName : found.customName,
+          description: typeof meta?.description === 'string' ? meta.description : found.description,
+        };
+        restored.push(makeSingleStep(part, typeof meta?.enabled === 'boolean' ? meta.enabled : true));
+      }
+      for (const p of rawParts) {
+        if (!seen.has(p.persistKey)) restored.push(makeSingleStep(p, true));
+      }
+      steps = restored;
+    }
+  }
+
+  setState({ assemblySteps: steps, assemblyAnchor: null });
+  viewer.setAssemblyLoop(settings.loop);
+  viewer.setAssemblyConfig(buildAssemblyConfig(steps, settings));
+}
+
+function saveAssemblyPresetForCurrentModel(steps: AssemblyStepItem[]): void {
+  const modelName = getState().model?.name;
+  if (!modelName) return;
+  const serialized: SavedAssemblyStepPreset[] = steps
+    .filter((s) => s.parts.length > 0)
+    .map((s) => ({
+      keys: s.parts.map((p) => p.persistKey),
+      ...(s.customName ? { customName: s.customName } : {}),
+      ...(s.description ? { description: s.description } : {}),
+      ...(!s.enabled ? { enabled: false } : {}),
+    }));
+  const preset: SavedAssemblyPreset = { steps: serialized };
+  setState((st) => {
+    const next = { ...st.assemblyPresets, [modelName]: preset };
+    const keys = Object.keys(next);
+    if (keys.length > 20) {
+      for (const oldKey of keys.slice(0, keys.length - 20)) delete next[oldKey];
+    }
+    return { assemblyPresets: next };
+  });
+}
+
+function applyStepsUpdate(steps: AssemblyStepItem[], persist = true): void {
+  const cleaned = steps.filter((s) => s.parts.length > 0);
+  const settings = getState().assemblySettings;
+  setState({ assemblySteps: cleaned });
+  if (persist) saveAssemblyPresetForCurrentModel(cleaned);
+  viewer?.setAssemblyConfig(buildAssemblyConfig(cleaned, settings));
+}
+
+export function setLeftTab(tab: 'tree' | 'animation'): void {
+  if (tab === 'animation' && getState().model?.flat) return;
+  if (tab === 'animation') {
+    const { panels } = getState();
+    if (panels.explode || panels.clip || panels.measure) {
+      setState({
+        leftTab: tab,
+        panels: { ...panels, explode: false, clip: false, measure: false },
+      });
+      viewer?.setMeasureTool(null);
+      return;
+    }
+  }
+  setState({ leftTab: tab });
+}
+
+export function reorderAssemblySteps(fromStepId: string, toStepId: string, position: 'before' | 'after'): void {
+  if (fromStepId === toStepId) return;
+  const prev = getState().assemblySteps;
+  const fromIdx = prev.findIndex((s) => s.stepId === fromStepId);
+  const toIdx = prev.findIndex((s) => s.stepId === toStepId);
+  if (fromIdx < 0 || toIdx < 0) return;
+  const next = [...prev];
+  const [moved] = next.splice(fromIdx, 1);
+  let insertIdx = next.findIndex((s) => s.stepId === toStepId);
+  if (position === 'after') insertIdx += 1;
+  next.splice(insertIdx, 0, moved);
+  applyStepsUpdate(next, true);
+}
+
+/** 按用户点选顺序重排：已选步骤按点击顺序排在最前，其余未选步骤保持原有相对顺序接在后面 */
+export function orderStepsByPick(prev: AssemblyStepItem[], orderedStepIds: string[]): AssemblyStepItem[] {
+  if (!orderedStepIds.length) return prev;
+  const byId = new Map(prev.map((s) => [s.stepId, s]));
+  const pickedSet = new Set<string>();
+  const picked: AssemblyStepItem[] = [];
+  for (const id of orderedStepIds) {
+    if (pickedSet.has(id)) continue;
+    const found = byId.get(id);
+    if (!found) continue;
+    pickedSet.add(id);
+    picked.push(found);
+  }
+  if (!picked.length) return prev;
+  const rest = prev.filter((s) => !pickedSet.has(s.stepId));
+  return [...picked, ...rest];
+}
+
+export function reorderAssemblyStepsByPickOrder(orderedStepIds: string[]): void {
+  const prev = getState().assemblySteps;
+  const next = orderStepsByPick(prev, orderedStepIds);
+  if (next === prev) return;
+  applyStepsUpdate(next, true);
+}
+
+/** 把多个选中的步骤合并为一个分组，同组零件播放时同时出现 */
+export function groupAssemblySteps(stepIds: string[]): string | null {
+  const selected = new Set(stepIds);
+  if (selected.size < 2) return null;
+  const prev = getState().assemblySteps;
+  const matched = prev.filter((s) => selected.has(s.stepId));
+  const mergedParts: AssemblyPartItem[] = [];
+  for (const s of matched) {
+    for (const p of s.parts) {
+      mergedParts.push(
+        s.parts.length === 1
+          ? { ...p, customName: s.customName, description: s.description }
+          : p,
+      );
+    }
+  }
+  if (mergedParts.length < 2) return null;
+
+  const firstIdx = prev.findIndex((s) => selected.has(s.stepId));
+  const groupDescriptions = [...new Set(matched.map((s) => s.description.trim()).filter(Boolean))];
+  const existingGroupName = matched.find((s) => s.parts.length > 1 && s.customName.trim())?.customName ?? '';
+  const groupStep: AssemblyStepItem = {
+    stepId: nextStepId(),
+    parts: mergedParts,
+    customName: existingGroupName,
+    description: groupDescriptions.join('；'),
+    enabled: matched.some((s) => s.enabled),
+  };
+
+  const next: AssemblyStepItem[] = [];
+  for (let i = 0; i < prev.length; i++) {
+    if (i === firstIdx) next.push(groupStep);
+    if (!selected.has(prev[i].stepId)) next.push(prev[i]);
+  }
+  applyStepsUpdate(next, true);
+  return groupStep.stepId;
+}
+
+/** 将一个步骤拖拽并入另一个步骤/分组 */
+export function mergeIntoAssemblyStep(fromStepId: string, targetStepId: string): void {
+  if (fromStepId === targetStepId) return;
+  const prev = getState().assemblySteps;
+  const source = prev.find((s) => s.stepId === fromStepId);
+  const target = prev.find((s) => s.stepId === targetStepId);
+  if (!source || !target) return;
+
+  const srcParts = source.parts.map((p) =>
+    source.parts.length === 1 ? { ...p, customName: source.customName, description: source.description } : p,
+  );
+  const dstParts = target.parts.map((p) =>
+    target.parts.length === 1 ? { ...p, customName: target.customName, description: target.description } : p,
+  );
+  const mergedDesc = [target.description.trim(), source.description.trim()]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i)
+    .join('；');
+
+  const next = prev
+    .filter((s) => s.stepId !== fromStepId)
+    .map((s) =>
+      s.stepId === targetStepId
+        ? {
+            ...s,
+            parts: [...dstParts, ...srcParts],
+            customName: target.parts.length > 1 ? target.customName : '',
+            description: mergedDesc,
+          }
+        : s,
+    );
+  applyStepsUpdate(next, true);
+}
+
+/** 拆散单个分组，恢复为多个单独零件步骤 */
+export function ungroupAssemblyStep(stepId: string): void {
+  const prev = getState().assemblySteps;
+  const idx = prev.findIndex((s) => s.stepId === stepId);
+  if (idx < 0 || prev[idx].parts.length <= 1) return;
+  const group = prev[idx];
+  const expanded = group.parts.map((p) => makeSingleStep(p, group.enabled));
+  const next = [...prev];
+  next.splice(idx, 1, ...expanded);
+  applyStepsUpdate(next, true);
+}
+
+/** 拆散全部分组，所有零件恢复逐件出现 */
+export function ungroupAllAssemblySteps(): void {
+  const prev = getState().assemblySteps;
+  if (!prev.some((s) => s.parts.length > 1)) return;
+  const next: AssemblyStepItem[] = [];
+  for (const s of prev) {
+    if (s.parts.length <= 1) next.push(s);
+    else {
+      for (const p of s.parts) next.push(makeSingleStep(p, s.enabled));
+    }
+  }
+  applyStepsUpdate(next, true);
+}
+
+/** 将单个零件从分组中移出，成为紧随其后的独立步骤 */
+export function removePartFromAssemblyGroup(stepId: string, partId: number): void {
+  const prev = getState().assemblySteps;
+  const idx = prev.findIndex((s) => s.stepId === stepId);
+  if (idx < 0) return;
+  const group = prev[idx];
+  if (group.parts.length <= 1) return;
+  const part = group.parts.find((p) => p.id === partId);
+  if (!part) return;
+  const remaining = group.parts.filter((p) => p.id !== partId);
+  const updatedGroup: AssemblyStepItem =
+    remaining.length === 1
+      ? makeSingleStep(remaining[0], group.enabled)
+      : { ...group, parts: remaining };
+  const popped = makeSingleStep(part, group.enabled);
+  const next = [...prev];
+  next.splice(idx, 1, updatedGroup, popped);
+  applyStepsUpdate(next, true);
+}
+
+/** 从分组里拖出一个零件到目标位置（独立步骤或并入另一个分组） */
+export function movePartFromAssemblyGroup(
+  fromStepId: string,
+  partId: number,
+  targetStepId: string,
+  pos: 'before' | 'after' | 'into',
+): void {
+  const prev = getState().assemblySteps;
+  const fromStep = prev.find((s) => s.stepId === fromStepId);
+  if (!fromStep) return;
+  const part = fromStep.parts.find((p) => p.id === partId);
+  if (!part) return;
+  if (fromStepId === targetStepId && pos === 'into') return;
+
+  const popped = makeSingleStep(part, fromStep.enabled);
+  const withoutPart: AssemblyStepItem[] = [];
+  for (const s of prev) {
+    if (s.stepId !== fromStepId) {
+      withoutPart.push(s);
+      continue;
+    }
+    const rem = s.parts.filter((p) => p.id !== partId);
+    if (rem.length === 1) {
+      withoutPart.push({
+        ...s,
+        parts: rem,
+        customName: rem[0].customName,
+        description: rem[0].description,
+      });
+    } else if (rem.length > 1) {
+      withoutPart.push({ ...s, parts: rem });
+    }
+  }
+
+  const targetIdx = withoutPart.findIndex((s) => s.stepId === targetStepId);
+  if (targetIdx < 0) {
+    withoutPart.push(popped);
+    applyStepsUpdate(withoutPart, true);
+    return;
+  }
+
+  if (pos === 'into') {
+    const target = withoutPart[targetIdx];
+    const dstParts = target.parts.map((p) =>
+      target.parts.length === 1 ? { ...p, customName: target.customName, description: target.description } : p,
+    );
+    withoutPart[targetIdx] = {
+      ...target,
+      parts: [...dstParts, part],
+      customName: target.parts.length > 1 ? target.customName : '',
+    };
+  } else {
+    withoutPart.splice(pos === 'after' ? targetIdx + 1 : targetIdx, 0, popped);
+  }
+  applyStepsUpdate(withoutPart, true);
+}
+
+/** 按指定分组键自动合并（仅将 >= 2 个零件的键合并为同组） */
+export function autoGroupStepsByKey(
+  prev: AssemblyStepItem[],
+  keyOf: (part: AssemblyPartItem) => string,
+): { steps: AssemblyStepItem[]; groupCount: number } {
+  const flat: { part: AssemblyPartItem; enabled: boolean }[] = [];
+  for (const s of prev) {
+    for (const p of s.parts) {
+      flat.push({
+        part: s.parts.length === 1 ? { ...p, customName: s.customName, description: s.description } : p,
+        enabled: s.enabled,
+      });
+    }
+  }
+
+  const buckets = new Map<string, { part: AssemblyPartItem; enabled: boolean }[]>();
+  for (const entry of flat) {
+    const rawKey = keyOf(entry.part).trim();
+    const norm = rawKey.toLowerCase();
+    if (!norm) continue;
+    const list = buckets.get(norm) ?? [];
+    list.push(entry);
+    buckets.set(norm, list);
+  }
+
+  const emittedKeys = new Set<string>();
+  const out: AssemblyStepItem[] = [];
+  let groupCount = 0;
+
+  for (const entry of flat) {
+    const rawKey = keyOf(entry.part).trim();
+    const norm = rawKey.toLowerCase();
+    const bucket = norm ? buckets.get(norm) : undefined;
+    if (bucket && bucket.length >= 2) {
+      if (emittedKeys.has(norm)) continue;
+      emittedKeys.add(norm);
+      groupCount++;
+      const descs = [...new Set(bucket.map((b) => b.part.description.trim()).filter(Boolean))];
+      out.push({
+        stepId: nextStepId(),
+        parts: bucket.map((b) => b.part),
+        customName: rawKey,
+        description: descs.join('；'),
+        enabled: bucket.some((b) => b.enabled),
+      });
+    } else {
+      out.push(makeSingleStep(entry.part, entry.enabled));
+    }
+  }
+  return { steps: out, groupCount };
+}
+
+export function groupAssemblyByModel(): void {
+  const { steps, groupCount } = autoGroupStepsByKey(getState().assemblySteps, (p) => p.assemblyName);
+  if (groupCount === 0) {
+    toast('info', 'anim.noGroupsFound');
+    return;
+  }
+  applyStepsUpdate(steps, true);
+}
+
+export function groupAssemblyBySimilarName(): void {
+  const t = getT();
+  const { steps, groupCount } = autoGroupStepsByKey(getState().assemblySteps, (p) =>
+    similarNameGroupKey(resolveAssemblyPartName(p, t)),
+  );
+  if (groupCount === 0) {
+    toast('info', 'anim.noGroupsFound');
+    return;
+  }
+  applyStepsUpdate(steps, true);
+}
+
+export function sortAssemblySteps(mode: 'original' | 'bottomUp' | 'topDown' | 'insideOut' | 'reverse'): void {
+  const prev = getState().assemblySteps;
+  if (prev.length < 2) return;
+  const meanY = (s: AssemblyStepItem) => s.parts.reduce((acc, p) => acc + p.centerY, 0) / Math.max(1, s.parts.length);
+  const meanR = (s: AssemblyStepItem) => s.parts.reduce((acc, p) => acc + p.radialDist, 0) / Math.max(1, s.parts.length);
+  const next = [...prev];
+  if (mode === 'original') {
+    const order = new Map(assemblyOriginalIds.map((id, i) => [id, i]));
+    const minOrd = (s: AssemblyStepItem) => Math.min(...s.parts.map((p) => order.get(p.id) ?? Number.MAX_SAFE_INTEGER));
+    next.sort((a, b) => minOrd(a) - minOrd(b));
+  } else if (mode === 'bottomUp') {
+    next.sort((a, b) => meanY(a) - meanY(b));
+  } else if (mode === 'topDown') {
+    next.sort((a, b) => meanY(b) - meanY(a));
+  } else if (mode === 'insideOut') {
+    next.sort((a, b) => meanR(a) - meanR(b));
+  } else if (mode === 'reverse') {
+    next.reverse();
+  }
+  applyStepsUpdate(next, true);
+}
+
+export function updateAssemblyStep(
+  stepId: string,
+  patch: Partial<Pick<AssemblyStepItem, 'customName' | 'description' | 'enabled'>>,
+): void {
+  const prev = getState().assemblySteps;
+  let changed = false;
+  const next = prev.map((s) => {
+    if (s.stepId !== stepId) return s;
+    changed = true;
+    const updated = { ...s, ...patch };
+    if (updated.parts.length === 1 && (patch.customName !== undefined || patch.description !== undefined)) {
+      updated.parts = [
+        {
+          ...updated.parts[0],
+          customName: updated.customName,
+          description: updated.description,
+        },
+      ];
+    }
+    return updated;
+  });
+  if (!changed) return;
+  applyStepsUpdate(next, true);
+}
+
+export function setAllAssemblyStepsEnabled(enabled: boolean): void {
+  const prev = getState().assemblySteps;
+  if (!prev.length) return;
+  const next = prev.map((s) => (s.enabled === enabled ? s : { ...s, enabled }));
+  applyStepsUpdate(next, true);
+}
+
+export function setAssemblySettings(patch: Partial<AssemblyUiSettings>): void {
+  const prev = getState().assemblySettings;
+  const next: AssemblyUiSettings = { ...prev, ...patch };
+  setState({ assemblySettings: next });
+  if (patch.loop !== undefined) viewer?.setAssemblyLoop(next.loop);
+  viewer?.setAssemblyConfig(buildAssemblyConfig(getState().assemblySteps, next));
+  if (patch.showText !== undefined || patch.textStyle !== undefined) {
+    syncAssemblyAnchor();
+  }
+}
+
+export function playAssembly(restart = false): void {
+  const { assemblySteps, assemblySettings } = getState();
+  if (!assemblySteps.some((s) => s.enabled && s.parts.length > 0)) {
+    toast('warn', 'anim.noEnabled');
+    return;
+  }
+  viewer?.setAssemblyConfig(buildAssemblyConfig(assemblySteps, assemblySettings));
+  viewer?.playAssembly({ restart, loop: assemblySettings.loop });
+}
+
+export function pauseAssembly(): void {
+  viewer?.pauseAssembly();
+}
+
+export function toggleAssemblyPlay(): void {
+  if (getState().assemblyState.playing) pauseAssembly();
+  else playAssembly(false);
+}
+
+export function stopAssembly(): void {
+  viewer?.stopAssembly();
+}
+
+export function seekAssembly(progress: number): void {
+  const { assemblySteps, assemblySettings } = getState();
+  if (!assemblySteps.some((s) => s.enabled && s.parts.length > 0)) return;
+  if (!getState().assemblyState.active) {
+    viewer?.setAssemblyConfig(buildAssemblyConfig(assemblySteps, assemblySettings));
+  }
+  viewer?.seekAssembly(progress, true);
+}
+
+export function stepAssembly(delta: number): void {
+  const { assemblySteps, assemblySettings } = getState();
+  if (!assemblySteps.some((s) => s.enabled && s.parts.length > 0)) return;
+  if (!getState().assemblyState.active) {
+    viewer?.setAssemblyConfig(buildAssemblyConfig(assemblySteps, assemblySettings));
+  }
+  viewer?.stepAssembly(delta);
+}
+
+export function cancelAssemblyExport(): void {
+  if (!assemblyExportAbort) return;
+  assemblyExportAbort.abort();
+  assemblyExportAbort = null;
+  setState({ assemblyExporting: null });
+}
+
+export async function exportAssemblyAnimation(): Promise<void> {
+  if (!viewer || getState().assemblyExporting !== null) return;
+  const { assemblySteps, assemblySettings, model } = getState();
+  const enabledSteps = assemblySteps.filter((s) => s.enabled && s.parts.length > 0);
+  if (!model || !enabledSteps.length) {
+    toast('warn', 'anim.noEnabled');
+    return;
+  }
+
+  const controller = new AbortController();
+  assemblyExportAbort = controller;
+  setState({ assemblyExporting: 0 });
+  const t = getT();
+  const totalParts = enabledSteps.reduce((acc, s) => acc + s.parts.length, 0);
+
+  try {
+    const config = buildAssemblyConfig(assemblySteps, assemblySettings);
+    const blob = await exportAssemblyBlob({
+      viewer,
+      config,
+      steps: enabledSteps.map((s) => {
+        const baseName = resolveAssemblyStepName(s, t);
+        return {
+          name: s.parts.length > 1 ? `${baseName} ×${s.parts.length}` : baseName,
+          description: s.description,
+        };
+      }),
+      format: assemblySettings.exportFormat,
+      width: assemblySettings.exportWidth,
+      fps: assemblySettings.exportFps,
+      loop: assemblySettings.loop,
+      showText: assemblySettings.showText,
+      textStyle: assemblySettings.textStyle,
+      completedTitle: `${model.name} · ${t('anim.completed')}`,
+      completedDescription: t('anim.completedSummary', { count: totalParts }),
+      signal: controller.signal,
+      onProgress: (ratio) => {
+        if (assemblyExportAbort === controller) setState({ assemblyExporting: ratio });
+      },
+    });
+    if (controller.signal.aborted) return;
+    const ext = assemblySettings.exportFormat === 'webm' ? 'webm' : 'gif';
+    const fileName = `${exportName()}-assembly.${ext}`;
+    await getPlatform().saveFile(fileName, blob);
+    toast('success', 'export.saved', { name: fileName });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      toast('info', 'anim.exportCancelled');
+    } else {
+      toast('error', 'export.failed', { detail: errorDetail(err) });
+      console.error(err);
+    }
+  } finally {
+    if (assemblyExportAbort === controller) {
+      assemblyExportAbort = null;
+      setState({ assemblyExporting: null });
+    }
+  }
 }

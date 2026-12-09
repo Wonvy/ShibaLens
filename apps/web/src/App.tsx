@@ -30,6 +30,8 @@ import {
   undo,
 } from './actions';
 import { AccessGate } from './components/AccessGate';
+import { AssemblyOverlay } from './components/AssemblyOverlay';
+import { AssemblyPlaybackBar } from './components/AssemblyPlaybackBar';
 import { ClipPanel } from './components/ClipPanel';
 import { DrawingSearch } from './components/DrawingSearch';
 import { EmptyState } from './components/EmptyState';
@@ -211,8 +213,20 @@ export function App() {
   const quad = layout === 'quad' && !!model && !model.flat;
   const loading = useStore((s) => s.loading);
   const panels = useStore((s) => s.panels);
+  const leftTab = useStore((s) => s.leftTab);
+  const assemblyActive = useStore((s) => s.assemblyState.active);
+  const assemblyExporting = useStore((s) => s.assemblyExporting);
   const panelWidths = useStore((s) => s.panelWidths);
   const shareAuth = useStore((s) => s.shareAuth);
+  const showAssemblyDock =
+    !!model &&
+    !model.flat &&
+    !cadEditMode &&
+    !panels.parts &&
+    !panels.explode &&
+    !panels.clip &&
+    !panels.measure &&
+    ((panels.tree && leftTab === 'animation') || assemblyActive || assemblyExporting !== null);
   const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
   const appStyle: CSSProperties = {
     ...quadInsets,
@@ -283,6 +297,8 @@ export function App() {
       {model && panels.clip && !model.flat && <ClipPanel />}
       {model && panels.measure && !cadEditMode && <MeasurePanel />}
       {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
+      {showAssemblyDock && <AssemblyPlaybackBar />}
+      {model && !cadEditMode && !model.flat && <AssemblyOverlay dockVisible={showAssemblyDock} />}
       {!model && !loading && <EmptyState />}
       {model && (cadEditMode ? <CadHudBar /> : <StatusBar />)}
       {model && cadEditMode && cadSessionMode === 'edit' && <CadConstraintBar />}

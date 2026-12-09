@@ -94,6 +94,101 @@ export class PartThumbnails {
     return url;
   }
 
+  /**
+   * 渲染任意单个或多个对象（零件或分组）的等轴测透明缩略图，不依赖零件分析结果。
+   * 可传入 worldCorrection 将动画旋转中的世界矩阵还原为静息姿态。
+   */
+  renderObjects(
+    objects: THREE.Object3D[],
+    width: number,
+    height: number,
+    worldCorrection?: THREE.Matrix4 | null,
+  ): string {
+    if (!objects.length) return '';
+    const entries: { mesh: THREE.Mesh; matrix: THREE.Matrix4 }[] = [];
+    const box = new THREE.Box3();
+    const tmpBox = new THREE.Box3();
+
+    for (const obj of objects) {
+      forEachMesh(obj, (mesh) => {
+        const g = mesh.geometry;
+        if (!g.boundingBox) g.computeBoundingBox();
+        if (!g.boundingBox) return;
+        const m = worldCorrection ? worldCorrection.clone().multiply(mesh.matrixWorld) : mesh.matrixWorld.clone();
+        tmpBox.copy(g.boundingBox).applyMatrix4(m);
+        box.union(tmpBox);
+        entries.push({ mesh, matrix: m });
+      });
+    }
+    if (!entries.length || box.isEmpty()) return '';
+
+    const renderer = this.ensureRenderer(width, height);
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const shift = new THREE.Matrix4().makeTranslation(-center.x, -center.y, -center.z);
+    const temp: THREE.Object3D[] = [];
+
+    for (const { mesh, matrix } of entries) {
+      const aligned = shift.clone().multiply(matrix);
+      const material = (mesh.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[];
+      const m = new THREE.Mesh(mesh.geometry, material);
+      m.matrixAutoUpdate = false;
+      m.matrix.copy(aligned);
+      temp.push(m);
+      if (triangleCount(mesh.geometry) <= MAX_EDGE_TRIS) {
+        let eg = this.edges.get(mesh.geometry);
+        if (!eg) {
+          eg = new THREE.EdgesGeometry(mesh.geometry, 30);
+          this.edges.set(mesh.geometry, eg);
+        }
+        const line = new THREE.LineSegments(eg, this.edgeMaterial);
+        line.matrixAutoUpdate = false;
+        line.matrix.copy(aligned);
+        temp.push(line);
+      }
+    }
+
+    this.holder.add(...temp);
+    this.holder.updateMatrixWorld(true);
+
+    const dir = new THREE.Vector3(0.75, 0.72, 1).normalize();
+    const dist = Math.max(size.x, size.y, size.z) * 4 + 1e-6;
+    this.camera.position.copy(dir).multiplyScalar(dist);
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(0, 0, 0);
+    this.camera.near = dist * 0.01;
+    this.camera.far = dist * 3;
+    this.camera.updateMatrixWorld(true);
+    const view = this.camera.matrixWorldInverse;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    const p = new THREE.Vector3();
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+      p.set((sx * size.x) / 2, (sy * size.y) / 2, (sz * size.z) / 2).applyMatrix4(view);
+      minX = Math.min(minX, p.x);
+      maxX = Math.max(maxX, p.x);
+      minY = Math.min(minY, p.y);
+      maxY = Math.max(maxY, p.y);
+    }
+    const aspect = width / height;
+    let w = Math.max((maxX - minX) * 1.16, 1e-5);
+    let h = Math.max((maxY - minY) * 1.16, 1e-5);
+    if (w / h > aspect) h = w / aspect;
+    else w = h * aspect;
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    Object.assign(this.camera, { left: cx - w / 2, right: cx + w / 2, top: cy + h / 2, bottom: cy - h / 2 });
+    this.camera.updateProjectionMatrix();
+
+    renderer.render(this.scene, this.camera);
+    const url = renderer.domElement.toDataURL('image/png');
+    this.holder.remove(...temp);
+    this.scheduleRelease();
+    return url;
+  }
+
   private ensureRenderer(width: number, height: number): THREE.WebGLRenderer {
     if (!this.renderer) {
       this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });

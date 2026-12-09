@@ -7,6 +7,15 @@ export type { IllustrationPreviewStyle, OutlinePassConfig } from './outline';
 export { PRESET_MATERIALS, WOOD_PATTERNS, clearLibraryTextureCache, hasTextures, isWoodPattern } from './materials';
 export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';
+export {
+  AssemblyController,
+  collectAssemblyPartsMeta,
+  computeAssemblyDuration,
+  computeAssemblyFrame,
+  DEFAULT_ASSEMBLY_CONFIG,
+  IDLE_ASSEMBLY_STATE,
+} from './assembly';
+export type { ComputedAssemblyFrame } from './assembly';
 export { normalizeModel, isPart, isInternal, optimizeGeometryForExport } from './model';
 export { circleFrom3 } from './measure';
 export { groupCode } from './parts';

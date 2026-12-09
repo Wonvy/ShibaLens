@@ -1,9 +1,10 @@
-import { ArrowLeftRight, Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Crosshair, Eye, EyeOff, Layers, ListTree, Search, X } from 'lucide-react';
+import { ArrowLeftRight, Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Crosshair, Eye, EyeOff, Film, Layers, ListTree, Search, X } from 'lucide-react';
 import type { TreeNode } from '@shibalens/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { focusObject, hideAll, invertVisibility, isolate, select, setVisible, showAll } from '../actions';
+import { focusObject, hideAll, invertVisibility, isolate, select, setLeftTab, setVisible, showAll } from '../actions';
 import type { TFunction } from '../i18n';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
+import { AnimationTab } from './AnimationTab';
 import { cls, IconButton, ResizeHandle } from './ui';
 
 interface Row {
@@ -29,7 +30,10 @@ export function ModelTree() {
   const drawing = useStore((s) => !!s.model?.flat);
   const tree = useStore((s) => s.tree);
   const selection = useStore((s) => s.selection);
+  const panels = useStore((s) => s.panels);
   const panelWidths = useStore((s) => s.panelWidths);
+  const storedTab = useStore((s) => s.leftTab);
+  const tab = drawing ? 'tree' : storedTab;
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
@@ -62,7 +66,7 @@ export function ModelTree() {
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [tree]);
+  }, [tree, tab]);
 
   const rows = useMemo(() => {
     const out: Row[] = [];
@@ -152,116 +156,141 @@ export function ModelTree() {
         label={t('panel.resize')}
         onChange={(left) => setState({ panelWidths: { ...panelWidths, left } })}
       />
-      <div className="panel-head">
-        {drawing ? <Layers size={16} /> : <ListTree size={16} />}
-        <b>{drawing ? t('tree.layers') : t('tree.title')}</b>
-        <span className="muted">{countParts(tree)}</span>
-        <div className="spacer" />
-        {!drawing && (
-          <>
-            <IconButton label={t('tree.expandAll')} onClick={expandAll} tipSide="none" className="sm">
-              <ChevronsUpDown size={15} />
-            </IconButton>
-            <IconButton label={t('tree.collapseAll')} onClick={() => setExpanded(new Set([tree.id]))} tipSide="none" className="sm">
-              <ChevronsDownUp size={15} />
-            </IconButton>
-          </>
-        )}
-        <IconButton label={t('tree.showAll')} onClick={showAll} tipSide="none" className="sm">
-          <Eye size={15} />
-        </IconButton>
-        {drawing && (
-          <>
-            <IconButton label={t('tree.hideAll')} onClick={hideAll} tipSide="none" className="sm">
-              <EyeOff size={15} />
-            </IconButton>
-            <IconButton label={t('tree.invertVisibility')} onClick={invertVisibility} tipSide="none" className="sm">
-              <ArrowLeftRight size={15} />
-            </IconButton>
-          </>
-        )}
-      </div>
-      <div className="search">
-        <Search size={14} />
-        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('tree.search')} spellCheck={false} />
-        {query && (
-          <button type="button" className="search-clear" onClick={() => setQuery('')} aria-label={t('common.close')}>
-            <X size={13} />
-          </button>
-        )}
-      </div>
-      <div className="tree-list" ref={listRef} role="tree" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
-        {rows.length === 0 && <div className="empty-hint">{t('tree.noMatch')}</div>}
-        <div style={virtualized ? { height: rows.length * rowHeight, position: 'relative' } : undefined}>
-          <div style={virtualized ? { transform: `translateY(${start * rowHeight}px)` } : undefined}>
-            {visibleRows.map(({ node, depth, expanded: isOpen, effectiveVisible }) => {
-              const hasChildren = node.children.length > 0;
-              const label = nodeLabel(node, t);
-              return (
-                <div
-                  key={node.id}
-                  role="treeitem"
-                  aria-selected={selection === node.id}
-                  aria-expanded={hasChildren ? isOpen : undefined}
-                  data-node-id={node.id}
-                  className={cls('tree-row', selection === node.id && 'selected', !effectiveVisible && 'is-hidden')}
-                  style={{ paddingLeft: 6 + depth * 14 }}
-                  onClick={() => select(node.id)}
-                  onDoubleClick={() => focusObject(node.id)}
-                  title={label}
-                >
-                  <button
-                    type="button"
-                    className="twisty"
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (hasChildren) toggle(node.id);
-                    }}
-                  >
-                    {hasChildren && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
-                  </button>
-                  {node.color ? (
-                    // 图纸图层：显示图层颜色（7 号色跟随主题）
-                    <span className={cls('layer-swatch', node.color === 'auto' && 'auto')} style={node.color === 'auto' ? undefined : { background: node.color }} />
-                  ) : node.kind === 'part' ? (
-                    <Box size={14} className="kind-icon" />
-                  ) : (
-                    <Boxes size={14} className="kind-icon" />
-                  )}
-                  <span className="tree-label">{label}</span>
-                  {hasChildren && <span className="tree-count">{node.children.length}</span>}
-                  {drawing && node.kind === 'part' && (
-                    <button
-                      type="button"
-                      className="eye isolate-btn"
-                      aria-label={t('tree.isolate')}
-                      title={t('tree.isolate')}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        isolate(node.id);
-                      }}
-                    >
-                      <Crosshair size={13} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={cls('eye', !node.visible && 'off')}
-                    aria-label={node.visible ? t('tree.hide') : t('tree.show')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setVisible(node.id, !node.visible);
-                    }}
-                  >
-                    {node.visible ? <Eye size={14} /> : <EyeOff size={14} />}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+      {drawing ? (
+        <div className="panel-head">
+          <Layers size={16} />
+          <b>{t('tree.layers')}</b>
+          <span className="muted">{countParts(tree)}</span>
+          <div className="spacer" />
+          <IconButton label={t('tree.showAll')} onClick={showAll} tipSide="none" className="sm">
+            <Eye size={15} />
+          </IconButton>
+          <IconButton label={t('tree.hideAll')} onClick={hideAll} tipSide="none" className="sm">
+            <EyeOff size={15} />
+          </IconButton>
+          <IconButton label={t('tree.invertVisibility')} onClick={invertVisibility} tipSide="none" className="sm">
+            <ArrowLeftRight size={15} />
+          </IconButton>
         </div>
-      </div>
+      ) : (
+        <div className="panel-head tabs-head">
+          <button type="button" className={cls('tab', tab === 'tree' && 'active')} onClick={() => setLeftTab('tree')}>
+            <ListTree size={14} />
+            {t('tab.tree')}
+          </button>
+          <button type="button" className={cls('tab', tab === 'animation' && 'active')} onClick={() => setLeftTab('animation')}>
+            <Film size={14} />
+            {t('tab.animation')}
+          </button>
+          <div className="spacer" />
+          <span className="muted">{countParts(tree)}</span>
+          <IconButton label={t('common.close')} onClick={() => setState({ panels: { ...panels, tree: false } })} tipSide="none" className="sm">
+            <X size={15} />
+          </IconButton>
+        </div>
+      )}
+      {tab === 'animation' ? (
+        <AnimationTab />
+      ) : (
+        <>
+          <div className={cls('tree-search-row', drawing && 'drawing-only')}>
+            <div className="search">
+              <Search size={14} />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('tree.search')} spellCheck={false} />
+              {query && (
+                <button type="button" className="search-clear" onClick={() => setQuery('')} aria-label={t('common.close')}>
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+            {!drawing && (
+              <div className="tree-actions">
+                <IconButton label={t('tree.expandAll')} onClick={expandAll} tipSide="none" className="sm">
+                  <ChevronsUpDown size={14} />
+                </IconButton>
+                <IconButton label={t('tree.collapseAll')} onClick={() => setExpanded(new Set([tree.id]))} tipSide="none" className="sm">
+                  <ChevronsDownUp size={14} />
+                </IconButton>
+                <IconButton label={t('tree.showAll')} onClick={showAll} tipSide="none" className="sm">
+                  <Eye size={14} />
+                </IconButton>
+              </div>
+            )}
+          </div>
+          <div className="tree-list" ref={listRef} role="tree" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+            {rows.length === 0 && <div className="empty-hint">{t('tree.noMatch')}</div>}
+            <div style={virtualized ? { height: rows.length * rowHeight, position: 'relative' } : undefined}>
+              <div style={virtualized ? { transform: `translateY(${start * rowHeight}px)` } : undefined}>
+                {visibleRows.map(({ node, depth, expanded: isOpen, effectiveVisible }) => {
+                  const hasChildren = node.children.length > 0;
+                  const label = nodeLabel(node, t);
+                  return (
+                    <div
+                      key={node.id}
+                      role="treeitem"
+                      aria-selected={selection === node.id}
+                      aria-expanded={hasChildren ? isOpen : undefined}
+                      data-node-id={node.id}
+                      className={cls('tree-row', selection === node.id && 'selected', !effectiveVisible && 'is-hidden')}
+                      style={{ paddingLeft: 6 + depth * 14 }}
+                      onClick={() => select(node.id)}
+                      onDoubleClick={() => focusObject(node.id)}
+                      title={label}
+                    >
+                      <button
+                        type="button"
+                        className="twisty"
+                        tabIndex={-1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (hasChildren) toggle(node.id);
+                        }}
+                      >
+                        {hasChildren && (isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
+                      </button>
+                      {node.color ? (
+                        // 图纸图层：显示图层颜色（7 号色跟随主题）
+                        <span className={cls('layer-swatch', node.color === 'auto' && 'auto')} style={node.color === 'auto' ? undefined : { background: node.color }} />
+                      ) : node.kind === 'part' ? (
+                        <Box size={14} className="kind-icon" />
+                      ) : (
+                        <Boxes size={14} className="kind-icon" />
+                      )}
+                      <span className="tree-label">{label}</span>
+                      {hasChildren && <span className="tree-count">{node.children.length}</span>}
+                      {drawing && node.kind === 'part' && (
+                        <button
+                          type="button"
+                          className="eye isolate-btn"
+                          aria-label={t('tree.isolate')}
+                          title={t('tree.isolate')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            isolate(node.id);
+                          }}
+                        >
+                          <Crosshair size={13} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={cls('eye', !node.visible && 'off')}
+                        aria-label={node.visible ? t('tree.hide') : t('tree.show')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setVisible(node.id, !node.visible);
+                        }}
+                      >
+                        {node.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
     </aside>
   );
 }

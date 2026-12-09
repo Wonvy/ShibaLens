@@ -265,6 +265,8 @@ export interface ViewerEventMap {
   projection: Projection;
   /** 二维图纸旋转锁定变化 */
   drawing2dLock: boolean;
+  /** 装配动画状态变化 */
+  assembly: AssemblyState;
 }
 
 /** 相机状态（画面同步用）：世界坐标下的相机位置和观察目标 */
@@ -369,4 +371,81 @@ export interface RenderImageOptions {
   samples: number;
   signal?: AbortSignal;
   onProgress?: (ratio: number) => void;
+}
+
+// ───────────────────────── 装配动画 ─────────────────────────
+
+/** 零件插入方式 */
+export type AssemblyInsertMode = 'radial' | 'top' | 'front' | 'scale';
+
+/** 模型旋转轴（世界坐标系：Y 轴水平旋转，X 轴俯仰，Z 轴翻滚） */
+export type AssemblyRotationAxis = 'y' | 'x' | 'z';
+
+export interface AssemblyConfig {
+  /** 按插入顺序排列的步骤：每个步骤包含一个或多个零件 id，同组内的零件同时出现 */
+  steps: number[][];
+  /** 每个步骤插入耗时（秒） */
+  stepDuration: number;
+  /** 全部插完后的停留时间（秒） */
+  endHold: number;
+  /** 零件插入方向 / 方式 */
+  insertMode: AssemblyInsertMode;
+  /** 插入飞入距离（相对模型包围球半径的倍数） */
+  insertDistance: number;
+  /** 播放时是否旋转模型 */
+  rotate: boolean;
+  /** 旋转轴 */
+  rotationAxis: AssemblyRotationAxis;
+  /** 整段动画累计旋转角度（度） */
+  rotationDegrees: number;
+  /** 旋转方向（1 正向，-1 反向） */
+  rotationDirection: 1 | -1;
+}
+
+export interface AssemblyPartMeta {
+  id: number;
+  name: string;
+  nameKey?: string;
+  /** 从模型属性中读取到的默认说明（如果有） */
+  description: string;
+  /** 所属直接父组件名称（位于根节点下时为空） */
+  assemblyName: string;
+  /** 零件包围盒中心在世界 Y 轴的高度（用于从下到上排序） */
+  centerY: number;
+  /** 零件中心到模型中心的距离（用于由内向外排序） */
+  radialDist: number;
+}
+
+export interface AssemblyState {
+  /** 动画是否处于激活状态（正在播放或停留在某一帧） */
+  active: boolean;
+  playing: boolean;
+  loop: boolean;
+  /** 当前播放时间（秒） */
+  time: number;
+  /** 总时长（秒） */
+  duration: number;
+  /** 归一化进度 0..1 */
+  progress: number;
+  /** 当前正在插入的步骤索引（0..S-1），未激活或结尾完成态时为 -1 */
+  stepIndex: number;
+  /** 当前正在同时插入的零件 id 列表 */
+  activePartIds: number[];
+  /** 当前步骤首个零件 id（兼容快速索引） */
+  activePartId: number | null;
+  /** 已插入完成的步骤数 */
+  insertedCount: number;
+  /** 总步骤数（每组计 1 步） */
+  totalSteps: number;
+  /** 参与动画的总零件数 */
+  totalParts: number;
+  /** 是否进入结尾完成态 */
+  completed: boolean;
+}
+
+export interface ScreenAnchor {
+  /** 归一化视口坐标 0..1（左上角为 0,0） */
+  x: number;
+  y: number;
+  visible: boolean;
 }

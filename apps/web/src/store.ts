@@ -1,9 +1,14 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
 import {
+  DEFAULT_ASSEMBLY_CONFIG,
   DEFAULT_CLIP,
   DEFAULT_ILLUSTRATION,
   DEFAULT_RENDER_SETTINGS,
+  IDLE_ASSEMBLY_STATE,
+  type AssemblyInsertMode,
+  type AssemblyRotationAxis,
+  type AssemblyState,
   type CameraState,
   type ClipState,
   type DisplayMode,
@@ -20,14 +25,94 @@ import {
   type Projection,
   type RenderMode,
   type RenderSettings,
+  type ScreenAnchor,
   type TreeNode,
 } from '@shibalens/core';
+import type { AnimationExportFormat } from './export/animationExport';
+import type { AssemblyTextStyle } from './export/assemblyOverlay';
 
 export interface CameraBookmark {
   id: string;
   name: string;
   camera: CameraState;
 }
+
+export interface AssemblyPartItem {
+  id: number;
+  defaultName: string;
+  nameKey?: string;
+  /** 单件自定义名称（拆分组时可无损保留） */
+  customName: string;
+  /** 单件说明（拆分组时可无损保留） */
+  description: string;
+  /** 用于按模型名称持久化顺序与分组的稳定键 */
+  persistKey: string;
+  /** 模型树中直接父组件名称（位于根节点下时为空） */
+  assemblyName: string;
+  /** 零件世界 Y 中心（从下到上排序用） */
+  centerY: number;
+  /** 零件中心到模型中心距离（由内向外排序用） */
+  radialDist: number;
+}
+
+export interface AssemblyStepItem {
+  /** 步骤唯一标识（单件或分组） */
+  stepId: string;
+  /** 本步骤包含的零件列表（>= 2 个即分组，播放时同时出现） */
+  parts: AssemblyPartItem[];
+  /** 用户自定义显示名称（单件或分组；为空时自动生成默认名） */
+  customName: string;
+  /** 插入该零件或分组时展示的说明文本 */
+  description: string;
+  /** 是否参与动画播放与导出 */
+  enabled: boolean;
+}
+
+export type AssemblyListView = 'list' | 'thumbs' | 'grid';
+
+export interface AssemblyUiSettings {
+  stepDuration: number;
+  endHold: number;
+  insertMode: AssemblyInsertMode;
+  insertDistance: number;
+  rotate: boolean;
+  rotationAxis: AssemblyRotationAxis;
+  rotationDegrees: number;
+  rotationDirection: 1 | -1;
+  loop: boolean;
+  showText: boolean;
+  textStyle: AssemblyTextStyle;
+  listView: AssemblyListView;
+  exportFormat: AnimationExportFormat;
+  exportWidth: number;
+  exportFps: number;
+}
+
+export interface SavedAssemblyStepPreset {
+  keys: string[];
+  customName?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
+export interface SavedAssemblyPreset {
+  /** 新版：支持分组步骤 */
+  steps?: SavedAssemblyStepPreset[];
+  /** 旧版兼容字段 */
+  order?: string[];
+  items?: Record<string, { customName?: string; description?: string; enabled?: boolean }>;
+}
+
+export const DEFAULT_ASSEMBLY_SETTINGS: AssemblyUiSettings = {
+  ...DEFAULT_ASSEMBLY_CONFIG,
+  loop: true,
+  showText: true,
+  textStyle: 'bottom',
+  listView: 'thumbs',
+  exportFormat: 'gif',
+  exportWidth: 640,
+  exportFps: 15,
+};
 import { navPreset, type NavPresetId } from './navigation';
 import type { LoadProgress, MeshQuality } from '@shibalens/loaders';
 import { getPlatform, type MaterialLibrary, type RecentEntry , type DetectedFolder } from '@shibalens/platform';
@@ -89,6 +174,8 @@ export interface AppState {
   panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; parts: boolean; clip: boolean };
   /** 左右侧边栏宽度（px） */
   panelWidths: { left: number; right: number };
+  /** 左侧面板显示哪个标签页（模型树 / 动画） */
+  leftTab: 'tree' | 'animation';
   /** 右侧面板显示哪个标签页 */
   rightTab: 'info' | 'material' | 'render';
   customMaterials: MaterialDef[];
@@ -188,6 +275,15 @@ export interface AppState {
   /** 平铺时显示编号和尺寸标注 */
   tileLabels: boolean;
 
+  // 装配动画
+  assemblySettings: AssemblyUiSettings;
+  assemblyPresets: Record<string, SavedAssemblyPreset>;
+  assemblySteps: AssemblyStepItem[];
+  assemblyState: AssemblyState;
+  assemblyAnchor: ScreenAnchor | null;
+  /** 正在导出动画（0..1） */
+  assemblyExporting: number | null;
+
   // 测量
   measureTool: MeasureTool;
   measurements: Measurement[];
@@ -255,6 +351,8 @@ const KEYS = {
   panelWidths: 'shibalens.panelWidths',
   drawingBg: 'shibalens.drawingBg',
   cadToolbarCols: 'shibalens.cadToolbarCols',
+  assembly: 'shibalens.assembly',
+  assemblyPresets: 'shibalens.assemblyPresets',
 } as const;
 
 const storage = getPlatform().storage;
@@ -287,6 +385,7 @@ export const useStore = create<AppState>()(() => ({
       right: clampWidth(saved.right, 260, 560, DEFAULT_PANEL_WIDTHS.right),
     };
   })(),
+  leftTab: 'tree',
   rightTab: 'info',
   customMaterials: readJson<MaterialDef[]>(KEYS.materials, []),
   illustration: { ...DEFAULT_ILLUSTRATION, ...readJson<Partial<IllustrationSettings>>(KEYS.illustration, {}) },
@@ -378,6 +477,16 @@ export const useStore = create<AppState>()(() => ({
   tileStack: storage.get(KEYS.tileStack) === '1',
   tileLabels: storage.get(KEYS.tileLabels) !== '0',
 
+  assemblySettings: {
+    ...DEFAULT_ASSEMBLY_SETTINGS,
+    ...readJson<Partial<AssemblyUiSettings>>(KEYS.assembly, {}),
+  },
+  assemblyPresets: readJson<Record<string, SavedAssemblyPreset>>(KEYS.assemblyPresets, {}),
+  assemblySteps: [],
+  assemblyState: { ...IDLE_ASSEMBLY_STATE },
+  assemblyAnchor: null,
+  assemblyExporting: null,
+
   measureTool: 'distance',
   measurements: [],
   measurePending: 0,
@@ -433,6 +542,8 @@ useStore.subscribe((s, prev) => {
   if (s.bookmarks !== prev.bookmarks) storage.set(KEYS.bookmarks, JSON.stringify(s.bookmarks));
   if (s.drawingBg !== prev.drawingBg) storage.set(KEYS.drawingBg, s.drawingBg);
   if (s.cadToolbarCols !== prev.cadToolbarCols) storage.set(KEYS.cadToolbarCols, String(s.cadToolbarCols));
+  if (s.assemblySettings !== prev.assemblySettings) storage.set(KEYS.assembly, JSON.stringify(s.assemblySettings));
+  if (s.assemblyPresets !== prev.assemblyPresets) storage.set(KEYS.assemblyPresets, JSON.stringify(s.assemblyPresets));
 });
 
 export function useT(): TFunction {

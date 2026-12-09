@@ -2,6 +2,12 @@ import * as THREE from 'three';
 import CameraControls from 'camera-controls';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import { Emitter } from './emitter';
+import {
+  AssemblyController,
+  collectAssemblyPartsMeta,
+  computeAssemblyDuration,
+  IDLE_ASSEMBLY_STATE,
+} from './assembly';
 import { ExplodeController } from './explode';
 import { analyzeParts, type PartFrame } from './parts';
 import { PartThumbnails } from './partpreview';
@@ -35,6 +41,9 @@ import {
   triangleCount,
 } from './model';
 import type {
+  AssemblyConfig,
+  AssemblyPartMeta,
+  AssemblyState,
   CameraState,
   ClipState,
   DisplayMode,
@@ -50,6 +59,7 @@ import type {
   RenderImageOptions,
   RenderMode,
   RenderSettings,
+  ScreenAnchor,
   TextureResolver,
   MeasureFormatter,
   MeasureTool,
@@ -261,8 +271,15 @@ export class Viewer {
   private readonly orthoCam: THREE.OrthographicCamera;
   private readonly controls: CameraControls;
   private readonly headlight = new THREE.DirectionalLight(0xffffff, 1.4);
+  /** 装配动画绕模型中心旋转用的枢轴（未开启动画时保持单位变换） */
+  private readonly animPivot = new THREE.Group();
   /** 处理 Z 轴朝上的模型：整体旋转到 three.js 的 Y 轴朝上 */
   private readonly wrapper = new THREE.Group();
+  private readonly assembly = new AssemblyController();
+  private assemblyConfig: AssemblyConfig | null = null;
+  private assemblyState: AssemblyState = { ...IDLE_ASSEMBLY_STATE };
+  private assemblyLoop = true;
+  private assemblyCapturing = false;
   private envTexture: THREE.Texture;
   private customEnvironment: THREE.Texture | null = null;
   private renderSettings: RenderSettings = { ...DEFAULT_RENDER_SETTINGS };
@@ -361,7 +378,8 @@ export class Viewer {
     this.perspCam = new THREE.PerspectiveCamera(40, width / height, 0.01, 1000);
     this.perspCam.position.set(3, 2.5, 3);
     this.orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
-    this.scene.add(this.perspCam, this.orthoCam, this.wrapper);
+    this.animPivot.add(this.wrapper);
+    this.scene.add(this.perspCam, this.orthoCam, this.animPivot);
     this.attachHeadlight(this.perspCam);
 
     this.envTexture = createEnvironment(DEFAULT_RENDER_SETTINGS.environment as 'neutral');
@@ -500,6 +518,7 @@ export class Viewer {
     this.events.emit('measure', []);
     this.events.emit('measurePending', 0);
     this.clearDrawingHighlight();
+    if (this.assembly.active || this.assemblyState.playing) this.stopAssembly();
     if (this.selectedId !== null) {
       this.selectedId = null;
       this.events.emit('selection', null);
@@ -516,6 +535,9 @@ export class Viewer {
   clearModel(): void {
     if (!this.model) return;
     this.clearDrawingHighlight();
+    this.assembly.reset();
+    this.assemblyConfig = null;
+    this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop };
     this.clip = { ...DEFAULT_CLIP };
     this.tile.reset();
     this.tileAnim = null;
@@ -564,6 +586,7 @@ export class Viewer {
     this.updateClipPlane();
     this.events.emit('model', null);
     this.events.emit('tree', null);
+    this.events.emit('assembly', { ...this.assemblyState });
     this.needsRender = true;
   }
 
@@ -574,11 +597,13 @@ export class Viewer {
   /** 修改上方向（用户发现模型躺倒时可以手动切换） */
   setUpAxis(axis: 'Y' | 'Z'): void {
     if (!this.model || !this.info) return;
+    if (this.assembly.active) this.stopAssembly();
     const factor = this.explodeFactor;
     this.explode.reset();
     const tiled = this.tile.active;
     this.tile.reset();
     this.info = { ...this.info, upAxis: axis };
+    this.thumbCache.clear();
     this.wrapper.rotation.set(axis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.updateMatrixWorld(true);
     // 平铺是按世界坐标摆的：换了上方向要重新摆
@@ -1116,6 +1141,15 @@ export class Viewer {
     if (o) this.fitBox(boxOf(o, true), animate);
   }
 
+  fitObjects(ids: number[], animate = true): void {
+    const combined = new THREE.Box3();
+    for (const id of ids) {
+      const o = this.getObject(id);
+      if (o) combined.union(boxOf(o, false));
+    }
+    if (!combined.isEmpty()) this.fitBox(combined, animate);
+  }
+
   private fitBox(box: THREE.Box3, animate: boolean): void {
     if (box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
@@ -1159,7 +1193,8 @@ export class Viewer {
 
   private applyExplode(factor: number): void {
     if (!this.model) return;
-    // 爆炸和平铺都要从原始位置开始算，不能同时进行
+    // 爆炸、平铺和装配动画都要从原始位置开始算，不能同时进行
+    if (factor > 0 && this.assembly.active) this.stopAssembly();
     if (factor > 0 && this.tile.active) this.stopTile();
     this.explode.apply(this.model, this.explodeMode, factor, this.wrapper.quaternion);
     this.explodeFactor = factor;
@@ -1213,12 +1248,31 @@ export class Viewer {
     return url;
   }
 
-  /** 材质变了：相同零件的分组可能也变了，清单要重新算 */
+  /** 渲染任意零件或零件分组的透明背景 PNG 缩略图（供动画选项卡使用） */
+  objectThumbnail(ids: number[], width = 128, height = 96): string {
+    if (!this.model || !ids.length) return '';
+    const key = `obj:${ids.join(',')}:${width}x${height}`;
+    const hit = this.thumbCache.get(key);
+    if (hit) return hit;
+    const objects: THREE.Object3D[] = [];
+    for (const id of ids) {
+      const obj = this.getObject(id);
+      if (obj) objects.push(obj);
+    }
+    if (!objects.length) return '';
+    const url = this.assembly.withRestPose(ids, (corr) =>
+      (this.partThumbs ??= new PartThumbnails()).renderObjects(objects, width, height, corr),
+    );
+    if (url) this.thumbCache.set(key, url);
+    return url;
+  }
+
+  /** 材质变了：相同零件的分组可能也变了，清单和缩略图缓存都要清掉 */
   private invalidateParts(): void {
+    this.thumbCache.clear();
     if (!this.parts && !this.partsTask) return;
     this.parts = null;
     this.partsTask = null;
-    this.thumbCache.clear();
     this.events.emit('parts', null);
   }
 
@@ -1284,6 +1338,7 @@ export class Viewer {
 
   private prepareTile(): void {
     if (!this.model || !this.parts) return;
+    if (this.assembly.active) this.stopAssembly();
     // 平铺要从原始位置开始算：先收回爆炸
     if (this.explodeFactor > 0 || this.explodeAnim) {
       this.explodeAnim = null;
@@ -1329,6 +1384,279 @@ export class Viewer {
     const entry = this.parts.report.parts.find((p) => p.id === id);
     if (entry && this.tileOptions.stack) return new Set(this.parts.report.groups[entry.group].ids);
     return new Set([id]);
+  }
+
+  // ───────────────────────── 装配动画 ─────────────────────────
+
+  /** 返回当前模型所有零件的基础信息（用于动画选项卡初始化顺序与说明） */
+  getAssemblyParts(): AssemblyPartMeta[] {
+    if (!this.model || this.info?.flat) return [];
+    return collectAssemblyPartsMeta(this.model);
+  }
+
+  getAssemblyState(): AssemblyState {
+    return { ...this.assemblyState };
+  }
+
+  /** 更新装配动画配置（零件分组与顺序、旋转参数、插入方式等）；正在预览时立即生效 */
+  setAssemblyConfig(config: AssemblyConfig): void {
+    const normalizedSteps = config.steps.map((g) => [...g]).filter((g) => g.length > 0);
+    this.assemblyConfig = { ...config, steps: normalizedSteps };
+    const totalSteps = normalizedSteps.length;
+    const totalParts = normalizedSteps.reduce((sum, g) => sum + g.length, 0);
+    const duration = computeAssemblyDuration(totalSteps, config.stepDuration, config.endHold);
+
+    if (this.assembly.active && this.model) {
+      if (totalSteps === 0) {
+        this.stopAssembly();
+        return;
+      }
+      const prevProgress = this.assemblyState.progress;
+      const wasPlaying = this.assemblyState.playing;
+      this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, this.assemblyConfig);
+      const nextTime = prevProgress * this.assembly.duration;
+      this.assemblyState = this.assembly.apply(nextTime, wasPlaying, this.assemblyLoop);
+      if (this.clip.enabled) this.updateClipPlane();
+      this.markSceneDirty();
+      this.needsRender = true;
+      this.events.emit('assembly', { ...this.assemblyState });
+      return;
+    }
+
+    this.assemblyState = {
+      ...IDLE_ASSEMBLY_STATE,
+      loop: this.assemblyLoop,
+      duration,
+      totalSteps,
+      totalParts,
+    };
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  private ensureAssemblyReady(): boolean {
+    if (!this.model || this.info?.flat || !this.assemblyConfig || this.assemblyConfig.steps.length === 0) return false;
+    if (this.renderMode === 'pathtrace') void this.setRenderMode('raster');
+    if (this.explodeFactor > 0 || this.explodeAnim) {
+      this.explodeAnim = null;
+      this.explode.reset();
+      this.explodeFactor = 0;
+      this.events.emit('explode', 0);
+    }
+    if (this.tile.active) this.stopTile();
+    if (!this.assembly.active) {
+      this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, this.assemblyConfig);
+    }
+    return this.assembly.active;
+  }
+
+  playAssembly(options: { restart?: boolean; loop?: boolean } = {}): void {
+    if (options.loop !== undefined) this.assemblyLoop = options.loop;
+    if (!this.ensureAssemblyReady()) return;
+    if (this.selectedId !== null) this.select(null);
+    const dur = this.assembly.duration;
+    const startTime =
+      options.restart || !this.assemblyState.active || this.assemblyState.time >= dur - 1e-4 ? 0 : this.assemblyState.time;
+    this.assemblyState = this.assembly.apply(startTime, true, this.assemblyLoop);
+    if (this.clip.enabled) this.updateClipPlane();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  pauseAssembly(): void {
+    if (!this.assemblyState.playing) return;
+    this.assemblyState = { ...this.assemblyState, playing: false };
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  setAssemblyLoop(loop: boolean): void {
+    this.assemblyLoop = loop;
+    this.assemblyState = { ...this.assemblyState, loop };
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  /** 拖动时间轴：normalized=true 时 value 为 0..1，否则为秒 */
+  seekAssembly(value: number, normalized = true): void {
+    if (!this.ensureAssemblyReady()) return;
+    const dur = this.assembly.duration;
+    const time = normalized ? THREE.MathUtils.clamp(value, 0, 1) * dur : THREE.MathUtils.clamp(value, 0, dur);
+    this.assemblyState = this.assembly.apply(time, this.assemblyState.playing, this.assemblyLoop);
+    if (this.clip.enabled) this.updateClipPlane();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  /** 单步切换上/下一个零件（暂停并定位到该零件到位瞬间，方便查看说明） */
+  stepAssembly(deltaSteps: number): void {
+    if (!this.ensureAssemblyReady() || !this.assemblyConfig) return;
+    const total = this.assembly.totalSteps;
+    if (total <= 0) return;
+    const cur = !this.assemblyState.active
+      ? deltaSteps > 0
+        ? -1
+        : total
+      : this.assemblyState.completed
+        ? total
+        : this.assemblyState.stepIndex;
+    const next = THREE.MathUtils.clamp(cur + deltaSteps, 0, total - 1);
+    const stepDur = Math.max(0.05, this.assemblyConfig.stepDuration);
+    const time = (next + 0.82) * stepDur;
+    this.assemblyState = this.assembly.apply(time, false, this.assemblyLoop);
+    if (this.clip.enabled) this.updateClipPlane();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  /** 停止装配动画，无损恢复所有零件的位置、显隐和旋转姿态 */
+  stopAssembly(): void {
+    const hadActive = this.assembly.active || this.assemblyState.active || this.assemblyState.playing;
+    this.assembly.reset();
+    const totalSteps = this.assemblyConfig?.steps.length ?? 0;
+    const totalParts = this.assemblyConfig?.steps.reduce((sum, g) => sum + g.length, 0) ?? 0;
+    const duration = this.assemblyConfig
+      ? computeAssemblyDuration(totalSteps, this.assemblyConfig.stepDuration, this.assemblyConfig.endHold)
+      : 0;
+    this.assemblyState = {
+      ...IDLE_ASSEMBLY_STATE,
+      loop: this.assemblyLoop,
+      duration,
+      totalSteps,
+      totalParts,
+    };
+    if (hadActive) {
+      if (this.clip.enabled) this.updateClipPlane();
+      this.markSceneDirty();
+      this.needsRender = true;
+      this.events.emit('tree', null);
+    }
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
+  /** 把单个零件或分组当前的目标装配中心投影到视口归一化坐标（0..1），用于 3D 跟随说明标注 */
+  getPartsScreenAnchor(partIds: number[]): ScreenAnchor | null {
+    if (!this.model || !partIds.length) return null;
+    let world: THREE.Vector3 | null = null;
+    if (this.assembly.active) {
+      world = this.assembly.getPartsWorldAnchor(partIds);
+    } else {
+      const box = new THREE.Box3();
+      for (const id of partIds) {
+        const obj = this.getObject(id);
+        if (obj) box.union(boxOf(obj, false));
+      }
+      if (!box.isEmpty()) world = box.getCenter(new THREE.Vector3());
+    }
+    if (!world) return null;
+    this.camera.updateMatrixWorld();
+    const p = world.clone().project(this.camera);
+    return {
+      x: (p.x + 1) * 0.5,
+      y: (1 - p.y) * 0.5,
+      visible: p.z >= -1 && p.z <= 1,
+    };
+  }
+
+  /**
+   * 离线逐帧渲染装配动画会话（供 GIF / WebM 导出器使用）。
+   * 期间锁定实时渲染循环、按需调整分辨率、逐帧同步渲染，finish() 时完整恢复现场。
+   */
+  beginAssemblyCapture(config: AssemblyConfig, targetWidth: number): {
+    width: number;
+    height: number;
+    duration: number;
+    background: string;
+    renderAt: (time: number, ctx: CanvasRenderingContext2D) => { state: AssemblyState; anchor: ScreenAnchor | null };
+    finish: () => void;
+  } | null {
+    if (!this.model || this.info?.flat || !config.steps.length) return null;
+
+    const prevActive = this.assembly.active;
+    const prevState = { ...this.assemblyState };
+    const prevConfig = this.assemblyConfig
+      ? { ...this.assemblyConfig, steps: this.assemblyConfig.steps.map((g) => [...g]) }
+      : null;
+    const prevSelection = this.selectedId;
+    const prevExplode = this.explodeFactor;
+    const prevDpr = this.renderer.getPixelRatio();
+    const vpSize = this.size();
+
+    const width = Math.max(160, Math.round(targetWidth / 2) * 2);
+    const height = Math.max(120, Math.round((width * vpSize.height) / Math.max(1, vpSize.width) / 2) * 2);
+
+    if (this.explodeFactor > 0 || this.explodeAnim) {
+      this.explodeAnim = null;
+      this.explode.reset();
+      this.explodeFactor = 0;
+    }
+    if (this.tile.active) this.stopTile();
+    if (this.selectedId !== null) this.select(null);
+
+    this.assemblyCapturing = true;
+    this.assemblyState = { ...this.assemblyState, playing: false };
+    this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, config);
+
+    const needResize = this.renderer.domElement.width < width || this.renderer.domElement.height < height;
+    if (needResize) {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(width, height, false);
+    }
+
+    const background =
+      this.renderSettings.background === 'color' && !(this.displayMode === 'illustration' && this.renderMode === 'raster')
+        ? this.renderSettings.backgroundColor
+        : this.effectiveScreenshotBackground();
+
+    let finished = false;
+    return {
+      width,
+      height,
+      duration: this.assembly.duration,
+      background,
+      renderAt: (time: number, ctx: CanvasRenderingContext2D) => {
+        const state = this.assembly.apply(time, false, this.assemblyLoop);
+        if (this.clip.enabled) this.updateClipPlane();
+        this.updateClipping();
+        this.renderFrame();
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, width, height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(this.renderer.domElement, 0, 0, width, height);
+        const anchor = state.activePartIds.length ? this.getPartsScreenAnchor(state.activePartIds) : null;
+        return { state, anchor };
+      },
+      finish: () => {
+        if (finished) return;
+        finished = true;
+        if (needResize) {
+          this.renderer.setPixelRatio(prevDpr);
+          this.renderer.setSize(vpSize.width, vpSize.height, false);
+        }
+        this.assembly.reset();
+        this.assemblyConfig = prevConfig;
+        if (prevActive && prevConfig && this.model) {
+          this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, prevConfig);
+          this.assemblyState = this.assembly.apply(prevState.time, false, this.assemblyLoop);
+        } else {
+          const totalSteps = prevConfig?.steps.length ?? 0;
+          const totalParts = prevConfig?.steps.reduce((sum, g) => sum + g.length, 0) ?? 0;
+          const duration = prevConfig
+            ? computeAssemblyDuration(totalSteps, prevConfig.stepDuration, prevConfig.endHold)
+            : 0;
+          this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop, duration, totalSteps, totalParts };
+        }
+        if (prevExplode > 0 && !prevActive) this.applyExplode(prevExplode);
+        if (prevSelection !== null) this.select(prevSelection);
+        if (this.clip.enabled) this.updateClipPlane();
+        this.assemblyCapturing = false;
+        this.markSceneDirty();
+        this.needsRender = true;
+        this.auxPending = true;
+        this.events.emit('assembly', { ...this.assemblyState });
+      },
+    };
   }
 
   // ───────────────────────── 测量 ─────────────────────────
@@ -1928,6 +2256,7 @@ export class Viewer {
   }
 
   setVisible(id: number, visible: boolean): void {
+    if (this.assembly.active) this.stopAssembly();
     const o = this.getObject(id);
     if (!o) return;
     o.visible = visible;
@@ -1939,6 +2268,7 @@ export class Viewer {
 
   /** 只显示这个对象（隔离） */
   isolate(id: number): void {
+    if (this.assembly.active) this.stopAssembly();
     const target = this.getObject(id);
     if (!target || !this.model) return;
     this.setAllVisible(true);
@@ -1951,6 +2281,7 @@ export class Viewer {
   }
 
   showAll(): void {
+    if (this.assembly.active) this.stopAssembly();
     this.setAllVisible(true);
     this.markSceneDirty();
     this.needsRender = true;
@@ -1958,6 +2289,7 @@ export class Viewer {
   }
 
   hideAll(): void {
+    if (this.assembly.active) this.stopAssembly();
     if (!this.model) return;
     for (const part of collectParts(this.model)) part.visible = false;
     this.markSceneDirty();
@@ -1966,6 +2298,7 @@ export class Viewer {
   }
 
   invertVisibility(): void {
+    if (this.assembly.active) this.stopAssembly();
     if (!this.model) return;
     for (const part of collectParts(this.model)) {
       part.visible = !part.visible;
@@ -2140,6 +2473,7 @@ export class Viewer {
     const cam = this.getCameraState();
     const prevModel = this.model;
     this.clearDrawingHighlight();
+    if (this.assembly.active || this.assemblyState.playing) this.stopAssembly();
     if (this.selectedId !== null) {
       this.selectedId = null;
       this.events.emit('selection', null);
@@ -2573,8 +2907,32 @@ export class Viewer {
     const now = performance.now();
     const delta = Math.min((now - this.lastTime) / 1000, 0.1);
     this.lastTime = now;
+    if (this.assemblyCapturing) return;
     const moved = this.controls.update(delta);
     this.viewCube?.update();
+
+    if (this.assembly.active && this.assemblyState.playing) {
+      const dur = this.assembly.duration;
+      if (dur <= 0) {
+        this.assemblyState = { ...this.assemblyState, playing: false };
+        this.events.emit('assembly', { ...this.assemblyState });
+      } else {
+        let nextTime = this.assemblyState.time + delta;
+        let stillPlaying = true;
+        if (nextTime >= dur) {
+          if (this.assemblyLoop) {
+            nextTime = nextTime % dur;
+          } else {
+            nextTime = dur;
+            stillPlaying = false;
+          }
+        }
+        this.assemblyState = this.assembly.apply(nextTime, stillPlaying, this.assemblyLoop);
+        if (this.clip.enabled) this.updateClipPlane();
+        this.needsRender = true;
+        this.events.emit('assembly', { ...this.assemblyState });
+      }
+    }
 
     if (this.explodeAnim) {
       const { from, to, start, duration } = this.explodeAnim;
