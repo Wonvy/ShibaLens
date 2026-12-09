@@ -1,7 +1,7 @@
 {
   "name": "shibalens",
   "private": true,
-  "version": "0.1.21",
+  "version": "0.1.22",
   "description": "ShibaLens — 多格式 3D 文件预览工具（STEP / SKP / OBJ / glTF …）",
   "author": "Wonvy",
   "license": "GPL-3.0-or-later",

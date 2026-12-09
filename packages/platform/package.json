@@ -1,6 +1,6 @@
 {
   "name": "@shibalens/platform",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "private": true,
   "type": "module",
   "description": "平台抽象层：文件打开/保存、本地存储。Web 实现在此，桌面端（Tauri）后续提供另一实现",
