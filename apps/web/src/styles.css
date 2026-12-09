@@ -654,7 +654,7 @@ p {
 
 .side-panel {
   position: absolute;
-  top: 70px;
+  top: var(--panel-top, 70px);
   bottom: 56px;
   z-index: 10;
   display: flex;
@@ -3371,10 +3371,10 @@ body {
     display: block;
   }
 
-  /* 工具栏在手机上会换成三行 */
+  /* 工具栏折行后由 --panel-top 动态避让 */
   .side-panel,
   .side-panel.right {
-    top: 190px;
+    top: var(--panel-top, 190px);
   }
 
   .explode-panel {
@@ -3570,10 +3570,6 @@ body {
     order: 10;
     margin: 0;
   }
-
-  .side-panel {
-    top: 124px;
-  }
 }
 
 @media (max-width: 760px) {
@@ -3672,7 +3668,7 @@ body {
 
 .viewcube {
   position: absolute;
-  top: 66px;
+  top: calc(var(--panel-top, 70px) - 4px);
   right: 12px;
   z-index: 8;
   transition:
@@ -6661,7 +6657,7 @@ body {
 
 .assembly-caption.pos-top {
   left: 50%;
-  top: 68px;
+  top: var(--panel-top, 68px);
   transform: translateX(-50%);
 }
 

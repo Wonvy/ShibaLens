@@ -123,6 +123,28 @@ function useShortcuts() {
   }, []);
 }
 
+/** 实时监测顶部工具栏下边缘，避免工具栏折行时遮挡左右侧边栏标签与视图立方体 */
+function useTopbarBottom(): number {
+  const [bottom, setBottom] = useState(70);
+  useEffect(() => {
+    const bar = document.querySelector('.topbar');
+    if (!bar) return;
+    const update = () => {
+      const rect = bar.getBoundingClientRect();
+      setBottom(Math.max(66, Math.round(rect.bottom + 10)));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(bar);
+    window.addEventListener('resize', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+  return bottom;
+}
+
 /**
  * 四视图的可用区域：避开顶栏、左右面板和底部状态栏（面板是浮在视口上的，四视图不应该被挡住）。
  * 结果写成 CSS 变量，四个格子的位置在 styles.css 里用 calc 算。
@@ -227,9 +249,11 @@ export function App() {
     !panels.clip &&
     !panels.measure &&
     ((panels.tree && leftTab === 'animation') || assemblyActive || assemblyExporting !== null);
+  const topbarBottom = useTopbarBottom();
   const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
   const appStyle: CSSProperties = {
     ...quadInsets,
+    ['--panel-top' as string]: `${topbarBottom}px`,
     ['--right-panel-w' as string]: `${panelWidths.right}px`,
   };
   const dragging = useFileDrop();

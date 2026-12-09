@@ -1,4 +1,4 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, Film, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
 import { useEffect, useState, type MouseEvent } from 'react';
 import type { StandardView } from '@shibalens/core';
 import { getPlatform } from '@shibalens/platform';
@@ -39,6 +39,7 @@ import {
   toggleDrawing2dLock,
   toggleDrawingSearch,
   toggleLayout,
+  toggleLeftTab,
   togglePanel,
   togglePartsMode,
   toggleRightTab,
@@ -67,7 +68,9 @@ export function TopBar() {
   const displayMode = useStore((s) => s.displayMode);
   const projection = useStore((s) => s.projection);
   const panels = useStore((s) => s.panels);
+  const leftTab = useStore((s) => s.leftTab);
   const rightTab = useStore((s) => s.rightTab);
+  const assemblyActive = useStore((s) => s.assemblyState.active);
   const themePref = useStore((s) => s.themePref);
   const lang = useStore((s) => s.lang);
   const customPacks = useStore((s) => s.customPacks);
@@ -471,9 +474,22 @@ export function TopBar() {
       <div className="panel topbar-group topbar-right">
         {model && (
           <>
-            <IconButton label={drawing ? t('tree.layers') : t('toolbar.tree')} active={panels.tree && !panels.parts} onClick={() => togglePanel('tree')}>
+            <IconButton
+              label={drawing ? t('tree.layers') : t('toolbar.tree')}
+              active={panels.tree && !panels.parts && (drawing || leftTab === 'tree')}
+              onClick={() => (drawing ? togglePanel('tree') : toggleLeftTab('tree'))}
+            >
               {drawing ? <Layers size={18} /> : <ListTree size={18} />}
             </IconButton>
+            {!drawing && (
+              <IconButton
+                label={t('toolbar.animation')}
+                active={(panels.tree && !panels.parts && leftTab === 'animation') || assemblyActive}
+                onClick={() => toggleLeftTab('animation')}
+              >
+                <Film size={18} />
+              </IconButton>
+            )}
             <IconButton label={t('toolbar.info')} active={panels.info && rightTab === 'info'} onClick={() => toggleRightTab('info')}>
               <Info size={18} />
             </IconButton>

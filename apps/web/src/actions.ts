@@ -1930,6 +1930,41 @@ function applyStepsUpdate(steps: AssemblyStepItem[], persist = true): void {
   viewer?.setAssemblyConfig(buildAssemblyConfig(cleaned, settings));
 }
 
+/** 工具栏上的模型树 / 动画按钮：同一个标签再点一次就收起左栏 */
+export function toggleLeftTab(tab: 'tree' | 'animation'): void {
+  const { panels, leftTab, model } = getState();
+  if (tab === 'animation' && model?.flat) return;
+  if (panels.parts) {
+    void setPartsMode(false);
+    setState({
+      panels: {
+        ...getState().panels,
+        tree: true,
+        parts: false,
+        info: isNarrow() ? false : panels.info,
+        ...(tab === 'animation' ? { explode: false, clip: false, measure: false } : {}),
+      },
+      leftTab: tab,
+    });
+    if (tab === 'animation') viewer?.setMeasureTool(null);
+    return;
+  }
+  if (panels.tree && (model?.flat || leftTab === tab)) {
+    setState({ panels: { ...panels, tree: false } });
+    return;
+  }
+  setState({
+    panels: {
+      ...panels,
+      tree: true,
+      info: isNarrow() ? false : panels.info,
+      ...(tab === 'animation' ? { explode: false, clip: false, measure: false } : {}),
+    },
+    leftTab: tab,
+  });
+  if (tab === 'animation') viewer?.setMeasureTool(null);
+}
+
 export function setLeftTab(tab: 'tree' | 'animation'): void {
   if (tab === 'animation' && getState().model?.flat) return;
   if (tab === 'animation') {
