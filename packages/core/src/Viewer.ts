@@ -618,8 +618,11 @@ export class Viewer {
   }
 
   setIllustration(patch: Partial<IllustrationSettings>): void {
-    this.illustration = { ...this.illustration, ...patch };
-    if (this.displayMode === 'illustration') this.refreshMaterials();
+    const prev = this.illustration;
+    this.illustration = { ...prev, ...patch };
+    if (this.displayMode === 'illustration' && (this.illustration.fill !== prev.fill || this.illustration.tangentEdges !== prev.tangentEdges)) {
+      this.refreshMaterials();
+    }
     this.needsRender = true;
   }
 
@@ -2997,6 +3000,7 @@ export class Viewer {
     element: HTMLElement = this.renderer.domElement,
   ): THREE.Intersection | null {
     if (!this.model) return null;
+    this.model.updateMatrixWorld(false);
     const rect = element.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, camera);
@@ -3004,11 +3008,37 @@ export class Viewer {
     const target = this.controls.getTarget(new THREE.Vector3());
     this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 * pxScale };
     const candidates: THREE.Object3D[] = [];
+    const ray = this.raycaster.ray;
+    const worldSphere = new THREE.Sphere();
+    const invMatrix = new THREE.Matrix4();
+    const localRay = new THREE.Ray();
     forEachRenderable(
       this.model,
       (o) => {
         if (o.userData.slAnnotation === true && !includeAnnotations) return;
-        if (isRenderableMesh(o) && !o.geometry.boundsTree) o.geometry.computeBoundsTree();
+        if (isRenderableMesh(o)) {
+          const isInstanced = (o as THREE.InstancedMesh).isInstancedMesh === true;
+          const isSkinned = (o as THREE.SkinnedMesh).isSkinnedMesh === true;
+          if (!isInstanced && !isSkinned) {
+            if (Math.abs(o.matrixWorld.determinant()) < 1e-18) return;
+            const g = o.geometry;
+            if (!g.boundingSphere) g.computeBoundingSphere();
+            if (g.boundingSphere) {
+              worldSphere.copy(g.boundingSphere).applyMatrix4(o.matrixWorld);
+              if (!ray.intersectsSphere(worldSphere)) return;
+            }
+            if (!g.boundingBox) g.computeBoundingBox();
+            if (g.boundingBox) {
+              invMatrix.copy(o.matrixWorld).invert();
+              localRay.copy(ray).applyMatrix4(invMatrix);
+              if (!localRay.intersectsBox(g.boundingBox)) return;
+            }
+          }
+          // 仅对射线真正穿过包围盒且面数较多的网格按需构建 BVH，避免首次点击遍历整个装配体造成卡顿
+          if (!o.geometry.boundsTree && triangleCount(o.geometry) >= 256) {
+            o.geometry.computeBoundsTree();
+          }
+        }
         candidates.push(o);
       },
       true,

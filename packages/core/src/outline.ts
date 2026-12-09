@@ -8,10 +8,12 @@
  * - 深度跳变：前面的零件挡住后面的零件，或者曲面自己转过去（圆柱侧面的轮廓）；只画单侧像素，避免细小文字/筋条双倍发粗
  * - 法线跳变：折边（仅粗线模式启用，单侧判定避免叠加双线）
  *
- * 抗锯齿与细线精度：
- * - 低/中 DPR 屏幕（1× / 1.25× / 1.5×）使用 2×2 超采样离屏缓冲，使无法 MSAA 的深度缓冲同样具备 4× 抗锯齿，
- *   并支持 0.4–1.0 CSS px 的精细亚像素线宽；
- * - 高 DPR 屏幕（≥ 1.75×）本身已有足够子像素密度，使用 1× + 4× MSAA 兼顾清晰度与性能。
+ * 性能与抗锯齿：
+ * - 低/中 DPR 屏幕（1× / 1.25× / 1.5×）使用 2×2 超采样离屏缓冲：先输出 1 通道 R8 边缘掩码，
+ *   再靠一次硬件线性采样直接完成 2×2 子像素平均，既让深度轮廓获得 4× 抗锯齿与 0.4–1.0 CSS px 细线，
+ *   又避免在单 Pass 里展开 4 份边缘采样导致 Windows D3D11/FXC 编译卡顿数秒；
+ * - 全部采样使用显式 mip 0（texture2DLodEXT），消除梯度分支展开警告并启用真正的背景/圈数早退。
+ * - 高 DPR 屏幕（≥ 1.75×）本身已有足够子像素密度，使用 1× + 4× MSAA 并直接叠画到屏幕。
  */
 import * as THREE from 'three';
 
@@ -111,7 +113,7 @@ void main() {
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }`;
 
-const fragmentShader = /* glsl */ `
+const edgeFragmentShader = /* glsl */ `
 #include <packing>
 uniform sampler2D tNormal;
 uniform sampler2D tDepth;
@@ -124,12 +126,14 @@ uniform float innerWidth;
 uniform float outerWidth;
 uniform float creaseCos;
 uniform float useCreases;
-uniform float supersample;
+uniform int outerRings;
+uniform int innerTaps;
 uniform vec3 lineColor;
+uniform float maskOnly;
 varying vec2 vUv;
 
 float viewDepth(vec2 uv) {
-  float d = texture2D(tDepth, uv).x;
+  float d = texture2DLodEXT(tDepth, uv, 0.0).x;
   return isOrtho > 0.5
     ? -orthographicDepthToViewZ(d, cameraNear, cameraFar)
     : -perspectiveDepthToViewZ(d, cameraNear, cameraFar);
@@ -137,7 +141,7 @@ float viewDepth(vec2 uv) {
 
 // 多重采样会把边缘像素和透明背景混在一起，先除掉覆盖度再解码法线
 vec4 readNormal(vec2 uv) {
-  vec4 t = texture2D(tNormal, uv);
+  vec4 t = texture2DLodEXT(tNormal, uv, 0.0);
   if (t.a < 0.01) return vec4(0.0);
   vec3 n = t.rgb / t.a * 2.0 - 1.0;
   float len2 = dot(n, n);
@@ -145,185 +149,122 @@ vec4 readNormal(vec2 uv) {
   return vec4(n * inversesqrt(len2), t.a);
 }
 
-// 单侧深度跳变检测：
-// - 平面上二阶差分严格为 0；
-// - 前景像素（lap > 0）与背景像素（lap < 0）按前景表面法线朝向互补分摊，总宽度严格保持 1 份：
-//   朝向相机的盒体/文字/筋条（|n_fg.z| >= 0.42）100% 画在前景，零背景外溢；
-//   圆柱/球面等掠射曲面轮廓（|n_fg.z| <= 0.28）100% 切到低斜率背景侧，不会因高斜率阈值断线。
-float evalDepthPair(vec2 uv, vec2 o, float stepLen, vec4 c, float zc, float pw, float slope) {
-  vec4 n1 = readNormal(uv + o);
-  vec4 n2 = readNormal(uv - o);
-  if (n1.a < 0.5 || n2.a < 0.5) return 0.0;
-
-  float z1 = viewDepth(uv + o);
-  float z2 = viewDepth(uv - o);
-
-  float lap;
-  if (isOrtho > 0.5) {
-    lap = z1 + z2 - 2.0 * zc;
-  } else {
-    lap = (2.0 / zc - 1.0 / z1 - 1.0 / z2) * zc * zc;
+void main() {
+  vec4 c = readNormal(vUv);
+  // 轮廓线只在模型覆盖像素内向内绘制，纯背景立即早退
+  if (c.a < 0.01) {
+    if (maskOnly > 0.5) {
+      gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+    discard;
   }
-
-  float threshold = 2.0 * pw * stepLen * (1.0 + 0.55 * slope);
-  float edge = smoothstep(threshold, threshold * 2.0, abs(lap));
-  if (edge < 0.001) return 0.0;
-
-  if (lap > 0.0) {
-    return edge * smoothstep(0.20, 0.34, abs(c.z));
-  } else {
-    vec4 nNear = z1 < z2 ? n1 : n2;
-    return edge * (1.0 - smoothstep(0.20, 0.34, abs(nNear.z)));
-  }
-}
-
-// 单侧法线折边检测（仅检测正方向邻域，避免同一条折边在两侧重复画成 2 倍粗）
-float evalCreaseOneSide(vec2 uv, vec2 o, vec4 c) {
-  vec4 n1 = readNormal(uv + o);
-  if (n1.a < 0.5) return 0.0;
-  return smoothstep(creaseCos, creaseCos - 0.12, dot(c.xyz, n1.xyz));
-}
-
-float evalEdgeAt(vec2 uv) {
-  vec4 c = readNormal(uv);
-  // 轮廓线只在模型覆盖像素内向内绘制，纯背景直接跳过
-  if (c.a < 0.01) return 0.0;
 
   // ① 最外圈轮廓：利用线性过滤的向内覆盖度跌落，积分线宽严格等于 outerWidth，不向背景膨胀
   float silhouette = 0.0;
-  if (outerWidth > 0.001) {
-    vec2 sDirs[4];
-    sDirs[0] = vec2(1.0, 0.0);
-    sDirs[1] = vec2(0.0, 1.0);
-    sDirs[2] = vec2(0.70710678, 0.70710678);
-    sDirs[3] = vec2(0.70710678, -0.70710678);
-
-    float r1 = min(outerWidth, 1.0);
-    for (int i = 0; i < 4; i++) {
-      vec2 o = sDirs[i] * texel * r1;
-      float a1 = texture2D(tNormal, uv + o).a;
-      float a2 = texture2D(tNormal, uv - o).a;
-      silhouette = max(silhouette, c.a - min(a1, a2));
-    }
-    if (outerWidth > 1.001 && silhouette < 0.999) {
-      float r2 = min(outerWidth, 2.0);
-      for (int i = 0; i < 4; i++) {
-        vec2 o = sDirs[i] * texel * r2;
-        float a1 = texture2D(tNormal, uv + o).a;
-        float a2 = texture2D(tNormal, uv - o).a;
-        silhouette = max(silhouette, c.a - min(a1, a2));
-      }
-    }
-    if (outerWidth > 2.001 && silhouette < 0.999) {
-      float r3 = min(outerWidth, 3.0);
-      for (int i = 0; i < 4; i++) {
-        vec2 o = sDirs[i] * texel * r3;
-        float a1 = texture2D(tNormal, uv + o).a;
-        float a2 = texture2D(tNormal, uv - o).a;
-        silhouette = max(silhouette, c.a - min(a1, a2));
-      }
-    }
-    if (outerWidth > 3.001 && silhouette < 0.999) {
-      float r4 = min(outerWidth, 4.5);
-      for (int i = 0; i < 4; i++) {
-        vec2 o = sDirs[i] * texel * r4;
-        float a1 = texture2D(tNormal, uv + o).a;
-        float a2 = texture2D(tNormal, uv - o).a;
-        silhouette = max(silhouette, c.a - min(a1, a2));
-      }
+  if (outerRings > 0) {
+    for (int ring = 0; ring < 4; ring++) {
+      if (ring >= outerRings || silhouette >= 0.999) break;
+      float r = ring == 3 ? min(outerWidth, 4.5) : min(outerWidth, float(ring + 1));
+      vec2 o0 = vec2(r, 0.0) * texel;
+      vec2 o1 = vec2(0.0, r) * texel;
+      vec2 o2 = vec2(0.70710678 * r, 0.70710678 * r) * texel;
+      vec2 o3 = vec2(0.70710678 * r, -0.70710678 * r) * texel;
+      float minA = min(
+        min(texture2DLodEXT(tNormal, vUv + o0, 0.0).a, texture2DLodEXT(tNormal, vUv - o0, 0.0).a),
+        min(texture2DLodEXT(tNormal, vUv + o1, 0.0).a, texture2DLodEXT(tNormal, vUv - o1, 0.0).a)
+      );
+      minA = min(
+        minA,
+        min(
+          min(texture2DLodEXT(tNormal, vUv + o2, 0.0).a, texture2DLodEXT(tNormal, vUv - o2, 0.0).a),
+          min(texture2DLodEXT(tNormal, vUv + o3, 0.0).a, texture2DLodEXT(tNormal, vUv - o3, 0.0).a)
+        )
+      );
+      silhouette = max(silhouette, c.a - minA);
     }
     silhouette = clamp(silhouette, 0.0, 1.0);
   }
 
-  // ② 内部深度跳变与可选折边：按各向同性权重组合 1 / 2 / 3 像素步长，让横竖与 45° 斜线等宽
+  // ② 内部深度跳变与可选折边：按各向同性权重组合 1 / 2 / 3 像素步长，单侧绘制避免双倍发粗
   float inner = 0.0;
-  if (c.a > 0.5 && innerWidth > 0.001 && silhouette < 0.999) {
-    float zc = viewDepth(uv);
+  if (c.a > 0.5 && innerTaps > 0 && silhouette < 0.999) {
+    float zc = viewDepth(vUv);
     float pw = isOrtho > 0.5 ? pixelWorld : pixelWorld * zc;
     float slope = length(c.xy) / max(abs(c.z), 0.12);
+    float fgMask = smoothstep(0.20, 0.34, abs(c.z));
+    float creaseFade = useCreases > 0.5 ? smoothstep(0.12, 0.30, abs(c.z)) : 0.0;
+    float baseThresh = 2.0 * pw * (1.0 + 0.55 * slope);
 
     float card1W = min(innerWidth, 1.0);
     float diag1W = innerWidth <= 1.0
       ? 0.41421356 * innerWidth
       : clamp(innerWidth * 1.41421356 - 1.0, 0.0, 1.0);
+    float card2W = clamp(innerWidth - 1.0, 0.0, 1.0);
+    float diag2W = clamp(innerWidth * 1.41421356 - 2.0, 0.0, 1.0);
+    float card3W = clamp(innerWidth - 2.0, 0.0, 1.0);
 
-    vec2 ox1 = vec2(texel.x, 0.0);
-    vec2 oy1 = vec2(0.0, texel.y);
-    vec2 od1 = vec2(texel.x, texel.y);
-    vec2 od2 = vec2(texel.x, -texel.y);
+    vec4 taps[10];
+    taps[0] = vec4(1.0,  0.0, 1.0,        card1W);
+    taps[1] = vec4(0.0,  1.0, 1.0,        card1W);
+    taps[2] = vec4(1.0,  1.0, 1.41421356, diag1W);
+    taps[3] = vec4(1.0, -1.0, 1.41421356, diag1W);
+    taps[4] = vec4(2.0,  0.0, 2.0,        card2W);
+    taps[5] = vec4(0.0,  2.0, 2.0,        card2W);
+    taps[6] = vec4(2.0,  2.0, 2.82842712, diag2W);
+    taps[7] = vec4(2.0, -2.0, 2.82842712, diag2W);
+    taps[8] = vec4(3.0,  0.0, 3.0,        card3W);
+    taps[9] = vec4(0.0,  3.0, 3.0,        card3W);
 
-    float d1c = max(
-      evalDepthPair(uv, ox1, 1.0, c, zc, pw, slope),
-      evalDepthPair(uv, oy1, 1.0, c, zc, pw, slope)
-    );
-    float d1d = max(
-      evalDepthPair(uv, od1, 1.41421356, c, zc, pw, slope),
-      evalDepthPair(uv, od2, 1.41421356, c, zc, pw, slope)
-    );
-    inner = max(d1c * card1W, d1d * diag1W);
-
-    if (innerWidth > 1.001 && inner < 0.999) {
-      float card2W = clamp(innerWidth - 1.0, 0.0, 1.0);
-      float d2c = max(
-        evalDepthPair(uv, ox1 * 2.0, 2.0, c, zc, pw, slope),
-        evalDepthPair(uv, oy1 * 2.0, 2.0, c, zc, pw, slope)
-      );
-      inner = max(inner, d2c * card2W);
-
-      if (innerWidth > 1.4143 && inner < 0.999) {
-        float diag2W = clamp(innerWidth * 1.41421356 - 2.0, 0.0, 1.0);
-        float d2d = max(
-          evalDepthPair(uv, od1 * 2.0, 2.82842712, c, zc, pw, slope),
-          evalDepthPair(uv, od2 * 2.0, 2.82842712, c, zc, pw, slope)
-        );
-        inner = max(inner, d2d * diag2W);
-      }
-    }
-
-    if (innerWidth > 2.001 && inner < 0.999) {
-      float card3W = clamp(innerWidth - 2.0, 0.0, 1.0);
-      float d3c = max(
-        evalDepthPair(uv, ox1 * 3.0, 3.0, c, zc, pw, slope),
-        evalDepthPair(uv, oy1 * 3.0, 3.0, c, zc, pw, slope)
-      );
-      inner = max(inner, d3c * card3W);
-    }
-
-    if (useCreases > 0.5 && inner < 0.999) {
-      // 曲面转到侧面（快要和视线平行）时法线变化剧烈，淡掉折边检测避免出现假噪点
-      float creaseFade = smoothstep(0.12, 0.30, abs(c.z));
-      if (creaseFade > 0.001) {
-        float c1c = max(evalCreaseOneSide(uv, ox1, c), evalCreaseOneSide(uv, oy1, c));
-        float c1d = max(evalCreaseOneSide(uv, od1, c), evalCreaseOneSide(uv, od2, c));
-        float cr = max(c1c * card1W, c1d * diag1W);
-        if (innerWidth > 1.001 && cr < 0.999) {
-          float card2W = clamp(innerWidth - 1.0, 0.0, 1.0);
-          float c2c = max(evalCreaseOneSide(uv, ox1 * 2.0, c), evalCreaseOneSide(uv, oy1 * 2.0, c));
-          cr = max(cr, c2c * card2W);
+    for (int i = 0; i < 10; i++) {
+      if (i >= innerTaps || inner >= 0.999) break;
+      float w = taps[i].w;
+      if (w <= 0.001) continue;
+      vec2 o = taps[i].xy * texel;
+      vec4 n1 = readNormal(vUv + o);
+      if (n1.a >= 0.5) {
+        if (creaseFade > 0.001 && i < 6) {
+          float cr = smoothstep(creaseCos, creaseCos - 0.12, dot(c.xyz, n1.xyz));
+          inner = max(inner, cr * w * creaseFade);
         }
-        inner = max(inner, cr * creaseFade);
+        vec4 n2 = readNormal(vUv - o);
+        if (n2.a >= 0.5) {
+          float z1 = viewDepth(vUv + o);
+          float z2 = viewDepth(vUv - o);
+          float lap = isOrtho > 0.5
+            ? (z1 + z2 - 2.0 * zc)
+            : ((2.0 / zc - 1.0 / z1 - 1.0 / z2) * zc * zc);
+          float threshold = baseThresh * taps[i].z;
+          float edge = smoothstep(threshold, threshold * 2.0, abs(lap));
+          if (edge > 0.001) {
+            // 前景侧（lap > 0）与背景侧（lap < 0）按前景法线朝向互补分摊，总宽度严格保持 1 份
+            float side = lap > 0.0
+              ? fgMask
+              : (1.0 - smoothstep(0.20, 0.34, abs((z1 < z2 ? n1 : n2).z)));
+            inner = max(inner, edge * side * w);
+          }
+        }
       }
     }
   }
 
-  return max(silhouette, inner);
-}
-
-void main() {
-  float e;
-  if (supersample > 1.5) {
-    // 2×2 子像素解析：把超采样缓冲的四个子像素平均成一个平滑抗锯齿输出像素
-    vec2 h = texel * 0.5;
-    e = 0.25 * (
-      evalEdgeAt(vUv + vec2(-h.x, -h.y)) +
-      evalEdgeAt(vUv + vec2( h.x, -h.y)) +
-      evalEdgeAt(vUv + vec2(-h.x,  h.y)) +
-      evalEdgeAt(vUv + vec2( h.x,  h.y))
-    );
-  } else {
-    e = evalEdgeAt(vUv);
+  float e = max(silhouette, inner);
+  if (maskOnly > 0.5) {
+    gl_FragColor = vec4(e, 0.0, 0.0, 1.0);
+    return;
   }
+  if (e < 0.015) discard;
+  gl_FragColor = vec4(lineColor, e);
+  #include <colorspace_fragment>
+}`;
 
+const blitFragmentShader = /* glsl */ `
+uniform sampler2D tEdge;
+uniform vec3 lineColor;
+varying vec2 vUv;
+void main() {
+  // 2×2 超采样 R8 掩码的中心点线性采样等价于 4 个子像素的精确平均
+  float e = texture2DLodEXT(tEdge, vUv, 0.0).r;
   if (e < 0.015) discard;
   gl_FragColor = vec4(lineColor, e);
   #include <colorspace_fragment>
@@ -331,8 +272,11 @@ void main() {
 
 export class OutlinePass {
   private target: THREE.WebGLRenderTarget;
+  private edgeTarget: THREE.WebGLRenderTarget | null = null;
   private readonly normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
-  private readonly material: THREE.ShaderMaterial;
+  private readonly edgeMaterial: THREE.ShaderMaterial;
+  private readonly blitMaterial: THREE.ShaderMaterial;
+  private readonly quad: THREE.Mesh;
   private readonly quadScene = new THREE.Scene();
   private readonly quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly clearColor = new THREE.Color();
@@ -340,9 +284,9 @@ export class OutlinePass {
 
   constructor() {
     this.target = this.createTarget(1, 1, 0);
-    this.material = new THREE.ShaderMaterial({
+    this.edgeMaterial = new THREE.ShaderMaterial({
       vertexShader,
-      fragmentShader,
+      fragmentShader: edgeFragmentShader,
       uniforms: {
         tNormal: { value: this.target.texture },
         tDepth: { value: this.target.depthTexture },
@@ -355,7 +299,21 @@ export class OutlinePass {
         outerWidth: { value: 1.5 },
         creaseCos: { value: Math.cos(THREE.MathUtils.degToRad(35)) },
         useCreases: { value: 0 },
-        supersample: { value: 1 },
+        outerRings: { value: 2 },
+        innerTaps: { value: 4 },
+        lineColor: { value: new THREE.Color(0x111111) },
+        maskOnly: { value: 0 },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.blitMaterial = new THREE.ShaderMaterial({
+      vertexShader,
+      fragmentShader: blitFragmentShader,
+      uniforms: {
+        tEdge: { value: null },
         lineColor: { value: new THREE.Color(0x111111) },
       },
       transparent: true,
@@ -363,9 +321,9 @@ export class OutlinePass {
       depthWrite: false,
       toneMapped: false,
     });
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.material);
-    quad.frustumCulled = false;
-    this.quadScene.add(quad);
+    this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.edgeMaterial);
+    this.quad.frustumCulled = false;
+    this.quadScene.add(this.quad);
   }
 
   private createTarget(w: number, h: number, samples: number): THREE.WebGLRenderTarget {
@@ -380,6 +338,23 @@ export class OutlinePass {
       magFilter: THREE.LinearFilter,
       type: THREE.HalfFloatType,
     });
+  }
+
+  private ensureEdgeTarget(w: number, h: number): THREE.WebGLRenderTarget {
+    if (!this.edgeTarget) {
+      this.edgeTarget = new THREE.WebGLRenderTarget(w, h, {
+        format: THREE.RedFormat,
+        type: THREE.UnsignedByteType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false,
+      });
+      this.blitMaterial.uniforms.tEdge.value = this.edgeTarget.texture;
+    } else if (this.edgeTarget.width !== w || this.edgeTarget.height !== h) {
+      this.edgeTarget.setSize(w, h);
+    }
+    return this.edgeTarget;
   }
 
   /**
@@ -401,8 +376,8 @@ export class OutlinePass {
       this.target.depthTexture?.dispose();
       this.target.dispose();
       this.target = this.createTarget(cfg.targetWidth, cfg.targetHeight, cfg.samples);
-      this.material.uniforms.tNormal.value = this.target.texture;
-      this.material.uniforms.tDepth.value = this.target.depthTexture;
+      this.edgeMaterial.uniforms.tNormal.value = this.target.texture;
+      this.edgeMaterial.uniforms.tDepth.value = this.target.depthTexture;
     } else if (this.target.width !== cfg.targetWidth || this.target.height !== cfg.targetHeight) {
       this.target.setSize(cfg.targetWidth, cfg.targetHeight);
     }
@@ -428,10 +403,9 @@ export class OutlinePass {
     scene.background = prevBackground;
     camera.layers.mask = prevMask;
     renderer.setClearColor(this.clearColor, prevAlpha);
-    renderer.setRenderTarget(prevTarget);
 
-    // ② 在屏幕上叠加线条
-    const u = this.material.uniforms;
+    // ② 边缘检测 uniform
+    const u = this.edgeMaterial.uniforms;
     u.texel.value.set(1 / cfg.targetWidth, 1 / cfg.targetHeight);
     u.cameraNear.value = camera.near;
     u.cameraFar.value = camera.far;
@@ -448,18 +422,48 @@ export class OutlinePass {
     u.outerWidth.value = cfg.outerWidthPx;
     u.useCreases.value = options.creases ? 1 : 0;
     u.creaseCos.value = Math.cos(THREE.MathUtils.degToRad(options.creaseAngle));
-    u.supersample.value = cfg.supersample;
+    u.outerRings.value = cfg.outerWidthPx <= 0.001 ? 0 : Math.min(4, Math.ceil(cfg.outerWidthPx));
+    u.innerTaps.value =
+      cfg.innerWidthPx <= 0.001
+        ? 0
+        : cfg.innerWidthPx <= 1.001
+          ? 4
+          : cfg.innerWidthPx <= 1.4143
+            ? 6
+            : cfg.innerWidthPx <= 2.001
+              ? 8
+              : 10;
     u.lineColor.value.set(options.color);
 
     renderer.autoClear = false;
-    renderer.render(this.quadScene, this.quadCamera);
+    if (cfg.supersample === 2) {
+      // 2×2 超采样：先写 R8 边缘掩码，再通过单次线性过滤降采样叠到屏幕
+      const edgeTarget = this.ensureEdgeTarget(cfg.targetWidth, cfg.targetHeight);
+      u.maskOnly.value = 1;
+      this.quad.material = this.edgeMaterial;
+      renderer.setRenderTarget(edgeTarget);
+      renderer.render(this.quadScene, this.quadCamera);
+
+      this.blitMaterial.uniforms.lineColor.value.set(options.color);
+      this.quad.material = this.blitMaterial;
+      renderer.setRenderTarget(prevTarget);
+      renderer.render(this.quadScene, this.quadCamera);
+    } else {
+      u.maskOnly.value = 0;
+      this.quad.material = this.edgeMaterial;
+      renderer.setRenderTarget(prevTarget);
+      renderer.render(this.quadScene, this.quadCamera);
+    }
     renderer.autoClear = prevAutoClear;
   }
 
   dispose(): void {
     this.target.depthTexture?.dispose();
     this.target.dispose();
+    this.edgeTarget?.dispose();
     this.normalMaterial.dispose();
-    this.material.dispose();
+    this.edgeMaterial.dispose();
+    this.blitMaterial.dispose();
+    this.quad.geometry.dispose();
   }
 }
