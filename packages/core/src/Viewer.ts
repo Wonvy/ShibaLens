@@ -3,7 +3,9 @@ import CameraControls from 'camera-controls';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import { Emitter } from './emitter';
 import {
+  advanceAssemblyTime,
   AssemblyController,
+  clampAssemblySpeed,
   collectAssemblyPartsMeta,
   computeAssemblyDuration,
   IDLE_ASSEMBLY_STATE,
@@ -279,6 +281,7 @@ export class Viewer {
   private assemblyConfig: AssemblyConfig | null = null;
   private assemblyState: AssemblyState = { ...IDLE_ASSEMBLY_STATE };
   private assemblyLoop = true;
+  private assemblySpeed = 1;
   private assemblyCapturing = false;
   private envTexture: THREE.Texture;
   private customEnvironment: THREE.Texture | null = null;
@@ -537,7 +540,7 @@ export class Viewer {
     this.clearDrawingHighlight();
     this.assembly.reset();
     this.assemblyConfig = null;
-    this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop };
+    this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop, speed: this.assemblySpeed };
     this.clip = { ...DEFAULT_CLIP };
     this.tile.reset();
     this.tileAnim = null;
@@ -1415,7 +1418,7 @@ export class Viewer {
       const wasPlaying = this.assemblyState.playing;
       this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, this.assemblyConfig);
       const nextTime = prevProgress * this.assembly.duration;
-      this.assemblyState = this.assembly.apply(nextTime, wasPlaying, this.assemblyLoop);
+      this.assemblyState = this.assembly.apply(nextTime, wasPlaying, this.assemblyLoop, this.assemblySpeed);
       if (this.clip.enabled) this.updateClipPlane();
       this.markSceneDirty();
       this.needsRender = true;
@@ -1426,6 +1429,7 @@ export class Viewer {
     this.assemblyState = {
       ...IDLE_ASSEMBLY_STATE,
       loop: this.assemblyLoop,
+      speed: this.assemblySpeed,
       duration,
       totalSteps,
       totalParts,
@@ -1449,14 +1453,15 @@ export class Viewer {
     return this.assembly.active;
   }
 
-  playAssembly(options: { restart?: boolean; loop?: boolean } = {}): void {
+  playAssembly(options: { restart?: boolean; loop?: boolean; speed?: number } = {}): void {
     if (options.loop !== undefined) this.assemblyLoop = options.loop;
+    if (options.speed !== undefined) this.assemblySpeed = clampAssemblySpeed(options.speed);
     if (!this.ensureAssemblyReady()) return;
     if (this.selectedId !== null) this.select(null);
     const dur = this.assembly.duration;
     const startTime =
       options.restart || !this.assemblyState.active || this.assemblyState.time >= dur - 1e-4 ? 0 : this.assemblyState.time;
-    this.assemblyState = this.assembly.apply(startTime, true, this.assemblyLoop);
+    this.assemblyState = this.assembly.apply(startTime, true, this.assemblyLoop, this.assemblySpeed);
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
@@ -1475,12 +1480,18 @@ export class Viewer {
     this.events.emit('assembly', { ...this.assemblyState });
   }
 
+  setAssemblySpeed(speed: number): void {
+    this.assemblySpeed = clampAssemblySpeed(speed);
+    this.assemblyState = { ...this.assemblyState, speed: this.assemblySpeed };
+    this.events.emit('assembly', { ...this.assemblyState });
+  }
+
   /** 拖动时间轴：normalized=true 时 value 为 0..1，否则为秒 */
   seekAssembly(value: number, normalized = true): void {
     if (!this.ensureAssemblyReady()) return;
     const dur = this.assembly.duration;
     const time = normalized ? THREE.MathUtils.clamp(value, 0, 1) * dur : THREE.MathUtils.clamp(value, 0, dur);
-    this.assemblyState = this.assembly.apply(time, this.assemblyState.playing, this.assemblyLoop);
+    this.assemblyState = this.assembly.apply(time, this.assemblyState.playing, this.assemblyLoop, this.assemblySpeed);
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
@@ -1502,7 +1513,7 @@ export class Viewer {
     const next = THREE.MathUtils.clamp(cur + deltaSteps, 0, total - 1);
     const stepDur = Math.max(0.05, this.assemblyConfig.stepDuration);
     const time = (next + 0.82) * stepDur;
-    this.assemblyState = this.assembly.apply(time, false, this.assemblyLoop);
+    this.assemblyState = this.assembly.apply(time, false, this.assemblyLoop, this.assemblySpeed);
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
@@ -1521,6 +1532,7 @@ export class Viewer {
     this.assemblyState = {
       ...IDLE_ASSEMBLY_STATE,
       loop: this.assemblyLoop,
+      speed: this.assemblySpeed,
       duration,
       totalSteps,
       totalParts,
@@ -1615,7 +1627,7 @@ export class Viewer {
       duration: this.assembly.duration,
       background,
       renderAt: (time: number, ctx: CanvasRenderingContext2D) => {
-        const state = this.assembly.apply(time, false, this.assemblyLoop);
+        const state = this.assembly.apply(time, false, this.assemblyLoop, this.assemblySpeed);
         if (this.clip.enabled) this.updateClipPlane();
         this.updateClipping();
         this.renderFrame();
@@ -1638,14 +1650,14 @@ export class Viewer {
         this.assemblyConfig = prevConfig;
         if (prevActive && prevConfig && this.model) {
           this.assembly.prepare(this.model, this.wrapper, this.animPivot, this.radius, prevConfig);
-          this.assemblyState = this.assembly.apply(prevState.time, false, this.assemblyLoop);
+          this.assemblyState = this.assembly.apply(prevState.time, false, this.assemblyLoop, this.assemblySpeed);
         } else {
           const totalSteps = prevConfig?.steps.length ?? 0;
           const totalParts = prevConfig?.steps.reduce((sum, g) => sum + g.length, 0) ?? 0;
           const duration = prevConfig
             ? computeAssemblyDuration(totalSteps, prevConfig.stepDuration, prevConfig.endHold)
             : 0;
-          this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop, duration, totalSteps, totalParts };
+          this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop, speed: this.assemblySpeed, duration, totalSteps, totalParts };
         }
         if (prevExplode > 0 && !prevActive) this.applyExplode(prevExplode);
         if (prevSelection !== null) this.select(prevSelection);
@@ -2917,17 +2929,8 @@ export class Viewer {
         this.assemblyState = { ...this.assemblyState, playing: false };
         this.events.emit('assembly', { ...this.assemblyState });
       } else {
-        let nextTime = this.assemblyState.time + delta;
-        let stillPlaying = true;
-        if (nextTime >= dur) {
-          if (this.assemblyLoop) {
-            nextTime = nextTime % dur;
-          } else {
-            nextTime = dur;
-            stillPlaying = false;
-          }
-        }
-        this.assemblyState = this.assembly.apply(nextTime, stillPlaying, this.assemblyLoop);
+        const advanced = advanceAssemblyTime(this.assemblyState.time, delta, dur, this.assemblySpeed, this.assemblyLoop);
+        this.assemblyState = this.assembly.apply(advanced.time, advanced.playing, this.assemblyLoop, this.assemblySpeed);
         if (this.clip.enabled) this.updateClipPlane();
         this.needsRender = true;
         this.events.emit('assembly', { ...this.assemblyState });

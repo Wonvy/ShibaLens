@@ -2,7 +2,7 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { DEFAULT_CLIP, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { clampAssemblySpeed, DEFAULT_CLIP, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
@@ -1807,7 +1807,7 @@ function initAssemblyForModel(info: { name: string; flat?: boolean } | null): vo
     assemblyOriginalIds = [];
     setState({
       assemblySteps: [],
-      assemblyState: { ...IDLE_ASSEMBLY_STATE, loop: settings.loop },
+      assemblyState: { ...IDLE_ASSEMBLY_STATE, loop: settings.loop, speed: clampAssemblySpeed(settings.playbackSpeed) },
       assemblyAnchor: null,
     });
     return;
@@ -1897,6 +1897,7 @@ function initAssemblyForModel(info: { name: string; flat?: boolean } | null): vo
 
   setState({ assemblySteps: steps, assemblyAnchor: null });
   viewer.setAssemblyLoop(settings.loop);
+  viewer.setAssemblySpeed(settings.playbackSpeed);
   viewer.setAssemblyConfig(buildAssemblyConfig(steps, settings));
 }
 
@@ -2323,11 +2324,27 @@ export function setAllAssemblyStepsEnabled(enabled: boolean): void {
 
 export function setAssemblySettings(patch: Partial<AssemblyUiSettings>): void {
   const prev = getState().assemblySettings;
-  const next: AssemblyUiSettings = { ...prev, ...patch };
+  const sanitizedPatch: Partial<AssemblyUiSettings> =
+    patch.playbackSpeed !== undefined
+      ? { ...patch, playbackSpeed: clampAssemblySpeed(patch.playbackSpeed) }
+      : patch;
+  const next: AssemblyUiSettings = { ...prev, ...sanitizedPatch };
   setState({ assemblySettings: next });
-  if (patch.loop !== undefined) viewer?.setAssemblyLoop(next.loop);
-  viewer?.setAssemblyConfig(buildAssemblyConfig(getState().assemblySteps, next));
-  if (patch.showText !== undefined || patch.textStyle !== undefined) {
+  if (sanitizedPatch.loop !== undefined) viewer?.setAssemblyLoop(next.loop);
+  if (sanitizedPatch.playbackSpeed !== undefined) viewer?.setAssemblySpeed(next.playbackSpeed);
+  const configChanged =
+    sanitizedPatch.stepDuration !== undefined ||
+    sanitizedPatch.endHold !== undefined ||
+    sanitizedPatch.insertMode !== undefined ||
+    sanitizedPatch.insertDistance !== undefined ||
+    sanitizedPatch.rotate !== undefined ||
+    sanitizedPatch.rotationAxis !== undefined ||
+    sanitizedPatch.rotationDegrees !== undefined ||
+    sanitizedPatch.rotationDirection !== undefined;
+  if (configChanged) {
+    viewer?.setAssemblyConfig(buildAssemblyConfig(getState().assemblySteps, next));
+  }
+  if (sanitizedPatch.showText !== undefined || sanitizedPatch.textStyle !== undefined) {
     syncAssemblyAnchor();
   }
 }
@@ -2339,7 +2356,7 @@ export function playAssembly(restart = false): void {
     return;
   }
   viewer?.setAssemblyConfig(buildAssemblyConfig(assemblySteps, assemblySettings));
-  viewer?.playAssembly({ restart, loop: assemblySettings.loop });
+  viewer?.playAssembly({ restart, loop: assemblySettings.loop, speed: assemblySettings.playbackSpeed });
 }
 
 export function pauseAssembly(): void {
@@ -2410,6 +2427,7 @@ export async function exportAssemblyAnimation(): Promise<void> {
       format: assemblySettings.exportFormat,
       width: assemblySettings.exportWidth,
       fps: assemblySettings.exportFps,
+      speed: assemblySettings.playbackSpeed,
       loop: assemblySettings.loop,
       showText: assemblySettings.showText,
       textStyle: assemblySettings.textStyle,

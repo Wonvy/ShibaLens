@@ -1,13 +1,16 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
+  advanceAssemblyTime,
   AssemblyController,
+  clampAssemblySpeed,
   collectAssemblyPartsMeta,
   computeAssemblyDuration,
   computeAssemblyFrame,
   DEFAULT_ASSEMBLY_CONFIG,
   normalizeModel,
 } from '../packages/core/src';
+import { computeExportTiming } from '../apps/web/src/export/animationExport';
 import { GifWriter, quantizeRgba } from '../apps/web/src/export/gif';
 import { wrapCanvasText } from '../apps/web/src/export/assemblyOverlay';
 import { autoGroupStepsByKey, orderStepsByPick, similarNameGroupKey } from '../apps/web/src/actions';
@@ -201,6 +204,38 @@ describe('computeAssemblyFrame', () => {
 
     const fNoRot = computeAssemblyFrame(2.0, { ...cfg, rotate: false }, 3);
     expect(fNoRot.rotationRad).toBe(0);
+  });
+
+  it('scales playback advancement and export timing accurately across speeds', () => {
+    expect(clampAssemblySpeed(0.1)).toBe(0.25);
+    expect(clampAssemblySpeed(10)).toBe(4);
+    expect(clampAssemblySpeed(Number.NaN)).toBe(1);
+    expect(clampAssemblySpeed(-2)).toBe(1);
+    expect(clampAssemblySpeed(1.5)).toBe(1.5);
+
+    // 0.5x 慢速、2x 快速与循环/单次结尾边界
+    expect(advanceAssemblyTime(1.0, 0.5, 4.0, 0.5, true)).toEqual({ time: 1.25, playing: true });
+    expect(advanceAssemblyTime(1.0, 0.5, 4.0, 2, true)).toEqual({ time: 2.0, playing: true });
+    expect(advanceAssemblyTime(3.5, 0.5, 4.0, 2, true)).toEqual({ time: 0.5, playing: true });
+    expect(advanceAssemblyTime(3.5, 0.5, 4.0, 2, false)).toEqual({ time: 4.0, playing: false });
+    expect(advanceAssemblyTime(0, 0.1, 0, 2, true)).toEqual({ time: 0, playing: false });
+
+    // GIF/WebM 导出时长与帧间隔随播放倍速同步缩放
+    const t1 = computeExportTiming(8.0, 15, 1, 'gif');
+    const t2 = computeExportTiming(8.0, 15, 2, 'gif');
+    const tHalf = computeExportTiming(8.0, 15, 0.5, 'gif');
+    expect(t1.effectiveDuration).toBeCloseTo(8.0, 5);
+    expect(t2.effectiveDuration).toBeCloseTo(4.0, 5);
+    expect(t2.frameCount).toBe(60);
+    expect(t2.frameCount * t2.frameDelayMs).toBeCloseTo(4000, 3);
+    expect(tHalf.effectiveDuration).toBeCloseTo(16.0, 5);
+    expect(tHalf.frameCount).toBe(240);
+    expect(tHalf.frameCount * tHalf.frameDelayMs).toBeCloseTo(16000, 3);
+
+    // 超长低速动画触发 GIF 360 帧上限时仍保持总导出时长精准
+    const tLong = computeExportTiming(30.0, 24, 0.5, 'gif');
+    expect(tLong.frameCount).toBe(360);
+    expect(tLong.frameCount * tLong.frameDelayMs).toBeCloseTo(60000, 3);
   });
 });
 

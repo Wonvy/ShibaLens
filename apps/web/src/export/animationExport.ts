@@ -1,4 +1,4 @@
-import type { AssemblyConfig, AssemblyState, Viewer } from '@shibalens/core';
+import { clampAssemblySpeed, type AssemblyConfig, type AssemblyState, type Viewer } from '@shibalens/core';
 import { drawAssemblyCaption, type AssemblyTextStyle } from './assemblyOverlay';
 import { GifWriter } from './gif';
 
@@ -16,6 +16,8 @@ export interface ExportAssemblyOptions {
   format: AnimationExportFormat;
   width: number;
   fps: number;
+  /** 播放倍速（默认 1） */
+  speed?: number;
   loop: boolean;
   showText: boolean;
   textStyle: AssemblyTextStyle;
@@ -80,12 +82,37 @@ function buildOverlayPayload(
   };
 }
 
+export function computeExportTiming(
+  baseDuration: number,
+  fps: number,
+  speed: number,
+  format: AnimationExportFormat,
+): {
+  clampedFps: number;
+  speed: number;
+  baseDuration: number;
+  effectiveDuration: number;
+  frameCount: number;
+  frameDelayMs: number;
+} {
+  const clampedFps = Math.max(5, Math.min(30, Math.round(fps)));
+  const safeSpeed = clampAssemblySpeed(speed);
+  const safeBase = Math.max(0.1, baseDuration);
+  const effectiveDuration = Math.max(0.1, safeBase / safeSpeed);
+  // 限制最大帧数，防止超长动画在导出 GIF 时内存或耗时失控
+  const rawFrames = Math.max(2, Math.round(effectiveDuration * clampedFps));
+  const maxFrames = format === 'gif' ? 360 : 900;
+  const frameCount = Math.min(rawFrames, maxFrames);
+  const frameDelayMs = (effectiveDuration * 1000) / frameCount;
+  return { clampedFps, speed: safeSpeed, baseDuration: safeBase, effectiveDuration, frameCount, frameDelayMs };
+}
+
 /**
  * 离线逐帧导出装配动画（支持 GIF89a 与 WebM 视频）。
  * 每一帧同步渲染 3D 视口并按需叠加当前零件/分组的名称、说明与引线标注。
  */
 export async function exportAssemblyBlob(options: ExportAssemblyOptions): Promise<Blob> {
-  const { viewer, config, steps, format, width, fps, loop, showText, signal, onProgress } = options;
+  const { viewer, config, steps, format, width, fps, speed = 1, loop, showText, signal, onProgress } = options;
   if (!config.steps.length) throw new Error('No enabled parts to export');
 
   const session = viewer.beginAssemblyCapture(config, width);
@@ -100,17 +127,11 @@ export async function exportAssemblyBlob(options: ExportAssemblyOptions): Promis
     throw new Error('Canvas 2D context unavailable');
   }
 
-  const clampedFps = Math.max(5, Math.min(30, Math.round(fps)));
-  const duration = Math.max(0.1, session.duration);
-  // 限制最大帧数，防止超长动画在导出 GIF 时内存或耗时失控
-  const rawFrames = Math.max(2, Math.round(duration * clampedFps));
-  const maxFrames = format === 'gif' ? 360 : 900;
-  const frameCount = Math.min(rawFrames, maxFrames);
-  const frameDelayMs = (duration * 1000) / frameCount;
+  const { clampedFps, baseDuration, frameCount, frameDelayMs } = computeExportTiming(session.duration, fps, speed, format);
 
   const renderFrameAt = (index: number) => {
     const denom = loop ? frameCount : Math.max(1, frameCount - 1);
-    const t = frameCount <= 1 ? 0 : (index / denom) * duration;
+    const t = frameCount <= 1 ? 0 : (index / denom) * baseDuration;
     const { state, anchor } = session.renderAt(t, ctx);
     if (showText) {
       const payload = buildOverlayPayload(state, steps, options, anchor);

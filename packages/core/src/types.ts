@@ -421,6 +421,8 @@ export interface AssemblyState {
   active: boolean;
   playing: boolean;
   loop: boolean;
+  /** 播放倍速（0.25..4，默认 1） */
+  speed: number;
   /** 当前播放时间（秒） */
   time: number;
   /** 总时长（秒） */

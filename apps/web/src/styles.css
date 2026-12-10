@@ -7170,7 +7170,7 @@ body {
   left: 50%;
   bottom: 54px;
   z-index: 16;
-  width: min(600px, calc(100% - 24px));
+  width: min(656px, calc(100% - 24px));
   padding: 8px 10px 8px 6px;
   display: flex;
   flex-direction: column;
@@ -7237,6 +7237,83 @@ body {
 
 .assembly-dock-btn.active .assembly-dock-chip {
   color: var(--accent);
+}
+
+.assembly-speed-btn {
+  min-width: 58px;
+  justify-content: center;
+}
+
+.assembly-speed-btn.is-tinted {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.assembly-speed-val {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.anim-speed-popover {
+  width: min(276px, calc(100vw - 24px));
+}
+
+.anim-speed-current {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.anim-speed-reset {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.anim-speed-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+
+.anim-speed-pill {
+  height: 28px;
+  padding: 0 4px;
+  border: 1px solid var(--divider);
+  border-radius: 7px;
+  background: var(--input-bg);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.anim-speed-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.anim-speed-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.anim-speed-hint,
+.anim-export-meta {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.anim-export-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 
 .assembly-dock-exporting {

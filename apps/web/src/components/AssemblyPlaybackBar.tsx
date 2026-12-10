@@ -1,5 +1,6 @@
 import {
   Download,
+  Gauge,
   GripVertical,
   Pause,
   Play,
@@ -12,7 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AssemblyInsertMode, AssemblyRotationAxis } from '@shibalens/core';
+import {
+  clampAssemblySpeed,
+  MAX_ASSEMBLY_SPEED,
+  MIN_ASSEMBLY_SPEED,
+  type AssemblyInsertMode,
+  type AssemblyRotationAxis,
+} from '@shibalens/core';
 import {
   cancelAssemblyExport,
   exportAssemblyAnimation,
@@ -28,10 +35,16 @@ import type { AssemblyTextStyle } from '../export/assemblyOverlay';
 import { useStore, useT } from '../store';
 import { cls, IconButton, Segmented, SliderField, Toggle } from './ui';
 
-type OpenPopover = 'settings' | 'export' | null;
+type OpenPopover = 'speed' | 'settings' | 'export' | null;
+
+const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 
 function formatSec(sec: number): string {
   return `${sec.toFixed(1)}s`;
+}
+
+function formatSpeed(speed: number): string {
+  return `${Number(speed.toFixed(2))}×`;
 }
 
 /**
@@ -151,6 +164,9 @@ export function AssemblyPlaybackBar() {
     : `0 / ${enabledCount}`;
 
   const rotationSummary = settings.rotate ? `${settings.rotationAxis.toUpperCase()} ${settings.rotationDegrees}°` : '0°';
+  const speed = clampAssemblySpeed(settings.playbackSpeed);
+  const effectiveTime = state.time / speed;
+  const effectiveDuration = state.duration / speed;
 
   const handleCloseDock = () => {
     setPopover(null);
@@ -164,6 +180,60 @@ export function AssemblyPlaybackBar() {
       className={cls('panel assembly-dock', dragging && 'is-dragging')}
       style={{ transform: `translate(calc(-50% + ${offset.x}px), ${offset.y}px)` }}
     >
+      {/* 弹出菜单：播放速度（快捷倍速 + 精细滑块） */}
+      {popover === 'speed' && (
+        <div
+          className={cls('panel anim-popover anim-speed-popover', openDownward ? 'dir-down' : 'dir-up')}
+          role="dialog"
+          aria-label={t('anim.speed')}
+        >
+          <div className="anim-pop-head">
+            <Gauge size={13} />
+            <b>{t('anim.speed')}</b>
+            <span className="anim-speed-current">{formatSpeed(speed)}</span>
+            <div className="spacer" />
+            {speed !== 1 && (
+              <button
+                type="button"
+                className="btn ghost sm anim-speed-reset"
+                onClick={() => setAssemblySettings({ playbackSpeed: 1 })}
+              >
+                {t('anim.speedReset')}
+              </button>
+            )}
+            <IconButton label={t('common.close')} onClick={() => setPopover(null)} tipSide="none" className="sm">
+              <X size={14} />
+            </IconButton>
+          </div>
+          <div className="anim-pop-body">
+            <div className="anim-speed-grid">
+              {SPEED_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={cls('anim-speed-pill', Math.abs(speed - preset) < 0.005 && 'active')}
+                  onClick={() => setAssemblySettings({ playbackSpeed: preset })}
+                >
+                  {formatSpeed(preset)}
+                </button>
+              ))}
+            </div>
+            <SliderField
+              label={t('anim.speedFine')}
+              value={speed}
+              min={MIN_ASSEMBLY_SPEED}
+              max={MAX_ASSEMBLY_SPEED}
+              step={0.05}
+              format={formatSpeed}
+              onChange={(playbackSpeed) => setAssemblySettings({ playbackSpeed })}
+            />
+            <div className="anim-speed-hint">
+              {t('anim.speedHint', { duration: formatSec(effectiveDuration) })}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 弹出菜单：动画与旋转 / 文本显示参数 */}
       {popover === 'settings' && (
         <div className={cls('panel anim-popover', openDownward ? 'dir-down' : 'dir-up')} role="dialog">
@@ -336,6 +406,9 @@ export function AssemblyPlaybackBar() {
                 options={['12', '15', '24'].map((f) => ({ value: f, label: `${f}` }))}
               />
             </div>
+            <div className="anim-export-meta">
+              <span>{t('anim.exportSummary', { duration: formatSec(effectiveDuration), speed: formatSpeed(speed) })}</span>
+            </div>
             {exporting === null ? (
               <button
                 type="button"
@@ -429,6 +502,22 @@ export function AssemblyPlaybackBar() {
 
         <button
           type="button"
+          className={cls(
+            'btn sm assembly-dock-btn assembly-speed-btn',
+            popover === 'speed' && 'active',
+            speed !== 1 && popover !== 'speed' && 'is-tinted',
+          )}
+          aria-label={t('anim.speed')}
+          aria-expanded={popover === 'speed'}
+          title={t('anim.speed')}
+          onClick={() => togglePopover('speed')}
+        >
+          <Gauge size={13} />
+          <span className="assembly-speed-val">{formatSpeed(speed)}</span>
+        </button>
+
+        <button
+          type="button"
           className={cls('btn sm assembly-dock-btn', popover === 'settings' && 'active')}
           aria-expanded={popover === 'settings'}
           onClick={() => togglePopover('settings')}
@@ -490,7 +579,7 @@ export function AssemblyPlaybackBar() {
           style={{ ['--fill' as string]: `${state.progress * 100}%` }}
         />
         <span className="assembly-dock-time">
-          {formatSec(state.time)} / {formatSec(state.duration)}
+          {formatSec(effectiveTime)} / {formatSec(effectiveDuration)}
         </span>
       </div>
     </div>

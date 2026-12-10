@@ -8,12 +8,16 @@ export { PRESET_MATERIALS, WOOD_PATTERNS, clearLibraryTextureCache, hasTextures,
 export { ENVIRONMENT_PRESETS } from './environments';
 export { Emitter } from './emitter';
 export {
+  advanceAssemblyTime,
   AssemblyController,
+  clampAssemblySpeed,
   collectAssemblyPartsMeta,
   computeAssemblyDuration,
   computeAssemblyFrame,
   DEFAULT_ASSEMBLY_CONFIG,
   IDLE_ASSEMBLY_STATE,
+  MAX_ASSEMBLY_SPEED,
+  MIN_ASSEMBLY_SPEED,
 } from './assembly';
 export type { ComputedAssemblyFrame } from './assembly';
 export { normalizeModel, isPart, isInternal, optimizeGeometryForExport } from './model';

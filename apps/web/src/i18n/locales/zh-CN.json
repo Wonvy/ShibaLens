@@ -1193,6 +1193,11 @@
     "anim.dragDock": "拖动调整播放条位置，双击重置",
     "anim.settingsBtn": "参数",
     "anim.exportBtn": "导出",
-    "anim.stopBtn": "停止并重置"
+    "anim.stopBtn": "停止并重置",
+    "anim.speed": "播放速度",
+    "anim.speedFine": "微调倍速",
+    "anim.speedReset": "恢复 1×",
+    "anim.speedHint": "预计总时长 {duration} · 导出同步生效",
+    "anim.exportSummary": "预计时长 {duration} · 倍速 {speed}"
   }
 }

@@ -19,10 +19,39 @@ export const DEFAULT_ASSEMBLY_CONFIG: Omit<AssemblyConfig, 'steps'> = {
   rotationDirection: 1,
 };
 
+export const MIN_ASSEMBLY_SPEED = 0.25;
+export const MAX_ASSEMBLY_SPEED = 4;
+
+export function clampAssemblySpeed(speed: number): number {
+  if (!Number.isFinite(speed) || speed <= 0) return 1;
+  return Math.round(THREE.MathUtils.clamp(speed, MIN_ASSEMBLY_SPEED, MAX_ASSEMBLY_SPEED) * 100) / 100;
+}
+
+export function advanceAssemblyTime(
+  currentTime: number,
+  deltaSec: number,
+  duration: number,
+  speed: number,
+  loop: boolean,
+): { time: number; playing: boolean } {
+  if (duration <= 0) return { time: 0, playing: false };
+  const mult = clampAssemblySpeed(speed);
+  let nextTime = currentTime + Math.max(0, deltaSec) * mult;
+  if (nextTime >= duration) {
+    if (loop) {
+      nextTime = nextTime % duration;
+      return { time: nextTime, playing: true };
+    }
+    return { time: duration, playing: false };
+  }
+  return { time: nextTime, playing: true };
+}
+
 export const IDLE_ASSEMBLY_STATE: AssemblyState = {
   active: false,
   playing: false,
   loop: true,
+  speed: 1,
   time: 0,
   duration: 0,
   progress: 0,
@@ -369,9 +398,10 @@ export class AssemblyController {
     }
   }
 
-  apply(time: number, playing: boolean, loop: boolean): AssemblyState {
+  apply(time: number, playing: boolean, loop: boolean, speed = 1): AssemblyState {
+    const safeSpeed = clampAssemblySpeed(speed);
     if (!this._active || !this.config || !this.pivot || !this.wrapper) {
-      return { ...IDLE_ASSEMBLY_STATE, loop };
+      return { ...IDLE_ASSEMBLY_STATE, loop, speed: safeSpeed };
     }
     const frame = computeAssemblyFrame(time, this.config, this.stepUnits.length);
 
@@ -415,6 +445,7 @@ export class AssemblyController {
       active: true,
       playing,
       loop,
+      speed: safeSpeed,
       time: frame.time,
       duration: frame.duration,
       progress: frame.progress,

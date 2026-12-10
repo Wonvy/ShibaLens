@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { useMemo } from 'react';
 import {
+  clampAssemblySpeed,
   DEFAULT_ASSEMBLY_CONFIG,
   DEFAULT_CLIP,
   DEFAULT_ILLUSTRATION,
@@ -79,6 +80,8 @@ export interface AssemblyUiSettings {
   rotationAxis: AssemblyRotationAxis;
   rotationDegrees: number;
   rotationDirection: 1 | -1;
+  /** 播放倍速（0.25..4，默认 1） */
+  playbackSpeed: number;
   loop: boolean;
   showText: boolean;
   textStyle: AssemblyTextStyle;
@@ -105,6 +108,7 @@ export interface SavedAssemblyPreset {
 
 export const DEFAULT_ASSEMBLY_SETTINGS: AssemblyUiSettings = {
   ...DEFAULT_ASSEMBLY_CONFIG,
+  playbackSpeed: 1,
   loop: true,
   showText: true,
   textStyle: 'bottom',
@@ -477,10 +481,14 @@ export const useStore = create<AppState>()(() => ({
   tileStack: storage.get(KEYS.tileStack) === '1',
   tileLabels: storage.get(KEYS.tileLabels) !== '0',
 
-  assemblySettings: {
-    ...DEFAULT_ASSEMBLY_SETTINGS,
-    ...readJson<Partial<AssemblyUiSettings>>(KEYS.assembly, {}),
-  },
+  assemblySettings: (() => {
+    const saved = readJson<Partial<AssemblyUiSettings>>(KEYS.assembly, {});
+    return {
+      ...DEFAULT_ASSEMBLY_SETTINGS,
+      ...saved,
+      playbackSpeed: clampAssemblySpeed(saved.playbackSpeed ?? DEFAULT_ASSEMBLY_SETTINGS.playbackSpeed),
+    };
+  })(),
   assemblyPresets: readJson<Record<string, SavedAssemblyPreset>>(KEYS.assemblyPresets, {}),
   assemblySteps: [],
   assemblyState: { ...IDLE_ASSEMBLY_STATE },

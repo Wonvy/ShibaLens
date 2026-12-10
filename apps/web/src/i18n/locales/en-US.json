@@ -1193,6 +1193,11 @@
     "anim.dragDock": "Drag to reposition playback bar, double-click to reset",
     "anim.settingsBtn": "Settings",
     "anim.exportBtn": "Export",
-    "anim.stopBtn": "Stop & reset"
+    "anim.stopBtn": "Stop & reset",
+    "anim.speed": "Playback speed",
+    "anim.speedFine": "Fine speed",
+    "anim.speedReset": "Reset 1×",
+    "anim.speedHint": "Total duration {duration} · synced with export",
+    "anim.exportSummary": "Est. duration {duration} · {speed}"
   }
 }
