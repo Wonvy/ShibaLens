@@ -94,9 +94,13 @@ export function resolveIllustrationPreviewStyle(
   const innerWidth = w * 0.42;
   const outerWidth = w * 0.72;
   // WebGL 线段固定 1 设备像素（= 1 / dpr CSS px）；当目标折边线宽小于 1 设备像素时，
-  // 适度压轻不透明度模拟亚像素细线的光学笔重，保持细 / 中 / 粗三档清晰可辨。
-  const edgeOpacity = THREE.MathUtils.clamp(0.3 + innerWidth * safeDpr * 0.72, 0.56, 1);
-  const tangentOpacity = THREE.MathUtils.clamp(w * 0.16 * safeDpr, 0.16, 0.45);
+  // 通过光学不透明度模拟亚像素细线；支持调至极细发丝线（0.1–0.8px）时平滑淡化。
+  const atUnit = THREE.MathUtils.clamp(0.3 + 0.42 * safeDpr * 0.72, 0.56, 1);
+  const edgeOpacity =
+    w >= 1
+      ? THREE.MathUtils.clamp(0.3 + innerWidth * safeDpr * 0.72, 0.56, 1)
+      : THREE.MathUtils.clamp(atUnit * Math.pow(w, 0.78), 0.12, 1);
+  const tangentOpacity = THREE.MathUtils.clamp(w * 0.16 * safeDpr, 0.04, 0.45);
   return {
     innerWidth,
     outerWidth,
@@ -184,6 +188,8 @@ void main() {
       silhouette = max(silhouette, c.a - minA);
     }
     silhouette = clamp(silhouette, 0.0, 1.0);
+    // 极细线宽（< 1 缓冲像素）按光学覆盖度同步收轻，确保发丝线在各 DPI 屏幕都能清晰区分
+    if (outerWidth < 1.0) silhouette *= outerWidth;
   }
 
   // ② 内部深度跳变与可选折边：按各向同性权重组合 1 / 2 / 3 像素步长，单侧绘制避免双倍发粗

@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { INTERSECTED, MeshBVH, NOT_INTERSECTED } from 'three-mesh-bvh';
 import { forEachMesh, forEachRenderable, isLineObject } from './model';
 import { OUTLINE_LAYER } from './outline';
+import type { ProjectedDimension2D } from './types';
 
 export type LineKind = 'silhouette' | 'crease' | 'tangent' | 'line';
 
@@ -34,6 +35,8 @@ export interface LineArtView {
   width: number;
   height: number;
   paths: LineArtPath[];
+  /** 可选专业尺寸标注（SVG / PDF 矢量导出直接带上） */
+  dimensions?: ProjectedDimension2D[];
 }
 
 export interface LineArt {

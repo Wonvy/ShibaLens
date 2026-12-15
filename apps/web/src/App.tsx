@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
+  confirmDimensionPlacement,
   startUpdateSchedule,
   DISPLAY_MODES,
   escape,
@@ -13,6 +14,7 @@ import {
   previewMaterialTarget,
   redo,
   refreshRecent,
+  removeDimension,
   runViewCommand,
   mountViewer,
   openFiles,
@@ -33,9 +35,11 @@ import { AccessGate } from './components/AccessGate';
 import { AssemblyOverlay } from './components/AssemblyOverlay';
 import { AssemblyPlaybackBar } from './components/AssemblyPlaybackBar';
 import { ClipPanel } from './components/ClipPanel';
+import { DimensionPanel } from './components/DimensionPanel';
 import { DrawingSearch } from './components/DrawingSearch';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
+import { ExportCropStudio } from './components/ExportCropStudio';
 import { ExportPageDialog } from './components/ExportPageDialog';
 import { LayoutTabs } from './components/LayoutTabs';
 import { MeasurePanel } from './components/MeasurePanel';
@@ -111,11 +115,18 @@ function useShortcuts() {
       if (key === 'c' && !drawing) return togglePanel('clip');
       if (key === 'l' && !drawing) return togglePartsMode();
       if (key === 'm') return togglePanel('measure');
+      if (key === 'd') return togglePanel('dimension');
       if (key === 'p') return toggleProjection();
       if (key === 'q' && !drawing) return toggleLayout();
       if (key === 'h') return hideSelected();
       if (key === 'i') return isolateSelected();
       if (key === 'u') return showAll();
+      if (key === 'enter' && confirmDimensionPlacement()) return e.preventDefault();
+      if ((key === 'delete' || key === 'backspace') && getState().dimensionSelected && !getState().dimensionSelected!.startsWith('auto-')) {
+        e.preventDefault();
+        removeDimension(getState().dimensionSelected!);
+        return;
+      }
       if (key === 'escape') return escape();
     };
     window.addEventListener('keydown', onKey);
@@ -238,16 +249,19 @@ export function App() {
   const leftTab = useStore((s) => s.leftTab);
   const assemblyActive = useStore((s) => s.assemblyState.active);
   const assemblyExporting = useStore((s) => s.assemblyExporting);
+  const exportStudioOpen = useStore((s) => s.exportStudioOpen);
   const panelWidths = useStore((s) => s.panelWidths);
   const shareAuth = useStore((s) => s.shareAuth);
   const showAssemblyDock =
     !!model &&
     !model.flat &&
     !cadEditMode &&
+    !exportStudioOpen &&
     !panels.parts &&
     !panels.explode &&
     !panels.clip &&
     !panels.measure &&
+    !panels.dimension &&
     ((panels.tree && leftTab === 'animation') || assemblyActive || assemblyExporting !== null);
   const topbarBottom = useTopbarBottom();
   const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
@@ -320,7 +334,9 @@ export function App() {
       {model && panels.explode && !model.flat && <ExplodePanel />}
       {model && panels.clip && !model.flat && <ClipPanel />}
       {model && panels.measure && !cadEditMode && <MeasurePanel />}
-      {model && panels.parts && !panels.measure && !model.flat && <TilePanel />}
+      {model && panels.dimension && !cadEditMode && <DimensionPanel />}
+      {model && exportStudioOpen && !cadEditMode && <ExportCropStudio />}
+      {model && panels.parts && !panels.measure && !panels.dimension && !exportStudioOpen && !model.flat && <TilePanel />}
       {showAssemblyDock && <AssemblyPlaybackBar />}
       {model && !cadEditMode && !model.flat && <AssemblyOverlay dockVisible={showAssemblyDock} />}
       {!model && !loading && <EmptyState />}

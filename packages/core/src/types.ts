@@ -236,6 +236,148 @@ export interface MeasureFormatter {
   point(p: [number, number, number]): string;
 }
 
+// ───────────────────────── 专业尺寸标注 ─────────────────────────
+
+/** 风格预设：工程规范 / 极简详情页 / 建筑斜线 / 高对比高亮 */
+export type DimensionPreset = 'engineering' | 'minimal' | 'architectural' | 'accent';
+
+/** 尺寸线终端符号：实心工程箭头 / 开放细箭头 / 45°建筑短斜线 / 极简圆点 */
+export type DimensionArrow = 'arrow' | 'open' | 'tick' | 'dot';
+
+/** 文字排布：居中打断尺寸线 / 尺寸线上方 / 胶囊底板 */
+export type DimensionTextPlacement = 'inline' | 'above' | 'badge';
+
+/** 尺寸标注显示单位（auto 跟随模型单位） */
+export type DimensionDisplayUnit = 'auto' | 'mm' | 'cm' | 'm' | 'inch';
+
+/** 手动尺寸标注工具 */
+export type DimensionTool = 'aligned' | 'orthogonal' | 'diameter' | 'radius';
+
+export type DimensionAxis = 'x' | 'y' | 'z';
+export type DimensionRole = 'length' | 'width' | 'height';
+
+export interface DimensionStyle {
+  preset: DimensionPreset;
+  arrow: DimensionArrow;
+  textPlacement: DimensionTextPlacement;
+  /** 'auto' 自动适配浅/深背景与说明书白纸，或自定义十六进制色值 #rrggbb */
+  color: string;
+  /** 主尺寸线宽（CSS 像素） */
+  lineWidth: number;
+  /** 标注字号（CSS 像素） */
+  fontSize: number;
+  /** 外偏距离倍率（1 = 默认舒适间距） */
+  offsetScale: number;
+  displayUnit: DimensionDisplayUnit;
+  /** 小数位数：-1 表示自动去尾零，0/1/2 为固定小数位 */
+  decimals: -1 | 0 | 1 | 2;
+  /** 是否显示单位后缀 */
+  showUnit: boolean;
+  /** 自动长宽高是否显示「长/宽/高」或「L/W/H」前缀 */
+  showAxisPrefix: boolean;
+  /** 尺寸界线（延伸线）样式 */
+  extensionStyle: 'solid' | 'dashed';
+}
+
+export interface DimensionAutoConfig {
+  enabled: boolean;
+  /** 标注范围：整体可见模型 / 当前选中零件 */
+  scope: 'model' | 'selection';
+  showLength: boolean;
+  showWidth: boolean;
+  showHeight: boolean;
+  /** 三个世界轴的独立偏移倍率（负值表示翻转到包围盒另一侧） */
+  axisOffsets: { x: number; y: number; z: number };
+  /** 自动长宽高的自定义前缀（空则使用本地化默认长/宽/高） */
+  customLabels?: Partial<Record<DimensionRole, string>>;
+}
+
+export interface DimensionItem {
+  id: string;
+  kind: 'auto' | DimensionTool;
+  role?: DimensionRole;
+  axis?: DimensionAxis;
+  /** 测量原始值（模型单位，diameter 为直径，radius 为半径） */
+  value: number;
+  /** 可选自定义前缀（例如「座高」「桌面厚」） */
+  label?: string;
+  /** 可选覆盖文字（非空时直接显示该文字，替代自动格式化数值） */
+  overrideText?: string;
+  visible: boolean;
+  /** 手动标注的外偏距离（世界单位或屏幕参考，可正可负） */
+  offset: number;
+  /** 锚点模型坐标 */
+  points: [number, number, number][];
+  center?: [number, number, number];
+}
+
+export interface DimensionFormatter {
+  value(raw: number, style: DimensionStyle): string;
+  rolePrefix(role: DimensionRole): string;
+}
+
+export interface DimSegment2D {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  kind: 'dimension' | 'extension' | 'leader' | 'centermark';
+  dashed?: boolean;
+}
+
+export interface DimTerminator2D {
+  x: number;
+  y: number;
+  /** 指向尖端的单位方向向量 */
+  dx: number;
+  dy: number;
+  style: DimensionArrow;
+  size: number;
+}
+
+export interface DimLabel2D {
+  x: number;
+  y: number;
+  /** 弧度，已保证文字永不倒置 */
+  angle: number;
+  text: string;
+  fontSize: number;
+  placement: DimensionTextPlacement;
+  boxW: number;
+  boxH: number;
+}
+
+export interface ProjectedDimension2D {
+  id: string;
+  kind: DimensionItem['kind'];
+  role?: DimensionRole;
+  axis?: DimensionAxis;
+  pending?: boolean;
+  selected?: boolean;
+  hovered?: boolean;
+  color: string;
+  badgeFill: string;
+  badgeText: string;
+  badgeBorder: string;
+  lineWidth: number;
+  segments: DimSegment2D[];
+  terminators: DimTerminator2D[];
+  label: DimLabel2D;
+  dragHandle?: {
+    midX: number;
+    midY: number;
+    d1x: number;
+    d1y: number;
+    d2x: number;
+    d2y: number;
+    /** 偏移量每增加 1 单位对应的屏幕像素位移 */
+    screenPerUnitX: number;
+    screenPerUnitY: number;
+    /** 是否为自动轴偏移（true 时直接调 axisOffsets 倍率，false 时调世界距离） */
+    isAutoAxis?: boolean;
+  };
+}
+
 export interface ViewerEventMap {
   /** 选中对象变化，null 表示取消选中 */
   selection: number | null;
@@ -249,6 +391,14 @@ export interface ViewerEventMap {
   measure: Measurement[];
   /** 当前测量已点了几个点 */
   measurePending: number;
+  /** 尺寸标注列表变化（含自动长宽高与手动标注） */
+  dimensions: DimensionItem[];
+  /** 手动尺寸标注已选点数（0 / 1 / 2） */
+  dimensionPending: number;
+  /** 当前选中的尺寸标注 id */
+  dimensionSelected: string | null;
+  /** 自动长宽高配置变化（例如拖动尺寸线改变了偏移） */
+  dimensionAuto: DimensionAutoConfig;
   /** 某个对象的材质被修改（UI 刷新材质编辑器） */
   material: number;
   /** 光线追踪累计采样数 */

@@ -17,6 +17,7 @@ import { TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, clearLibraryTextureCache, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
+import { DimensionController, DIM_FONT_FAMILY, drawDimensionsToCanvas, projectWorldPoint, renderDimensionsToSvg, type DimensionColorContext } from './dimensions';
 import { QuickMeasure, type QuickCircleSource, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
 import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
@@ -66,6 +67,12 @@ import type {
   MeasureFormatter,
   MeasureTool,
   Measurement,
+  DimensionAutoConfig,
+  DimensionFormatter,
+  DimensionItem,
+  DimensionStyle,
+  DimensionTool,
+  ProjectedDimension2D,
   ModelInfo,
   ModelStats,
   ObjectInfo,
@@ -333,6 +340,16 @@ export class Viewer {
   private tileFactor = 0;
   private tileAnim: { from: number; to: number; start: number; duration: number } | null = null;
   private readonly measure: MeasureController;
+  private readonly dimensions: DimensionController;
+  private dimBoxCache: THREE.Box3 | null = null;
+  private dimBoxDirty = true;
+  private dimDrag: {
+    dim: ProjectedDimension2D;
+    startX: number;
+    startY: number;
+    startOffset: number;
+    moved: boolean;
+  } | null = null;
   private clip: ClipState = { ...DEFAULT_CLIP };
   private readonly clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
   private clipHelper: { group: THREE.Group; fill: THREE.Mesh; frame: THREE.LineLoop } | null = null;
@@ -406,6 +423,7 @@ export class Viewer {
 
     this.measure = new MeasureController(container);
     this.scene.add(this.measure.group);
+    this.dimensions = new DimensionController(container);
     this.quick = new QuickMeasure(container);
     this.tile = new TileController(container, (id) => this.select(id));
     this.scene.add(this.tile.group);
@@ -467,6 +485,11 @@ export class Viewer {
     this.wrapper.updateMatrixWorld(true);
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
     this.measure.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+    this.dimensions.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+    this.dimBoxDirty = true;
+    this.dimensions.setModelSpace(this.wrapper.matrixWorld);
+    this.dimensions.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+    this.dimBoxDirty = true;
 
     forEachMesh(model, (mesh) => {
       mesh.layers.enable(OUTLINE_LAYER);
@@ -502,6 +525,7 @@ export class Viewer {
     this.events.emit('drawing2dLock', this.drawing2dLock);
     this.events.emit('tree', null);
     this.events.emit('explode', 0);
+    this.syncDimensionItems();
     this.needsRender = true;
   }
 
@@ -520,6 +544,10 @@ export class Viewer {
     this.measure.clear();
     this.events.emit('measure', []);
     this.events.emit('measurePending', 0);
+    this.dimensions.clearManual();
+    this.dimBoxDirty = true;
+    this.events.emit('dimensionPending', 0);
+    this.events.emit('dimensionSelected', null);
     this.clearDrawingHighlight();
     if (this.assembly.active || this.assemblyState.playing) this.stopAssembly();
     if (this.selectedId !== null) {
@@ -558,6 +586,13 @@ export class Viewer {
     this.measure.setOriginOffset(undefined);
     this.events.emit('measure', []);
     this.events.emit('measurePending', 0);
+    this.dimensions.clearAll();
+    this.dimensions.setOriginOffset(undefined);
+    this.dimBoxCache = null;
+    this.dimBoxDirty = true;
+    this.events.emit('dimensions', []);
+    this.events.emit('dimensionPending', 0);
+    this.events.emit('dimensionSelected', null);
     if (this.selectedId !== null) {
       this.selectedId = null;
       this.events.emit('selection', null);
@@ -615,11 +650,14 @@ export class Viewer {
       this.tile.apply(this.tileFactor);
     }
     this.measure.setModelSpace(this.wrapper.matrixWorld.clone().invert());
+    this.dimensions.setModelSpace(this.wrapper.matrixWorld);
+    this.dimBoxDirty = true;
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
     if (factor > 0) this.applyExplode(factor);
     this.updateGround();
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
+    this.syncDimensionItems();
     this.events.emit('model', this.info);
     this.fitAll(true);
   }
@@ -1051,6 +1089,26 @@ export class Viewer {
   }
 
   private readonly onNavPointerDown = (e: PointerEvent): void => {
+    // 优先响应直接拖动尺寸标注线（必须在 camera-controls 接管前拦截，防止视口跟着旋转）
+    if (
+      !this.editMode &&
+      !this.measure.tool &&
+      !this.quickActive &&
+      !this.dimensions.tool &&
+      this.dimensions.visible &&
+      e.button === 0 &&
+      e.isPrimary &&
+      (e.target === this.renderer.domElement || e.target === this.container)
+    ) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const hit = this.dimensions.hitTest(e.clientX - rect.left, e.clientY - rect.top);
+      if (hit) {
+        e.stopPropagation();
+        e.preventDefault();
+        this.startDimensionDrag(hit, e.clientX, e.clientY);
+        return;
+      }
+    }
     if (e.pointerType === 'touch') return;
     // 中键按下时阻止浏览器的「自动滚动」
     if (e.button === 1) e.preventDefault();
@@ -1156,8 +1214,9 @@ export class Viewer {
   private fitBox(box: THREE.Box3, animate: boolean): void {
     if (box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
-    // 留一点边距：工具栏和面板浮在视口上，贴边的话模型顶部会被挡住
-    sphere.radius = Math.max(sphere.radius * 1.08, this.radius * 1e-3);
+    // 留一点边距：工具栏和面板浮在视口上，开启尺寸标注时再多留白以便完整显示外围长宽高
+    const margin = this.dimensions.visible ? 1.32 : 1.08;
+    sphere.radius = Math.max(sphere.radius * margin, this.radius * 1e-3);
     void this.controls.fitToSphere(sphere, animate);
   }
 
@@ -1719,6 +1778,280 @@ export class Viewer {
     this.needsRender = true;
   }
 
+  // ───────────────────────── 专业尺寸标注 ─────────────────────────
+
+  setDimensionsVisible(visible: boolean): void {
+    const wasVisible = this.dimensions.visible;
+    this.dimensions.setVisible(visible);
+    if (visible) {
+      this.syncDimensionItems();
+      // 刚开启标注时，若自动长宽高落到了视口边缘或被底部控制条遮挡，平滑拉远一点留出标注留白
+      if (!wasVisible && this.model && !this.editMode && !this.auxViews.length) {
+        const { width, height } = this.size();
+        const preview = this.dimensions.projectForCamera({
+          box: this.dimensionTargetBox(false),
+          camera: this.camera,
+          width,
+          height,
+          colorCtx: this.dimensionColorContext(),
+          includePending: false,
+          interactive: false,
+        });
+        const cramped = preview.some(
+          (d) =>
+            d.label.y > height - 150 ||
+            d.label.y < 72 ||
+            d.label.x < 48 ||
+            d.label.x > width - 48,
+        );
+        if (cramped) this.fitAll(true);
+      }
+    } else {
+      this.renderer.domElement.style.cursor = this.measure.tool || this.quickActive ? 'crosshair' : '';
+      for (const v of this.auxViews) v.dimOverlay.replaceChildren();
+    }
+    this.auxFitDirty = true;
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getDimensionsVisible(): boolean {
+    return this.dimensions.visible;
+  }
+
+  setDimensionStyle(patch: Partial<DimensionStyle>): void {
+    this.dimensions.setStyle(patch);
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getDimensionStyle(): DimensionStyle {
+    return { ...this.dimensions.style };
+  }
+
+  setDimensionAuto(patch: Partial<DimensionAutoConfig>): void {
+    const scopeChanged = patch.scope !== undefined && patch.scope !== this.dimensions.auto.scope;
+    this.dimensions.setAuto(patch);
+    if (scopeChanged) this.dimBoxDirty = true;
+    this.syncDimensionItems();
+    this.events.emit('dimensionAuto', {
+      ...this.dimensions.auto,
+      axisOffsets: { ...this.dimensions.auto.axisOffsets },
+    });
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getDimensionAuto(): DimensionAutoConfig {
+    return {
+      ...this.dimensions.auto,
+      axisOffsets: { ...this.dimensions.auto.axisOffsets },
+    };
+  }
+
+  setDimensionTool(tool: DimensionTool | null): void {
+    this.dimensions.setTool(tool);
+    if (tool) {
+      if (!this.dimensions.visible) this.dimensions.setVisible(true);
+      this.renderer.domElement.style.cursor = 'crosshair';
+    } else {
+      this.renderer.domElement.style.cursor = this.measure.tool || this.quickActive ? 'crosshair' : '';
+    }
+    this.events.emit('dimensionPending', 0);
+    this.needsRender = true;
+  }
+
+  getDimensionTool(): DimensionTool | null {
+    return this.dimensions.tool;
+  }
+
+  setDimensionFormatter(formatter: DimensionFormatter): void {
+    this.dimensions.setFormatter(formatter);
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getDimensions(): DimensionItem[] {
+    this.dimensionTargetBox();
+    return this.dimensions.list();
+  }
+
+  updateDimension(id: string, patch: { label?: string; overrideText?: string; visible?: boolean; offset?: number }): void {
+    if (!this.dimensions.updateItem(id, patch)) return;
+    this.syncDimensionItems();
+    if (id.startsWith('auto-')) {
+      this.events.emit('dimensionAuto', this.getDimensionAuto());
+    }
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  removeDimension(id: string): void {
+    if (id.startsWith('auto-')) {
+      this.updateDimension(id, { visible: false });
+      return;
+    }
+    if (!this.dimensions.removeManual(id)) return;
+    this.events.emit('dimensions', this.dimensions.list());
+    this.events.emit('dimensionSelected', this.dimensions.getSelectedId());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  clearManualDimensions(): void {
+    this.dimensions.clearManual();
+    this.events.emit('dimensions', this.dimensions.list());
+    this.events.emit('dimensionPending', 0);
+    this.events.emit('dimensionSelected', this.dimensions.getSelectedId());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  resetAutoDimensionOffsets(): void {
+    this.dimensions.resetAutoOffsets();
+    this.syncDimensionItems();
+    this.events.emit('dimensionAuto', this.getDimensionAuto());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  selectDimension(id: string | null): void {
+    if (!this.dimensions.setSelectedId(id)) return;
+    this.events.emit('dimensionSelected', id);
+    this.needsRender = true;
+  }
+
+  /** 取消正在进行的手动尺寸标注（第 1~3 步）；若无进行中操作，则取消选中的尺寸标注 */
+  cancelDimension(): boolean {
+    if (this.dimensions.cancelPending()) {
+      this.events.emit('dimensionPending', 0);
+      this.needsRender = true;
+      return true;
+    }
+    if (this.dimensions.tool) {
+      this.setDimensionTool(null);
+      return true;
+    }
+    if (this.dimensions.getSelectedId()) {
+      this.selectDimension(null);
+      return true;
+    }
+    return false;
+  }
+
+  /** 在第 3 步拉出偏移预览时按 Enter 立即确认放置 */
+  confirmDimensionPlacement(): boolean {
+    if (!this.dimensions.isPlacingOffset()) return false;
+    const added = this.dimensions.confirmOffsetPlacement();
+    this.events.emit('dimensionPending', 0);
+    if (added) {
+      this.events.emit('dimensions', this.dimensions.list());
+      this.events.emit('dimensionSelected', added.id);
+      this.needsRender = true;
+      this.auxPending = true;
+      return true;
+    }
+    return false;
+  }
+
+  private dimensionTargetBox(emitIfChanged = true): THREE.Box3 | null {
+    if (!this.model) return null;
+    if (this.dimBoxDirty) {
+      const prevSize = this.dimBoxCache ? this.dimBoxCache.getSize(new THREE.Vector3()) : null;
+      const target =
+        this.dimensions.auto.scope === 'selection' && this.selectedId !== null
+          ? (this.getObject(this.selectedId) ?? this.model)
+          : this.model;
+      const b = boxOf(target, true);
+      this.dimBoxCache = b.isEmpty() ? null : b;
+      this.dimBoxDirty = false;
+      this.dimensions.syncAutoItems(this.dimBoxCache);
+      if (emitIfChanged) {
+        const nextSize = this.dimBoxCache ? this.dimBoxCache.getSize(new THREE.Vector3()) : null;
+        const changed =
+          !prevSize !== !nextSize ||
+          (!!prevSize && !!nextSize && prevSize.distanceToSquared(nextSize) > 1e-10);
+        if (changed) this.events.emit('dimensions', this.dimensions.list());
+      }
+    }
+    return this.dimBoxCache;
+  }
+
+  private syncDimensionItems(): void {
+    this.dimBoxDirty = true;
+    this.dimensionTargetBox(false);
+    this.events.emit('dimensions', this.dimensions.list());
+  }
+
+  private dimensionColorContext(paper = false): DimensionColorContext {
+    if (paper) return { lightBackground: true, paper: true, accentColor: this.theme.measure };
+    if (!this.isDrawingModel() && this.displayMode === 'illustration' && this.renderMode === 'raster') {
+      return { lightBackground: true, paper: true, accentColor: this.theme.measure };
+    }
+    if (this.isDrawingModel()) {
+      return { lightBackground: this.isLightDrawingBackground(), accentColor: this.theme.measure };
+    }
+    if (this.renderSettings.background === 'color') {
+      const c = new THREE.Color(this.renderSettings.backgroundColor);
+      const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+      return { lightBackground: lum > 0.48, accentColor: this.theme.measure };
+    }
+    if (this.renderSettings.background === 'environment') {
+      return { lightBackground: this.renderSettings.environment !== 'dark', accentColor: this.theme.measure };
+    }
+    return { lightBackground: this.isLightDrawingBackground(), accentColor: this.theme.measure };
+  }
+
+  private renderDimensions(): void {
+    if (this.editMode) return;
+    if (!this.dimensions.visible && !this.dimensions.tool) return;
+    const { width, height } = this.size();
+    this.dimensions.render({
+      box: this.dimensionTargetBox(),
+      camera: this.camera,
+      width,
+      height,
+      colorCtx: this.dimensionColorContext(),
+    });
+  }
+
+  private startDimensionDrag(dim: ProjectedDimension2D, clientX: number, clientY: number): void {
+    const startOffset = this.dimensions.getOffsetFor(dim.id);
+    this.dimDrag = { dim, startX: clientX, startY: clientY, startOffset, moved: false };
+    this.renderer.domElement.style.cursor = 'grabbing';
+
+    const onMove = (ev: PointerEvent) => {
+      if (!this.dimDrag) return;
+      const dx = ev.clientX - this.dimDrag.startX;
+      const dy = ev.clientY - this.dimDrag.startY;
+      if (!this.dimDrag.moved && Math.hypot(dx, dy) > 3) this.dimDrag.moved = true;
+      if (!this.dimDrag.moved) return;
+      this.dimensions.applyDragDelta(this.dimDrag.dim, dx, dy, this.dimDrag.startOffset);
+      this.needsRender = true;
+      this.auxPending = true;
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const drag = this.dimDrag;
+      this.dimDrag = null;
+      this.renderer.domElement.style.cursor = this.dimensions.getHoveredId() ? 'grab' : '';
+      if (!drag) return;
+      if (!drag.moved) {
+        this.selectDimension(drag.dim.id);
+      } else {
+        this.syncDimensionItems();
+        if (drag.dim.id.startsWith('auto-')) this.events.emit('dimensionAuto', this.getDimensionAuto());
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
   // ───────────────────────── 材质 ─────────────────────────
 
   private modelSize(): number {
@@ -2214,6 +2547,7 @@ export class Viewer {
   private markSceneDirty(): void {
     this.auxFitDirty = true;
     this.quickDirty = true;
+    this.dimBoxDirty = true;
     if (this.renderMode !== 'pathtrace') return;
     this.ptSceneDirty = true;
     this.ptSceneChangedAt = performance.now();
@@ -2226,6 +2560,10 @@ export class Viewer {
     this.selectedId = id;
     this.tile.setHighlight(this.tileHighlight());
     this.refreshMaterials();
+    if (this.dimensions.auto.scope === 'selection') {
+      this.syncDimensionItems();
+      this.auxPending = true;
+    }
     this.events.emit('selection', id);
   }
 
@@ -2396,9 +2734,12 @@ export class Viewer {
       this.controls.update(0);
       this.quick.clear();
       this.measure.setHover(null);
+      this.dimensions.cancelPending();
+      this.dimensions.element.style.display = 'none';
       if (this.model) this.model.visible = false;
       this.events.emit('drawing2dLock', true);
     } else {
+      this.dimensions.element.style.display = '';
       if (this.model) this.model.visible = true;
     }
     this.applyNavigation();
@@ -2501,6 +2842,8 @@ export class Viewer {
     this.wrapper.add(model);
     this.wrapper.updateMatrixWorld(true);
     this.measure.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+    this.dimensions.setOriginOffset(model.userData.slOriginOffset as [number, number, number] | undefined);
+    this.dimBoxDirty = true;
 
     forEachMesh(model, (mesh) => {
       mesh.layers.enable(OUTLINE_LAYER);
@@ -2651,6 +2994,17 @@ export class Viewer {
     return this.theme.screenshotBackground;
   }
 
+  getEffectiveBackgroundColor(): string {
+    if (
+      this.renderSettings.background === 'color' &&
+      !this.isDrawingModel() &&
+      !(this.displayMode === 'illustration' && this.renderMode === 'raster')
+    ) {
+      return this.renderSettings.backgroundColor;
+    }
+    return this.effectiveScreenshotBackground();
+  }
+
   async screenshot(): Promise<Blob> {
     const useEffectiveBg =
       this.isDrawingModel() ||
@@ -2667,10 +3021,18 @@ export class Viewer {
    */
   captureImage(options: { scale?: number; transparent?: boolean; background?: string; type?: 'image/png' | 'image/jpeg' } = {}): Promise<Blob> {
     const transparent = options.transparent === true;
-    const views: { element: HTMLElement; renderer: THREE.WebGLRenderer; draw: () => void; resizable: boolean; size: () => { width: number; height: number } }[] = [
+    const views: {
+      element: HTMLElement;
+      renderer: THREE.WebGLRenderer;
+      camera: THREE.Camera;
+      draw: () => void;
+      resizable: boolean;
+      size: () => { width: number; height: number };
+    }[] = [
       {
         element: this.container,
         renderer: this.renderer,
+        camera: this.camera,
         size: () => this.size(),
         resizable: this.renderMode === 'raster',
         draw: () => {
@@ -2678,7 +3040,14 @@ export class Viewer {
           else this.renderFrame();
         },
       },
-      ...this.auxViews.map((v) => ({ element: v.host, renderer: v.renderer, size: () => v.size(), resizable: true, draw: () => this.renderAuxView(v, transparent) })),
+      ...this.auxViews.map((v) => ({
+        element: v.host,
+        renderer: v.renderer,
+        camera: v.camera,
+        size: () => v.size(),
+        resizable: true,
+        draw: () => this.renderAuxView(v, transparent),
+      })),
     ];
     const rects = views.map((v) => v.element.getBoundingClientRect());
     const left = Math.min(...rects.map((r) => r.left));
@@ -2718,7 +3087,22 @@ export class Viewer {
         // 必须在同一帧里画完就读（画布没有开 preserveDrawingBuffer）
         v.draw();
         const rect = rects[i];
-        ctx.drawImage(r.domElement, (rect.left - left) * ratio * s, (rect.top - top) * ratio * s, rect.width * ratio * s, rect.height * ratio * s);
+        const drawX = (rect.left - left) * ratio * s;
+        const drawY = (rect.top - top) * ratio * s;
+        ctx.drawImage(r.domElement, drawX, drawY, rect.width * ratio * s, rect.height * ratio * s);
+        if (this.dimensions.visible && !this.editMode) {
+          const dimPaper = options.background === '#ffffff' || options.background === PAPER;
+          const dims = this.dimensions.projectForCamera({
+            box: this.dimensionTargetBox(),
+            camera: v.camera,
+            width,
+            height,
+            colorCtx: this.dimensionColorContext(dimPaper),
+            includePending: false,
+            interactive: false,
+          });
+          drawDimensionsToCanvas(ctx, dims, drawX, drawY, ratio * s);
+        }
         if (v.resizable && s !== 1) {
           r.setPixelRatio(pr);
           r.setSize(width, height, false);
@@ -2732,6 +3116,318 @@ export class Viewer {
     }
     const type = options.type ?? 'image/png';
     return new Promise((resolve, reject) => out.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), type, 0.92));
+  }
+
+  /** 返回主视口与辅助四视图共同占据的屏幕区域（CSS 像素） */
+  getCaptureStageRect(): { left: number; top: number; width: number; height: number } {
+    const els = [this.container, ...this.auxViews.map((v) => v.host)];
+    const rects = els.map((el) => el.getBoundingClientRect());
+    const left = Math.min(...rects.map((r) => r.left));
+    const top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right));
+    const bottom = Math.max(...rects.map((r) => r.bottom));
+    return { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
+  }
+
+  /** 识别当前主相机所处标准视角（用于导出视图信息标签） */
+  getCurrentViewKind(): StandardView | 'custom' {
+    const target = this.controls.getTarget(new THREE.Vector3());
+    const pos = this.controls.getPosition(new THREE.Vector3());
+    const dir = pos.sub(target);
+    if (dir.lengthSq() < 1e-10) return 'custom';
+    dir.normalize();
+    const cardinals: StandardView[] = ['front', 'back', 'left', 'right', 'top', 'bottom'];
+    for (const v of cardinals) {
+      const ref = new THREE.Vector3(...VIEW_DIRECTIONS[v]).normalize();
+      if (dir.dot(ref) > 0.975) return v;
+    }
+    const isoRef = new THREE.Vector3(...VIEW_DIRECTIONS.iso).normalize();
+    if (dir.dot(isoRef) > 0.92) return 'iso';
+    return 'custom';
+  }
+
+  /**
+   * 计算当前可见产品（及可见尺寸标注）在画面中占用的紧密 2D 范围（归一化 0..1 坐标）。
+   * 供框选导出「贴合产品」使用，避免导出大面积空白背景。
+   */
+  getVisibleScreenBounds(): {
+    stage: { left: number; top: number; width: number; height: number };
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null {
+    if (!this.model) return null;
+    if (this.auxFitDirty && this.auxViews.length) this.fitAuxViews();
+    const stage = this.getCaptureStageRect();
+    const views = [
+      { element: this.container, camera: this.camera, size: this.size() },
+      ...this.auxViews.map((v) => ({ element: v.host, camera: v.camera, size: v.size() })),
+    ];
+
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    const expand = (sx: number, sy: number) => {
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
+      if (sx < minX) minX = sx;
+      if (sy < minY) minY = sy;
+      if (sx > maxX) maxX = sx;
+      if (sy > maxY) maxY = sy;
+    };
+
+    const tmp = new THREE.Vector3();
+    const vp = new THREE.Matrix4();
+    const dimBox = this.dimensions.visible ? this.dimensionTargetBox(false) : null;
+
+    for (const v of views) {
+      const rect = v.element.getBoundingClientRect();
+      const ox = rect.left - stage.left;
+      const oy = rect.top - stage.top;
+      v.camera.updateMatrixWorld();
+      vp.multiplyMatrices(v.camera.projectionMatrix, v.camera.matrixWorldInverse);
+      const vpE = vp.elements;
+      const isPersp = (v.camera as THREE.PerspectiveCamera).isPerspectiveCamera === true;
+
+      forEachRenderable(
+        this.model,
+        (o) => {
+          const g = (o as THREE.Mesh | THREE.Line).geometry;
+          if (!g) return;
+          if (!g.boundingBox) g.computeBoundingBox();
+          const b = g.boundingBox;
+          if (!b || b.isEmpty()) return;
+          for (let i = 0; i < 8; i++) {
+            tmp.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z);
+            tmp.applyMatrix4(o.matrixWorld);
+            const pt = projectWorldPoint(tmp, vpE, v.size.width, v.size.height, isPersp);
+            if (pt) expand(ox + pt[0], oy + pt[1]);
+          }
+        },
+        true,
+      );
+
+      // 同时包住可见的专业尺寸标注线与文字框，防止裁切掉尺寸文字
+      if (this.dimensions.visible && !this.editMode && dimBox) {
+        const dims = this.dimensions.projectForCamera({
+          box: dimBox,
+          camera: v.camera,
+          width: v.size.width,
+          height: v.size.height,
+          colorCtx: this.dimensionColorContext(),
+          includePending: false,
+          interactive: false,
+        });
+        for (const d of dims) {
+          for (const seg of d.segments) {
+            expand(ox + seg.x1, oy + seg.y1);
+            expand(ox + seg.x2, oy + seg.y2);
+          }
+          const l = d.label;
+          const cos = Math.abs(Math.cos(l.angle));
+          const sin = Math.abs(Math.sin(l.angle));
+          const hw = (l.boxW * cos + l.boxH * sin) * 0.5;
+          const hh = (l.boxW * sin + l.boxH * cos) * 0.5;
+          expand(ox + l.x - hw, oy + l.y - hh);
+          expand(ox + l.x + hw, oy + l.y + hh);
+        }
+      }
+    }
+
+    if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
+    const x1 = Math.max(0, Math.min(stage.width, minX));
+    const y1 = Math.max(0, Math.min(stage.height, minY));
+    const x2 = Math.max(x1 + 1, Math.min(stage.width, maxX));
+    const y2 = Math.max(y1 + 1, Math.min(stage.height, maxY));
+    return {
+      stage,
+      x: x1 / stage.width,
+      y: y1 / stage.height,
+      w: (x2 - x1) / stage.width,
+      h: (y2 - y1) / stage.height,
+    };
+  }
+
+  /**
+   * 按指定框选区域（归一化 0..1）高分辨率渲染 3D 视口内容（含四视图与尺寸标注），返回离屏 Canvas。
+   * 供框选导出 PNG / PDF / 打印排版使用。
+   */
+  captureRegionCanvas(options: {
+    crop?: { x: number; y: number; w: number; h: number };
+    targetWidth?: number;
+    targetHeight?: number;
+    scale?: number;
+    transparent?: boolean;
+    background?: string;
+    /** 四视图每个子视图的角标文字（顺序为 [三维主视图, 左上, 右上, 左下]），传空则不绘制 */
+    quadLabels?: string[];
+  } = {}): HTMLCanvasElement {
+    const transparent = options.transparent === true;
+    if (this.auxFitDirty && this.auxViews.length) this.fitAuxViews();
+    const views = [
+      {
+        element: this.container,
+        renderer: this.renderer,
+        camera: this.camera,
+        size: () => this.size(),
+        resizable: this.renderMode === 'raster',
+        draw: () => {
+          if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
+          else this.renderFrame();
+        },
+      },
+      ...this.auxViews.map((v) => ({
+        element: v.host,
+        renderer: v.renderer,
+        camera: v.camera,
+        size: () => v.size(),
+        resizable: true,
+        draw: () => this.renderAuxView(v, transparent),
+      })),
+    ];
+
+    const rects = views.map((v) => v.element.getBoundingClientRect());
+    const left = Math.min(...rects.map((r) => r.left));
+    const top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right));
+    const bottom = Math.max(...rects.map((r) => r.bottom));
+    const stageW = Math.max(1, right - left);
+    const stageH = Math.max(1, bottom - top);
+
+    const crop = options.crop ?? { x: 0, y: 0, w: 1, h: 1 };
+    const cropCssX = crop.x * stageW;
+    const cropCssY = crop.y * stageH;
+    const cropCssW = Math.max(8, crop.w * stageW);
+    const cropCssH = Math.max(8, crop.h * stageH);
+
+    const baseRatio = this.renderer.getPixelRatio();
+    const limit = Math.min(this.renderer.capabilities.maxTextureSize, 8192);
+
+    let outW: number;
+    let outH: number;
+    let pixelScale: number;
+    let contentOx = 0;
+    let contentOy = 0;
+    if (options.targetWidth && options.targetHeight) {
+      outW = Math.max(16, Math.round(options.targetWidth));
+      outH = Math.max(16, Math.round(options.targetHeight));
+      pixelScale = Math.min(outW / cropCssW, outH / cropCssH);
+      contentOx = (outW - cropCssW * pixelScale) * 0.5;
+      contentOy = (outH - cropCssH * pixelScale) * 0.5;
+    } else {
+      pixelScale = Math.max(0.25, baseRatio * (options.scale ?? 2));
+      const maxEdge = Math.max(cropCssW * pixelScale, cropCssH * pixelScale);
+      if (maxEdge > 4096) pixelScale *= 4096 / maxEdge;
+      outW = Math.max(16, Math.round(cropCssW * pixelScale));
+      outH = Math.max(16, Math.round(cropCssH * pixelScale));
+    }
+
+    const out = document.createElement('canvas');
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+    if (!transparent && options.background) {
+      ctx.fillStyle = options.background;
+      ctx.fillRect(0, 0, outW, outH);
+    }
+
+    const prevBackground = this.scene.background;
+    const prevClear = this.renderer.getClearColor(new THREE.Color());
+    const prevAlpha = this.renderer.getClearAlpha();
+    if (transparent) {
+      this.scene.background = null;
+      this.renderer.setClearColor(prevClear, 0);
+    }
+
+    const dimPaper = !transparent && (options.background === '#ffffff' || options.background === PAPER);
+    try {
+      views.forEach((v, i) => {
+        const rect = rects[i];
+        const vx = rect.left - left;
+        const vy = rect.top - top;
+        if (vx + rect.width < cropCssX || vx > cropCssX + cropCssW || vy + rect.height < cropCssY || vy > cropCssY + cropCssH) {
+          return;
+        }
+        const r = v.renderer;
+        const pr = r.getPixelRatio();
+        const { width, height } = v.size();
+        const targetPr = Math.min(pixelScale, limit / Math.max(width, height));
+        const resized = v.resizable && Math.abs(targetPr - pr) > 0.02;
+        if (resized) {
+          r.setPixelRatio(targetPr);
+          r.setSize(width, height, false);
+        }
+        v.draw();
+
+        const drawX = contentOx + (vx - cropCssX) * pixelScale;
+        const drawY = contentOy + (vy - cropCssY) * pixelScale;
+        const drawW = rect.width * pixelScale;
+        const drawH = rect.height * pixelScale;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(drawX, drawY, drawW, drawH);
+        ctx.clip();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(r.domElement, drawX, drawY, drawW, drawH);
+
+        if (this.dimensions.visible && !this.editMode) {
+          const dims = this.dimensions.projectForCamera({
+            box: this.dimensionTargetBox(false),
+            camera: v.camera,
+            width,
+            height,
+            colorCtx: this.dimensionColorContext(dimPaper),
+            includePending: false,
+            interactive: false,
+          });
+          drawDimensionsToCanvas(ctx, dims, drawX, drawY, pixelScale);
+        }
+
+        // 四视图可选显示每个子视图的角标与细腻分隔边框
+        if (this.auxViews.length > 0 && options.quadLabels?.[i]) {
+          const label = options.quadLabels[i];
+          const fs = Math.max(11, Math.round(12 * pixelScale));
+          ctx.font = `600 ${fs}px ${DIM_FONT_FAMILY}`;
+          const tw = ctx.measureText(label).width;
+          const padX = Math.round(8 * pixelScale);
+          const bh = Math.round(22 * pixelScale);
+          const bw = tw + padX * 2;
+          const bx = drawX + Math.round(10 * pixelScale);
+          const by = drawY + Math.round(10 * pixelScale);
+          ctx.fillStyle = dimPaper ? 'rgba(23, 25, 30, 0.78)' : 'rgba(18, 22, 30, 0.72)';
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, Math.round(6 * pixelScale));
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, bx + padX, by + bh * 0.5 + 0.5);
+        }
+        if (this.auxViews.length > 0) {
+          ctx.strokeStyle = dimPaper ? 'rgba(23, 25, 30, 0.14)' : 'rgba(255, 255, 255, 0.16)';
+          ctx.lineWidth = Math.max(1, pixelScale);
+          ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1);
+        }
+        ctx.restore();
+
+        if (resized) {
+          r.setPixelRatio(pr);
+          r.setSize(width, height, false);
+        }
+      });
+    } finally {
+      this.scene.background = prevBackground;
+      this.renderer.setClearColor(prevClear, prevAlpha);
+      this.needsRender = true;
+      this.auxPending = true;
+    }
+
+    return out;
   }
 
   /**
@@ -2793,6 +3489,18 @@ export class Viewer {
         width: v.size.width,
         height: v.size.height,
         paths: extractLineArt(this.renderer, this.scene, this.model!, v.camera, v.size.width, v.size.height, { ...options, autoLineColor: INK }),
+        dimensions:
+          this.dimensions.visible && !this.editMode
+            ? this.dimensions.projectForCamera({
+                box: this.dimensionTargetBox(),
+                camera: v.camera,
+                width: v.size.width,
+                height: v.size.height,
+                colorCtx: this.dimensionColorContext(true),
+                includePending: false,
+                interactive: false,
+              })
+            : undefined,
       })),
     };
   }
@@ -2958,6 +3666,7 @@ export class Viewer {
     if (this.needsRender) this.auxPending = true;
 
     if (this.renderMode === 'pathtrace' && this.pathTracer) {
+      if (moved || this.needsRender) this.renderDimensions();
       this.renderPathTraced(moved, now);
     } else if (moved || this.needsRender) {
       this.updateClipping();
@@ -2965,6 +3674,7 @@ export class Viewer {
       this.renderFrame();
       this.measure.render(this.camera);
       this.tile.render(this.camera);
+      this.renderDimensions();
       this.needsRender = false;
     }
 
@@ -2989,7 +3699,7 @@ export class Viewer {
           this.auxPending = true;
         },
         onClick: (v, e) => {
-          if (this.measure.tool) return;
+          if (this.measure.tool || this.dimensions.tool) return;
           this.select(this.pickIn(e, v.camera, v.renderer.domElement));
         },
         onDoubleClick: (v) => this.setView(v.view),
@@ -3040,7 +3750,7 @@ export class Viewer {
         half = Math.max(half, Math.abs(p.y), Math.abs(p.x) / aspect);
       }
     }
-    half *= 1.1;
+    half *= this.dimensions.visible ? 1.38 : 1.1;
     for (const v of this.auxViews) {
       const { width, height } = v.size();
       const aspect = width / height;
@@ -3075,6 +3785,21 @@ export class Viewer {
       r.render(this.scene, v.camera);
       const options = this.displayMode === 'shaded' || this.renderMode !== 'raster' ? null : this.outlineOptions(dpr);
       if (options) (v.outline ??= new OutlinePass()).render(r, this.scene, v.camera, options);
+      if (this.dimensions.visible && !this.editMode) {
+        const { width, height } = v.size();
+        const dims = this.dimensions.projectForCamera({
+          box: this.dimensionTargetBox(),
+          camera: v.camera,
+          width,
+          height,
+          colorCtx: this.dimensionColorContext(),
+          includePending: false,
+          interactive: false,
+        });
+        renderDimensionsToSvg(v.dimOverlay, dims, false);
+      } else {
+        v.dimOverlay.replaceChildren();
+      }
     } finally {
       this.attachHeadlight(this.camera);
     }
@@ -3156,6 +3881,45 @@ export class Viewer {
       this.pinQuick();
       return;
     }
+    if (this.dimensions.tool) {
+      if (this.dimensions.isPlacingOffset()) {
+        this.confirmDimensionPlacement();
+        return;
+      }
+      const pxScale = touch ? 2.2 : 1;
+      const box = this.dimensionTargetBox();
+      const center = box ? box.getCenter(new THREE.Vector3()) : new THREE.Vector3();
+      if (this.dimensions.tool === 'diameter' || this.dimensions.tool === 'radius') {
+        const hitCircle = this.findDrawingCircleAt(e, pxScale);
+        if (hitCircle) {
+          const added = this.dimensions.addCircleDimension(
+            this.dimensions.tool,
+            hitCircle.centerWorld,
+            hitCircle.radius,
+            hitCircle.normalWorld,
+            hitCircle.object,
+            center,
+          );
+          this.events.emit('dimensionPending', 0);
+          this.events.emit('dimensions', this.dimensions.list());
+          this.events.emit('dimensionSelected', added.id);
+          this.needsRender = true;
+          this.auxPending = true;
+          return;
+        }
+      }
+      const snap = this.snapAt(e, pxScale);
+      if (!snap) return;
+      const added = this.dimensions.addPoint(snap, center, this.radius);
+      this.events.emit('dimensionPending', this.dimensions.pendingCount);
+      if (added) {
+        this.events.emit('dimensions', this.dimensions.list());
+        this.events.emit('dimensionSelected', added.id);
+        this.auxPending = true;
+      }
+      this.needsRender = true;
+      return;
+    }
     if (this.measure.tool) {
       const pxScale = touch ? 2.2 : 1;
       if (this.measure.tool === 'radius') {
@@ -3198,6 +3962,40 @@ export class Viewer {
       });
       return;
     }
+    if (this.dimensions.tool && e.buttons === 0) {
+      if (this.dimensions.isPlacingOffset()) {
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        this.dimensions.setPlacementPointer({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+        if (this.hoverQueued) return;
+        this.hoverQueued = true;
+        requestAnimationFrame(() => {
+          this.hoverQueued = false;
+          if (!this.dimensions.isPlacingOffset()) return;
+          const { width, height } = this.size();
+          this.dimensions.updateOffsetPreview(this.camera, width, height);
+          this.needsRender = true;
+        });
+        return;
+      }
+      this.hoverPointer = { clientX: e.clientX, clientY: e.clientY };
+      if (this.hoverQueued) return;
+      this.hoverQueued = true;
+      requestAnimationFrame(() => {
+        this.hoverQueued = false;
+        if (!this.dimensions.tool || !this.hoverPointer || this.dimensions.isPlacingOffset()) return;
+        this.dimensions.setHover(this.snapAt(this.hoverPointer));
+        this.needsRender = true;
+      });
+      return;
+    }
+    if (!this.measure.tool && !this.quickActive && this.dimensions.visible && !this.dimDrag && e.buttons === 0) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const hit = this.dimensions.hitTest(e.clientX - rect.left, e.clientY - rect.top);
+      const changed = this.dimensions.setHoveredId(hit?.id ?? null);
+      this.renderer.domElement.style.cursor = hit ? 'grab' : '';
+      if (changed) this.needsRender = true;
+      return;
+    }
     if (!this.measure.tool || e.buttons !== 0) return;
     this.hoverPointer = { clientX: e.clientX, clientY: e.clientY };
     if (this.hoverQueued) return;
@@ -3219,12 +4017,19 @@ export class Viewer {
       this.measure.setHover(null);
       this.needsRender = true;
     }
+    if (this.dimensions.tool) {
+      this.dimensions.setHover(null);
+      this.needsRender = true;
+    } else if (this.dimensions.setHoveredId(null)) {
+      if (!this.dimDrag) this.renderer.domElement.style.cursor = '';
+      this.needsRender = true;
+    }
   };
 
   private readonly onDoubleClick = (e: MouseEvent): void => {
     if (this.editMode) return;
     // 触屏上浏览器也可能补发 dblclick，已经在 pointerup 里处理过了
-    if (this.measure.tool || this.lastPointerType !== 'mouse') return;
+    if (this.measure.tool || this.dimensions.tool || this.lastPointerType !== 'mouse') return;
     const id = this.pick(e);
     if (id !== null) this.fitObject(id);
     else this.fitAll();
@@ -3720,6 +4525,7 @@ export class Viewer {
     this.container.removeEventListener('pointerdown', this.onNavPointerDown, { capture: true });
     this.clearModel();
     this.measure.dispose();
+    this.dimensions.dispose();
     this.tile.dispose();
     this.partThumbs?.dispose();
     this.pathTracer?.dispose();

@@ -31,6 +31,7 @@ import {
   setNavPreset,
   setQuality,
   setThemePref,
+  triggerVersionUpdate,
 } from '../actions';
 import { listLanguages, type MessageKey } from '../i18n';
 import { keyLabel, NAV_PRESETS, navPreset, type ViewCommand } from '../navigation';
@@ -59,6 +60,7 @@ const SHORTCUTS: [string, MessageKey][] = [
   ['C', 'shortcut.clip'],
   ['L', 'shortcut.parts'],
   ['M', 'shortcut.measure'],
+  ['D', 'shortcut.dimension'],
   ['P', 'shortcut.projection'],
   ['H', 'shortcut.hide'],
   ['I', 'shortcut.isolate'],
@@ -357,38 +359,37 @@ export function SettingsDialog() {
                   ShibaLens · {t('about.version', { version: __APP_VERSION__ })} ·{' '}
                   {getPlatform().kind === 'desktop' ? t('about.desktop') : t('about.web')}
                 </span>
-                {getPlatform().updater &&
-                  (update.state === 'available' ? (
-                    <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
-                      {t('update.install')} {update.version}
-                    </button>
-                  ) : update.state === 'ready' ? (
-                    <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
-                      {t('update.restart')} {update.version}
-                    </button>
-                  ) : update.state === 'downloading' ? (
-                    <span className="muted">
-                      {t('update.downloading', {
-                        version: update.version,
-                        percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
-                      })}
-                    </span>
-                  ) : update.state === 'installing' ? (
-                    <span className="muted">
-                      {t('update.installing', {
-                        percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
-                      })}
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={update.state === 'checking'}
-                      onClick={() => void checkForUpdates()}
-                    >
-                      {update.state === 'checking' ? t('update.checking') : t('update.check')}
-                    </button>
-                  ))}
+                {update.state === 'available' ? (
+                  <button type="button" className="btn primary sm" onClick={() => void triggerVersionUpdate()}>
+                    {t(getPlatform().updater ? 'update.install' : 'update.openRelease')} {update.version}
+                  </button>
+                ) : update.state === 'ready' ? (
+                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                    {t('update.restart')} {update.version}
+                  </button>
+                ) : update.state === 'downloading' ? (
+                  <span className="muted">
+                    {t('update.downloading', {
+                      version: update.version,
+                      percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
+                    })}
+                  </span>
+                ) : update.state === 'installing' ? (
+                  <span className="muted">
+                    {t('update.installing', {
+                      percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
+                    })}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={update.state === 'checking'}
+                    onClick={() => void checkForUpdates()}
+                  >
+                    {update.state === 'checking' ? t('update.checking') : t('update.check')}
+                  </button>
+                )}
               </div>
               {getPlatform().updater && (
                 <Toggle label={t('update.auto')} checked={autoUpdate} onChange={setAutoUpdate} />

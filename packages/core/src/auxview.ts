@@ -9,6 +9,8 @@ import * as THREE from 'three';
 import type { OutlinePass } from './outline';
 import type { StandardView } from './types';
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 export interface AuxViewHandlers {
   onResize(): void;
   onClick(view: AuxView, e: PointerEvent): void;
@@ -18,6 +20,7 @@ export interface AuxViewHandlers {
 export class AuxView {
   readonly renderer: THREE.WebGLRenderer;
   readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 100);
+  readonly dimOverlay: SVGSVGElement;
   outline: OutlinePass | null = null;
   private readonly observer: ResizeObserver;
   private down: { x: number; y: number; id: number } | null = null;
@@ -33,6 +36,17 @@ export class AuxView {
     const canvas = this.renderer.domElement;
     Object.assign(canvas.style, { display: 'block', width: '100%', height: '100%', touchAction: 'manipulation' });
     host.appendChild(canvas);
+    this.dimOverlay = document.createElementNS(SVG_NS, 'svg');
+    this.dimOverlay.setAttribute('class', 'sl-dim-layer');
+    Object.assign(this.dimOverlay.style, {
+      position: 'absolute',
+      inset: '0',
+      width: '100%',
+      height: '100%',
+      pointerEvents: 'none',
+      overflow: 'visible',
+    });
+    host.appendChild(this.dimOverlay);
     this.resize();
     this.observer = new ResizeObserver(() => {
       this.resize();
@@ -75,6 +89,7 @@ export class AuxView {
     canvas.removeEventListener('pointerup', this.onUp);
     canvas.removeEventListener('dblclick', this.onDbl);
     this.outline?.dispose();
+    this.dimOverlay.remove();
     this.renderer.dispose();
     this.camera.removeFromParent();
     canvas.remove();

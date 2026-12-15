@@ -22,5 +22,21 @@ export {
 export type { ComputedAssemblyFrame } from './assembly';
 export { normalizeModel, isPart, isInternal, optimizeGeometryForExport } from './model';
 export { circleFrom3 } from './measure';
+export {
+  DEFAULT_DIMENSION_AUTO,
+  DEFAULT_DIMENSION_STYLE,
+  DIMENSION_PRESETS,
+  DIM_FONT_FAMILY,
+  buildLinearDimension2D,
+  buildRadialDimension2D,
+  computeAutoBoxDimensions,
+  drawDimensionsToCanvas,
+  estimateTextMetrics,
+  renderDimensionsToSvg,
+  resolveDimensionColors,
+  terminatorGeometry,
+  uprightTextAngle,
+} from './dimensions';
+export type { DimensionColorContext } from './dimensions';
 export { groupCode } from './parts';
 export type * from './types';

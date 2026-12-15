@@ -1,5 +1,5 @@
-import { Aperture, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, Film, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, Rotate3d, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
-import { useEffect, useState, type MouseEvent } from 'react';
+import { Aperture, ArrowUp, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, Crop, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, Film, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, RefreshCw, Rotate3d, RotateCw, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { useEffect, useState, type MouseEvent, type ReactNode, type WheelEvent } from 'react';
 import type { StandardView } from '@shibalens/core';
 import { getPlatform } from '@shibalens/platform';
 import {
@@ -30,6 +30,7 @@ import {
   screenshot,
   setDisplayMode,
   setDrawingBackground,
+  setExportStudioOpen,
   setIllustration,
   setLanguage,
   setProjection,
@@ -43,12 +44,13 @@ import {
   togglePanel,
   togglePartsMode,
   toggleRightTab,
+  triggerVersionUpdate,
   undo,
 } from '../actions';
 import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
 import { THEME_PREFS, type ThemePref } from '../theme';
-import { DisplayModeIcon, ExplodeIcon, Logo, PartsIcon } from './icons';
+import { DimensionIcon, DisplayModeIcon, ExplodeIcon, Logo, PartsIcon } from './icons';
 import { PresenceBar, SyncChip } from './PresenceBar';
 import { RecentMenu } from './Recent';
 import { IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Segmented } from './ui';
@@ -80,6 +82,7 @@ export function TopBar() {
   const drawingBg = useStore((s) => s.drawingBg);
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const drawingSearchOpen = useStore((s) => s.drawingSearchOpen);
+  const dimensionsVisible = useStore((s) => s.dimensionsVisible);
   const cadEditMode = useStore((s) => s.cadEditMode);
   const cadSessionMode = useStore((s) => s.cadSessionMode);
   const workMode = useStore((s) => s.cadWorkMode);
@@ -122,21 +125,22 @@ export function TopBar() {
     <>
       {winControls && <div className="window-drag-strip" onMouseDown={handleTitlebarMouseDown} />}
       <header className="topbar">
-      {model ? (
-        <button
-          type="button"
-          className="panel topbar-group brand clickable"
-          onClick={closeModel}
-          title={t('toolbar.home')}
-          aria-label={t('toolbar.home')}
-        >
-          {brandBody}
-        </button>
-      ) : (
-        <div className="panel topbar-group brand" onMouseDown={handleTitlebarMouseDown}>
-          {brandBody}
-        </div>
-      )}
+      <div className="panel topbar-group brand" onMouseDown={handleTitlebarMouseDown}>
+        {model ? (
+          <button
+            type="button"
+            className="brand-home clickable"
+            onClick={closeModel}
+            title={t('toolbar.home')}
+            aria-label={t('toolbar.home')}
+          >
+            {brandBody}
+          </button>
+        ) : (
+          <div className="brand-home">{brandBody}</div>
+        )}
+        <VersionBadge />
+      </div>
 
       <div className="panel topbar-group">
         <button type="button" className="btn primary" onClick={() => void pickAndOpen()} data-tip={t('toolbar.openTip')}>
@@ -457,9 +461,19 @@ export function TopBar() {
             </>
           )}
           {!cadEditMode && (
-            <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
-              <Ruler size={18} />
-            </IconButton>
+            <>
+              <IconButton label={t('toolbar.measure')} active={panels.measure} onClick={() => togglePanel('measure')}>
+                <Ruler size={18} />
+              </IconButton>
+              <IconButton
+                label={t('toolbar.dimension')}
+                active={panels.dimension}
+                className={dimensionsVisible && !panels.dimension ? 'dim-btn-live' : undefined}
+                onClick={() => togglePanel('dimension')}
+              >
+                <DimensionIcon size={18} />
+              </IconButton>
+            </>
           )}
           <div className="divider-v hide-narrow" />
           <IconButton label={t('toolbar.undo')} disabled={!canUndo} onClick={undo} className="hide-narrow">
@@ -615,16 +629,89 @@ export function TopBar() {
   );
 }
 
+export function VersionBadge() {
+  const t = useT();
+  const update = useStore((s) => s.update);
+  const version = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
+  const isDesktop = !!getPlatform().updater;
+  const busy = update.state === 'checking' || update.state === 'downloading' || update.state === 'installing';
+  const hasUpdate = update.state === 'available' || update.state === 'ready';
+
+  let text = `v${version}`;
+  let tip = t('version.clickToCheck', { version });
+  let icon: ReactNode = null;
+
+  if (update.state === 'checking') {
+    icon = <RefreshCw size={11} className="spin" />;
+    tip = t('update.checking');
+  } else if (update.state === 'available') {
+    text = `v${update.version}`;
+    icon = <ArrowUp size={11} />;
+    tip = t(isDesktop ? 'version.clickToUpdate' : 'version.clickToDownload', { version: update.version });
+  } else if (update.state === 'downloading') {
+    const pct = update.progress === null ? '' : `${Math.round(update.progress * 100)}%`;
+    text = pct || t('version.updatingShort');
+    icon = <RefreshCw size={11} className="spin" />;
+    tip = t('update.downloading', { version: update.version, percent: pct });
+  } else if (update.state === 'ready') {
+    text = t('version.restartShort');
+    icon = <RotateCw size={11} />;
+    tip = t('version.clickToRestart', { version: update.version });
+  } else if (update.state === 'installing') {
+    const pct = update.progress === null ? '' : `${Math.round(update.progress * 100)}%`;
+    text = pct || t('version.updatingShort');
+    icon = <RefreshCw size={11} className="spin" />;
+    tip = t('update.installing', { percent: pct });
+  }
+
+  return (
+    <button
+      type="button"
+      className={`version-badge${hasUpdate ? ` has-update is-${update.state}` : ''}${busy ? ' busy' : ''}`}
+      disabled={busy}
+      onClick={() => void triggerVersionUpdate()}
+      data-tip={tip}
+      aria-label={tip}
+    >
+      {icon}
+      <span>{text}</span>
+      {hasUpdate && <span className="version-dot" aria-hidden="true" />}
+    </button>
+  );
+}
+
 const LINE_WEIGHTS = [
-  { key: 'illus.lineThin', value: 1 },
-  { key: 'illus.lineMedium', value: 1.5 },
-  { key: 'illus.lineBold', value: 2.2 },
+  { key: 'illus.lineHairline', value: 0.2 },
+  { key: 'illus.lineThin', value: 0.6 },
+  { key: 'illus.lineMedium', value: 1.2 },
+  { key: 'illus.lineBold', value: 2.0 },
 ] as const;
 
-/** 说明书视图的选项：填充、线宽、导出白底图片 */
+const MIN_ILLUS_LW = 0.1;
+const MAX_ILLUS_LW = 3.0;
+
+function clampIllusLineWidth(v: number): number {
+  if (!Number.isFinite(v)) return 1.2;
+  return Math.round(Math.min(MAX_ILLUS_LW, Math.max(MIN_ILLUS_LW, v)) * 100) / 100;
+}
+
+/** 说明书视图的选项：填充、精细线宽（滑块 + 滚轮数值框）、导出 */
 function IllustrationMenu() {
   const t = useT();
   const illus = useStore((s) => s.illustration);
+  const [draft, setDraft] = useState<string | null>(null);
+  const lw = clampIllusLineWidth(illus.lineWidth);
+
+  const stepByWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const dir = e.deltaY < 0 ? 1 : -1;
+    const step = e.shiftKey ? 0.1 : lw < 0.4 || (lw === 0.4 && dir < 0) ? 0.02 : 0.05;
+    const next = clampIllusLineWidth(lw + dir * step);
+    setDraft(null);
+    setIllustration({ lineWidth: next });
+  };
+
   return (
     <Menu
       align="center"
@@ -642,9 +729,69 @@ function IllustrationMenu() {
           <MenuItem label={t('illus.fillColor')} checked={illus.fill === 'color'} onClick={() => setIllustration({ fill: 'color' })} />
           <MenuSeparator />
           <MenuLabel>{t('illus.line')}</MenuLabel>
-          {LINE_WEIGHTS.map((w) => (
-            <MenuItem key={w.key} label={t(w.key)} checked={Math.abs(illus.lineWidth - w.value) < 0.01} onClick={() => setIllustration({ lineWidth: w.value })} />
-          ))}
+          <div className="illus-lw-box" onWheel={stepByWheel} title={t('illus.lineWheelHint')}>
+            <div className="illus-lw-row">
+              <input
+                className="slider"
+                type="range"
+                min={MIN_ILLUS_LW}
+                max={MAX_ILLUS_LW}
+                step={0.05}
+                value={lw}
+                aria-label={t('illus.line')}
+                onChange={(e) => {
+                  setDraft(null);
+                  setIllustration({ lineWidth: clampIllusLineWidth(Number(e.target.value)) });
+                }}
+                style={{ ['--fill' as string]: `${((lw - MIN_ILLUS_LW) / (MAX_ILLUS_LW - MIN_ILLUS_LW)) * 100}%` }}
+              />
+              <div className="illus-lw-input-wrap">
+                <input
+                  className="illus-lw-input"
+                  type="number"
+                  min={MIN_ILLUS_LW}
+                  max={MAX_ILLUS_LW}
+                  step={0.05}
+                  value={draft ?? lw.toFixed(lw < 1 ? 2 : 1)}
+                  aria-label={t('illus.line')}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDraft(raw);
+                    const n = Number(raw);
+                    if (raw.trim() !== '' && Number.isFinite(n) && n >= MIN_ILLUS_LW && n <= MAX_ILLUS_LW) {
+                      setIllustration({ lineWidth: clampIllusLineWidth(n) });
+                    }
+                  }}
+                  onBlur={() => {
+                    if (draft !== null) {
+                      const n = Number(draft);
+                      if (Number.isFinite(n)) setIllustration({ lineWidth: clampIllusLineWidth(n) });
+                      setDraft(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+                  }}
+                />
+                <span>px</span>
+              </div>
+            </div>
+            <div className="illus-lw-presets">
+              {LINE_WEIGHTS.map((w) => (
+                <button
+                  key={w.key}
+                  type="button"
+                  className={`dim-mini-btn${Math.abs(lw - w.value) < 0.015 ? ' on' : ''}`}
+                  onClick={() => {
+                    setDraft(null);
+                    setIllustration({ lineWidth: w.value });
+                  }}
+                >
+                  {t(w.key)}
+                </button>
+              ))}
+            </div>
+          </div>
           <MenuSeparator />
           <MenuItem label={t('illus.tangent')} checked={illus.tangentEdges} onClick={() => setIllustration({ tangentEdges: !illus.tangentEdges })} />
           <MenuSeparator />
@@ -653,6 +800,14 @@ function IllustrationMenu() {
             <MenuItem key={level} label={t(`illus.simplify.${level}`)} checked={(illus.simplify ?? 'auto') === level} onClick={() => setIllustration({ simplify: level })} />
           ))}
           <MenuSeparator />
+          <MenuItem
+            icon={<Crop size={16} />}
+            label={t('export.studio')}
+            onClick={() => {
+              close();
+              setExportStudioOpen(true);
+            }}
+          />
           <MenuItem
             icon={<ImageDown size={16} />}
             label={t('illus.export')}
@@ -685,6 +840,9 @@ function ExportMenu() {
     >
       {(close) => (
         <>
+          <MenuItem icon={<Crop size={16} />} label={t('export.studio')} onClick={run(close, () => setExportStudioOpen(true))} />
+          <div className="menu-note">{t('export.studioHint')}</div>
+          <MenuSeparator />
           <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copyPng')} onClick={run(close, copyImage)} />
           <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copySvg')} onClick={run(close, copySvg)} />
           <MenuSeparator />

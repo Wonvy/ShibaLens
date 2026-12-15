@@ -4,6 +4,8 @@ import {
   clampAssemblySpeed,
   DEFAULT_ASSEMBLY_CONFIG,
   DEFAULT_CLIP,
+  DEFAULT_DIMENSION_AUTO,
+  DEFAULT_DIMENSION_STYLE,
   DEFAULT_ILLUSTRATION,
   DEFAULT_RENDER_SETTINGS,
   IDLE_ASSEMBLY_STATE,
@@ -12,6 +14,10 @@ import {
   type AssemblyState,
   type CameraState,
   type ClipState,
+  type DimensionAutoConfig,
+  type DimensionItem,
+  type DimensionStyle,
+  type DimensionTool,
   type DisplayMode,
   type DrawingBackground,
   type IllustrationSettings,
@@ -174,8 +180,8 @@ export interface AppState {
   lang: string;
   customPacks: Record<string, LanguagePack>;
   quality: MeshQuality;
-  /** parts：零件清单（同时进入平铺视图）；clip：剖切面 */
-  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; parts: boolean; clip: boolean };
+  /** parts：零件清单（同时进入平铺视图）；clip：剖切面；dimension：专业尺寸标注 */
+  panels: { tree: boolean; info: boolean; explode: boolean; measure: boolean; dimension: boolean; parts: boolean; clip: boolean };
   /** 左右侧边栏宽度（px） */
   panelWidths: { left: number; right: number };
   /** 左侧面板显示哪个标签页（模型树 / 动画） */
@@ -293,6 +299,15 @@ export interface AppState {
   measurements: Measurement[];
   measurePending: number;
 
+  // 专业尺寸标注
+  dimensionsVisible: boolean;
+  dimensionStyle: DimensionStyle;
+  dimensionAuto: DimensionAutoConfig;
+  dimensionTool: DimensionTool | null;
+  dimensions: DimensionItem[];
+  dimensionPending: number;
+  dimensionSelected: string | null;
+
   // 模型
   model: ModelInfo | null;
   stats: ModelStats | null;
@@ -328,6 +343,7 @@ export interface AppState {
   settingsTab: SettingsTab;
   shareOpen: boolean;
   exportPageOpen: boolean;
+  exportStudioOpen: boolean;
   toasts: Toast[];
 }
 
@@ -357,6 +373,7 @@ const KEYS = {
   cadToolbarCols: 'shibalens.cadToolbarCols',
   assembly: 'shibalens.assembly',
   assemblyPresets: 'shibalens.assemblyPresets',
+  dimensionStyle: 'shibalens.dimensionStyle',
 } as const;
 
 const storage = getPlatform().storage;
@@ -380,8 +397,8 @@ export const useStore = create<AppState>()(() => ({
   lang: storage.get(KEYS.lang) ?? detectLanguage(),
   customPacks: readJson<Record<string, LanguagePack>>(KEYS.packs, {}),
   quality: (storage.get(KEYS.quality) as MeshQuality | null) ?? 'normal',
-  // 爆炸 / 测量 / 剖切面板不跨会话保留，避免一打开就处在编辑模式
-  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false, parts: false, clip: false },
+  // 爆炸 / 测量 / 剖切 / 尺寸标注面板不跨会话保留，避免一打开就处在编辑模式
+  panels: { ...readJson(KEYS.panels, { tree: !narrow, info: !narrow }), explode: false, measure: false, dimension: false, parts: false, clip: false },
   panelWidths: (() => {
     const saved = readJson<{ left?: unknown; right?: unknown }>(KEYS.panelWidths, {});
     return {
@@ -499,6 +516,14 @@ export const useStore = create<AppState>()(() => ({
   measurements: [],
   measurePending: 0,
 
+  dimensionsVisible: false,
+  dimensionStyle: { ...DEFAULT_DIMENSION_STYLE, ...readJson<Partial<DimensionStyle>>(KEYS.dimensionStyle, {}) },
+  dimensionAuto: { ...DEFAULT_DIMENSION_AUTO, axisOffsets: { ...DEFAULT_DIMENSION_AUTO.axisOffsets } },
+  dimensionTool: null,
+  dimensions: [],
+  dimensionPending: 0,
+  dimensionSelected: null,
+
   model: null,
   stats: null,
   tree: null,
@@ -522,6 +547,7 @@ export const useStore = create<AppState>()(() => ({
   settingsTab: 'general',
   shareOpen: false,
   exportPageOpen: false,
+  exportStudioOpen: false,
   toasts: [],
 }));
 
@@ -552,6 +578,7 @@ useStore.subscribe((s, prev) => {
   if (s.cadToolbarCols !== prev.cadToolbarCols) storage.set(KEYS.cadToolbarCols, String(s.cadToolbarCols));
   if (s.assemblySettings !== prev.assemblySettings) storage.set(KEYS.assembly, JSON.stringify(s.assemblySettings));
   if (s.assemblyPresets !== prev.assemblyPresets) storage.set(KEYS.assemblyPresets, JSON.stringify(s.assemblyPresets));
+  if (s.dimensionStyle !== prev.dimensionStyle) storage.set(KEYS.dimensionStyle, JSON.stringify(s.dimensionStyle));
 });
 
 export function useT(): TFunction {

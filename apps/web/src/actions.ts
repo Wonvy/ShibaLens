@@ -2,18 +2,29 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { clampAssemblySpeed, DEFAULT_CLIP, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPdf } from './export/bom';
-import { imageToPdf, lineArtToPdf } from './export/pdf';
+import { imageToPdf, lineArtToPdf, type PdfPageMode } from './export/pdf';
+import {
+  canvasToBlob,
+  composeExportSheetCanvas,
+  computeSheetOutputSize,
+  presetMeta,
+  printCanvasSheet,
+  type CropRect,
+  type ExportFramePreset,
+  type ExportSheetBackground,
+  type SheetHeaderConfig,
+} from './export/sheet';
 import { buildStaticPage, PLAYER_URL } from './export/page';
 import { exportAssemblyBlob } from './export/animationExport';
 import type { PlayerBookmark, PlayerFeatures } from './player/types';
 import { lineArtToSvg } from './export/svg';
 import { effectiveLineWidth, strokeWidthMap } from './export/lineStyle';
-import { formatSize, groupLabel, measureFormatter } from './format';
+import { dimensionFormatter, formatSize, groupLabel, measureFormatter } from './format';
 import { navPreset, type ViewCommand } from './navigation';
 import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
@@ -170,12 +181,16 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   v.setRenderSettings(s.renderSettings);
   v.setDrawingBackground(s.drawingBg);
   v.setAssemblyLoop(s.assemblySettings.loop);
+  v.setDimensionStyle(s.dimensionStyle);
+  v.setDimensionAuto(s.dimensionAuto);
   // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
   v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
 
   const updateFormatter = () => {
     const st = getState();
-    v.setMeasureFormatter(measureFormatter(st.model?.unit ?? 'unknown', st.lang));
+    const unit = st.model?.unit ?? 'unknown';
+    v.setMeasureFormatter(measureFormatter(unit, st.lang));
+    v.setDimensionFormatter(dimensionFormatter(unit, st.lang, getT()));
   };
 
   const offs = [
@@ -184,6 +199,14 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
       partsRequest++;
       cancelAssemblyExport();
       clearHistory();
+      const freshAuto: DimensionAutoConfig = {
+        ...DEFAULT_DIMENSION_AUTO,
+        axisOffsets: { ...DEFAULT_DIMENSION_AUTO.axisOffsets },
+      };
+      const keepDimVisible = !!info && (getState().panels.dimension || getState().dimensionsVisible);
+      v.setDimensionAuto(freshAuto);
+      v.setDimensionTool(null);
+      v.setDimensionsVisible(keepDimVisible);
       setState((st) => ({
         model: info,
         stats: v.getStats(),
@@ -193,7 +216,17 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         clip: { ...DEFAULT_CLIP },
         drawingSearchOpen: false,
         leftTab: !info || info.flat ? 'tree' : st.leftTab,
-        panels: st.panels.parts || st.panels.clip ? { ...st.panels, parts: false, clip: false } : st.panels,
+        dimensionsVisible: keepDimVisible,
+        dimensionAuto: freshAuto,
+        dimensionTool: null,
+        dimensionPending: 0,
+        dimensionSelected: null,
+        dimensions: v.getDimensions(),
+        exportStudioOpen: info ? st.exportStudioOpen : false,
+        panels:
+          st.panels.parts || st.panels.clip || (!info && st.panels.dimension)
+            ? { ...st.panels, parts: false, clip: false, dimension: info ? st.panels.dimension : false }
+            : st.panels,
       }));
       initAssemblyForModel(info);
       updateFormatter();
@@ -212,6 +245,10 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     v.events.on('explode', (f) => setState({ explode: f })),
     v.events.on('measure', (list) => setState({ measurements: list })),
     v.events.on('measurePending', (n) => setState({ measurePending: n })),
+    v.events.on('dimensions', (list) => setState({ dimensions: list })),
+    v.events.on('dimensionPending', (n) => setState({ dimensionPending: n })),
+    v.events.on('dimensionSelected', (id) => setState({ dimensionSelected: id })),
+    v.events.on('dimensionAuto', (auto) => setState({ dimensionAuto: auto })),
     v.events.on('material', () => setState((st) => ({ materialVersion: st.materialVersion + 1 }))),
     v.events.on('renderSamples', (n) => setState({ renderSamples: n })),
     v.events.on('renderMode', (m) => setState({ renderMode: m })),
@@ -446,7 +483,7 @@ function isNarrow(): boolean {
   return window.innerWidth < 760;
 }
 
-export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'clip'): void {
+export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'dimension' | 'clip'): void {
   const { panels } = getState();
   // 零件清单占着左边：点模型树按钮就退出零件模式、回到模型树
   if (panel === 'tree' && panels.parts) {
@@ -457,20 +494,28 @@ export function togglePanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'cl
   setPanel(panel, !panels[panel]);
 }
 
-/** 爆炸图、测量和剖切面板都在底部，同一时间只开一个；测量面板开着时处于测量模式 */
-export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'clip', open: boolean): void {
+/** 爆炸图、测量、尺寸标注和剖切面板都在底部，同一时间只开一个；测量面板开着时处于测量模式 */
+export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'dimension' | 'clip', open: boolean): void {
   const panels = { ...getState().panels, [panel]: open };
   if (open && panel === 'explode') {
     panels.measure = false;
+    panels.dimension = false;
     panels.clip = false;
   }
   if (open && panel === 'measure') {
     panels.explode = false;
+    panels.dimension = false;
+    panels.clip = false;
+  }
+  if (open && panel === 'dimension') {
+    panels.explode = false;
+    panels.measure = false;
     panels.clip = false;
   }
   if (open && panel === 'clip') {
     panels.explode = false;
     panels.measure = false;
+    panels.dimension = false;
   }
   // 爆炸 / 剖切和平铺不能同时进行
   if (open && (panel === 'explode' || panel === 'clip') && panels.parts) {
@@ -486,6 +531,13 @@ export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'clip'
   if (open && isNarrow() && panel === 'info') panels.tree = false;
   setState({ panels });
   if (open && panel === 'clip' && !getState().clip.enabled) setClip({ enabled: true });
+  if (open && panel === 'dimension') {
+    // 首次打开尺寸标注面板时自动开启显示（默认已带长/宽/高）
+    if (!getState().dimensionsVisible) setDimensionsVisible(true);
+  } else if (!panels.dimension && getState().dimensionTool) {
+    // 收起尺寸标注面板时退出手动点选模式，但保留画布上的尺寸线方便导出/截图
+    setDimensionTool(null);
+  }
   viewer?.setMeasureTool(panels.measure ? getState().measureTool : null);
 }
 
@@ -652,11 +704,87 @@ export function clearMeasurements(): void {
   viewer?.clearMeasurements();
 }
 
-/** Esc：先关闭文字搜索或取消正在进行的测量，没有的话取消选中 */
+// ───────────────────────── 专业尺寸标注 ─────────────────────────
+
+export function setDimensionsVisible(visible: boolean): void {
+  viewer?.setDimensionsVisible(visible);
+  if (!visible) {
+    viewer?.setDimensionTool(null);
+    setState({ dimensionsVisible: false, dimensionTool: null, dimensionPending: 0 });
+  } else {
+    setState({ dimensionsVisible: true, dimensions: viewer?.getDimensions() ?? getState().dimensions });
+  }
+}
+
+export function setDimensionStyle(patch: Partial<DimensionStyle>): void {
+  const next = { ...getState().dimensionStyle, ...patch };
+  setState({ dimensionStyle: next });
+  viewer?.setDimensionStyle(patch);
+}
+
+export function applyDimensionPreset(preset: DimensionPreset): void {
+  const patch = DIMENSION_PRESETS[preset];
+  setDimensionStyle({ ...patch, preset });
+}
+
+export function setDimensionAuto(patch: Partial<DimensionAutoConfig>): void {
+  viewer?.setDimensionAuto(patch);
+  setState((s) => ({
+    dimensionAuto: viewer?.getDimensionAuto() ?? {
+      ...s.dimensionAuto,
+      ...patch,
+      axisOffsets: patch.axisOffsets ? { ...s.dimensionAuto.axisOffsets, ...patch.axisOffsets } : s.dimensionAuto.axisOffsets,
+    },
+  }));
+}
+
+export function setDimensionTool(tool: DimensionTool | null): void {
+  const next = getState().dimensionTool === tool ? null : tool;
+  if (next && !getState().dimensionsVisible) {
+    viewer?.setDimensionsVisible(true);
+    setState({ dimensionsVisible: true });
+  }
+  viewer?.setDimensionTool(next);
+  setState({ dimensionTool: next, dimensionPending: 0 });
+}
+
+export function updateDimension(id: string, patch: { label?: string; overrideText?: string; visible?: boolean; offset?: number }): void {
+  viewer?.updateDimension(id, patch);
+}
+
+export function removeDimension(id: string): void {
+  viewer?.removeDimension(id);
+}
+
+export function clearManualDimensions(): void {
+  viewer?.clearManualDimensions();
+}
+
+export function resetAutoDimensionOffsets(): void {
+  viewer?.resetAutoDimensionOffsets();
+}
+
+export function selectDimension(id: string | null): void {
+  viewer?.selectDimension(id);
+}
+
+export function confirmDimensionPlacement(): boolean {
+  return viewer?.confirmDimensionPlacement() ?? false;
+}
+
+/** Esc：先关闭文字搜索或取消正在进行的测量/尺寸标注，没有的话取消选中 */
 export function escape(): void {
   if (getState().cadEditMode) return cadEscape();
+  if (getState().exportStudioOpen) {
+    setState({ exportStudioOpen: false });
+    return;
+  }
   if (getState().drawingSearchOpen) {
     setState({ drawingSearchOpen: false });
+    return;
+  }
+  if (viewer?.cancelDimension()) {
+    setState({ dimensionTool: viewer.getDimensionTool() });
     return;
   }
   if (viewer?.cancelMeasure()) return;
@@ -835,6 +963,138 @@ export async function saveSvg(): Promise<void> {
     toast('success', 'export.saved', { name: `${exportName()}.svg` });
   } catch (err) {
     toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+export function setExportStudioOpen(open: boolean): void {
+  if (open && !getState().model) return;
+  if (open) {
+    // 打开框选出图时关闭底部冲突面板，保留画布上的尺寸标注以便一起出图
+    const p = getState().panels;
+    if (p.explode || p.clip || p.measure || p.dimension) {
+      setState({
+        panels: { ...p, explode: false, clip: false, measure: false, dimension: false },
+        exportStudioOpen: true,
+      });
+      viewer?.setMeasureTool(null);
+      if (getState().dimensionTool) setDimensionTool(null);
+      return;
+    }
+  }
+  setState({ exportStudioOpen: open });
+}
+
+export interface ExportSheetRequest {
+  crop: CropRect;
+  preset: ExportFramePreset;
+  scale: 1 | 2 | 3;
+  customWidth: number;
+  customHeight: number;
+  background: ExportSheetBackground;
+  header: SheetHeaderConfig;
+  quadLabels?: string[];
+}
+
+function renderExportSheetCanvas(req: ExportSheetRequest, forceOpaque = false): HTMLCanvasElement {
+  if (!viewer) throw new Error('Viewer not ready');
+  const stage = viewer.getCaptureStageRect();
+  const cropCssW = Math.max(8, req.crop.w * stage.width);
+  const cropCssH = Math.max(8, req.crop.h * stage.height);
+  const { width: outWidth, height: outHeight } = computeSheetOutputSize({
+    preset: req.preset,
+    cropCssW,
+    cropCssH,
+    scale: req.scale,
+    customWidth: req.customWidth,
+    customHeight: req.customHeight,
+    dpr: window.devicePixelRatio || 1,
+  });
+
+  const effectiveBg: ExportSheetBackground = forceOpaque && req.background === 'transparent' ? 'white' : req.background;
+  const transparent = effectiveBg === 'transparent';
+  const themeBg = viewer.getEffectiveBackgroundColor();
+  const canvasBg = effectiveBg === 'white' ? '#ffffff' : themeBg;
+
+  const content = viewer.captureRegionCanvas({
+    crop: req.crop,
+    targetWidth: outWidth,
+    targetHeight: outHeight,
+    transparent,
+    background: transparent ? undefined : canvasBg,
+    quadLabels: req.quadLabels,
+  });
+
+  return composeExportSheetCanvas({
+    content,
+    outWidth,
+    outHeight,
+    background: effectiveBg,
+    themeBackgroundColor: themeBg,
+    header: req.header,
+  });
+}
+
+export function copyExportSheetPng(req: ExportSheetRequest): void {
+  if (!viewer || !getState().model) return;
+  const pngPromise = Promise.resolve().then(() => canvasToBlob(renderExportSheetCanvas(req, false), 'image/png'));
+  if (!clipboardAvailable()) {
+    void pngPromise.then((b) => getPlatform().saveFile(`${exportName()}.png`, b));
+    toast('info', 'export.clipboardFallback');
+    return;
+  }
+  writeClipboard({ 'image/png': pngPromise }).then(
+    () => toast('success', 'export.sheetCopied'),
+    async (err) => {
+      await getPlatform().saveFile(`${exportName()}.png`, await pngPromise);
+      toast('info', 'export.copyFallback', { detail: errorDetail(err) });
+    },
+  );
+}
+
+export async function saveExportSheetPng(req: ExportSheetRequest): Promise<void> {
+  if (!viewer || !getState().model) return;
+  try {
+    const canvas = renderExportSheetCanvas(req, false);
+    const blob = await canvasToBlob(canvas, 'image/png');
+    const name = `${exportName()}.png`;
+    await getPlatform().saveFile(name, blob);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+export async function saveExportSheetPdf(req: ExportSheetRequest): Promise<void> {
+  if (!viewer || !getState().model) return;
+  try {
+    const canvas = renderExportSheetCanvas(req, true);
+    const jpeg = await canvasToBlob(canvas, 'image/jpeg', 0.95);
+    const pageMode: PdfPageMode = presetMeta(req.preset).pdfPageMode;
+    const title = req.header.showTitle && req.header.title.trim() ? req.header.title.trim() : exportName();
+    const pdf = await imageToPdf(jpeg, title, { pageMode, margin: 0 });
+    const name = `${exportName()}.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+export async function printExportSheet(req: ExportSheetRequest): Promise<void> {
+  if (!viewer || !getState().model) return;
+  try {
+    const canvas = renderExportSheetCanvas(req, true);
+    const meta = presetMeta(req.preset);
+    const orientation =
+      meta.printOrientation !== 'auto'
+        ? meta.printOrientation
+        : canvas.width >= canvas.height
+          ? 'landscape'
+          : 'portrait';
+    const title = req.header.showTitle && req.header.title.trim() ? req.header.title.trim() : exportName();
+    await printCanvasSheet(canvas, orientation, title);
+  } catch (err) {
+    toast('error', 'export.printFailed', { detail: errorDetail(err) });
   }
 }
 
@@ -1505,12 +1765,69 @@ export async function copyText(text: string): Promise<boolean> {
   return ok;
 }
 
-// ───────────────────────── 在线更新（桌面版） ─────────────────────────
+// ───────────────────────── 在线更新（桌面版 + 网页版检查） ─────────────────────────
+
+const RELEASES_PAGE_URL = 'https://github.com/Wonvy/ShibaLens/releases/latest';
+const RELEASES_API_URL = 'https://api.github.com/repos/Wonvy/ShibaLens/releases/latest';
+
+/** 比较两个语义化版本号：a > b 返回 1，a < b 返回 -1，相等返回 0 */
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const clean = v.trim().replace(/^v/i, '');
+    const [core, pre = ''] = clean.split('-', 2);
+    const nums = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return { nums, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa.nums[i] ?? 0;
+    const db = pb.nums[i] ?? 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre > pb.pre ? 1 : -1;
+}
+
+let latestReleaseUrl = RELEASES_PAGE_URL;
 
 export async function checkForUpdates(silent = false): Promise<void> {
   const updater = getPlatform().updater;
-  if (!updater) return;
   setState({ update: { state: 'checking' } });
+  if (!updater) {
+    // 网页版：通过 GitHub Releases API 检查是否有新版本，有新版本则引导前往下载/更新
+    try {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 8000);
+      const res = await fetch(RELEASES_API_URL, {
+        headers: { Accept: 'application/vnd.github+json' },
+        signal: ctrl.signal,
+      }).finally(() => window.clearTimeout(timer));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { tag_name?: string; body?: string; html_url?: string };
+      const remote = (data.tag_name ?? '').replace(/^v/i, '').trim();
+      const current = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0';
+      if (remote && compareSemver(remote, current) > 0) {
+        latestReleaseUrl = data.html_url || RELEASES_PAGE_URL;
+        setState({ update: { state: 'available', version: remote, notes: data.body } });
+        toast('info', 'update.available', { version: remote }, 20000, {
+          key: 'update.openRelease',
+          run: () => window.open(latestReleaseUrl, '_blank', 'noopener,noreferrer'),
+        });
+      } else {
+        setState({ update: { state: 'none' } });
+        if (!silent) toast('success', 'update.none');
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setState({ update: { state: 'error', error: detail } });
+      if (!silent) toast('error', 'update.error', { detail });
+    }
+    return;
+  }
   try {
     const info = await updater.check();
     if (!info) {
@@ -1529,6 +1846,22 @@ export async function checkForUpdates(silent = false): Promise<void> {
     setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
     if (!silent) toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
   }
+}
+
+/** 主界面版本号徽章点击动作：已有更新则直接更新/重启（网页版打开发布页），否则立即检查更新 */
+export async function triggerVersionUpdate(): Promise<void> {
+  const st = getState().update;
+  if (st.state === 'checking' || st.state === 'downloading' || st.state === 'installing') return;
+  const updater = getPlatform().updater;
+  if (st.state === 'available' || st.state === 'ready') {
+    if (updater) {
+      await installUpdate();
+    } else {
+      window.open(latestReleaseUrl, '_blank', 'noopener,noreferrer');
+    }
+    return;
+  }
+  await checkForUpdates(false);
 }
 
 async function downloadUpdate(version: string): Promise<void> {

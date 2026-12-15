@@ -94,3 +94,18 @@ export function PartsIcon({ size = 18 }: { size?: number }) {
     </svg>
   );
 }
+
+/** 专业尺寸标注：双界线 + 双向工程箭头尺寸线 + 局部实体示意 */
+export function DimensionIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {/* 两条尺寸界线 */}
+      <path d="M4 4v9.5M20 4v9.5" opacity="0.72" />
+      {/* 双向箭头尺寸线 */}
+      <path d="M4.5 7.5h15" />
+      <path d="M7.5 5.3 4.3 7.5l3.2 2.2M16.5 5.3l3.2 2.2-3.2 2.2" />
+      {/* 下方产品轮廓示意 */}
+      <rect x="4" y="13.5" width="16" height="6.5" rx="1.4" fill="currentColor" fillOpacity="0.16" />
+    </svg>
+  );
+}

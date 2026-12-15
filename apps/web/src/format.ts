@@ -1,4 +1,4 @@
-import type { LengthUnit, MeasureFormatter, PartGroup } from '@shibalens/core';
+import type { DimensionDisplayUnit, DimensionFormatter, DimensionRole, DimensionStyle, LengthUnit, MeasureFormatter, PartGroup } from '@shibalens/core';
 import type { TFunction } from './i18n';
 
 /**
@@ -70,6 +70,59 @@ export function measureFormatter(unit: LengthUnit, lang: string): MeasureFormatt
     length: (v) => formatLength(v, unit, lang),
     angle: (d) => formatAngle(d, lang),
     point: (p) => formatPoint(p, unit, lang),
+  };
+}
+
+const MM_PER_UNIT: Record<Exclude<LengthUnit, 'unknown'>, number> = {
+  mm: 1,
+  cm: 10,
+  m: 1000,
+  inch: 25.4,
+};
+
+const DISPLAY_SUFFIX: Record<Exclude<DimensionDisplayUnit, 'auto'>, string> = {
+  mm: 'mm',
+  cm: 'cm',
+  m: 'm',
+  inch: 'in',
+};
+
+/** 专业尺寸标注数值格式化：支持自由切换 mm/cm/m/in 与小数位数，默认自动去尾零、无千分位逗号 */
+export function formatDimensionValue(raw: number, modelUnit: LengthUnit, style: Pick<DimensionStyle, 'displayUnit' | 'decimals' | 'showUnit'>, lang: string): string {
+  let value = raw;
+  let suffix = '';
+  if (style.displayUnit === 'auto') {
+    value = raw * scaleOf(modelUnit);
+    suffix = suffixOf(modelUnit);
+  } else {
+    suffix = DISPLAY_SUFFIX[style.displayUnit];
+    if (modelUnit !== 'unknown') {
+      value = raw * (MM_PER_UNIT[modelUnit] / MM_PER_UNIT[style.displayUnit]);
+    }
+  }
+  const abs = Math.abs(value);
+  const autoDigits = abs >= 10 ? 1 : abs >= 1 ? 2 : 3;
+  const maxDigits = style.decimals >= 0 ? style.decimals : autoDigits;
+  const minDigits = style.decimals >= 0 ? style.decimals : 0;
+  // 极近整数时在自动模式下直接取整，避免详情页出现 120.0 cm
+  const rounded = style.decimals < 0 && Math.abs(value - Math.round(value)) < 0.049 && abs >= 10 ? Math.round(value) : value;
+  const numStr = new Intl.NumberFormat(lang, {
+    useGrouping: false,
+    minimumFractionDigits: minDigits,
+    maximumFractionDigits: maxDigits,
+  }).format(rounded);
+  return style.showUnit && suffix ? `${numStr} ${suffix}` : numStr;
+}
+
+export function dimensionFormatter(unit: LengthUnit, lang: string, t: TFunction): DimensionFormatter {
+  const prefixMap: Record<DimensionRole, string> = {
+    length: t('dim.prefixLength' as never),
+    width: t('dim.prefixWidth' as never),
+    height: t('dim.prefixHeight' as never),
+  };
+  return {
+    value: (raw, style) => formatDimensionValue(raw, unit, style, lang),
+    rolePrefix: (role) => prefixMap[role],
   };
 }
 
