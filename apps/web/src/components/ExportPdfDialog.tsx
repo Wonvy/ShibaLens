@@ -1,0 +1,1335 @@
+import {
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  FileDown,
+  FileText,
+  Frame,
+  Maximize2,
+  SlidersHorizontal,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
+import type { LineArt, ProjectedTileAnchor, StandardView } from '@shibalens/core';
+import {
+  buildBomPdfPages,
+  captureBomOverviewForPdf,
+  captureRasterForPdf,
+  closeExportPdf,
+  extractRawLineArtForPdf,
+  getCurrentViewKindForPdf,
+  optimizeLineArtForPdf,
+  saveBomPdfFromOptions,
+  saveRasterImagePdf,
+  saveVectorLineArtPdf,
+  setPdfPrefs,
+} from '../actions';
+import type { RenderedBomPages } from '../export/bom';
+import { lineArtToPreviewSvg } from '../export/pdf';
+import {
+  buildPdfFrameLayout,
+  PDF_LINE_COLORS,
+  PDF_PAPER_PRESETS,
+  renderPdfFrameSvg,
+  resolvePaperSize,
+  type BomOverviewLabelMode,
+  type PdfBomOptions,
+  type PdfFrameConfig,
+  type PdfFrameLabels,
+  type PdfFrameStyle,
+  type PdfLineConfig,
+  type PdfLineWeightMode,
+  type PdfOrientation,
+  type PdfPageSpec,
+  type PdfPaperSizeId,
+  type PdfSimplifyLevel,
+} from '../export/pdfTemplate';
+import { formatDimensionValue } from '../format';
+import type { MessageKey } from '../i18n';
+import { useStore, useT } from '../store';
+import { VIEW_LABEL } from './QuadViews';
+import { cls, IconButton, Segmented } from './ui';
+
+const VIEW_NAME_KEY: Record<StandardView | 'custom', MessageKey> = {
+  front: 'studio.viewFront',
+  back: 'studio.viewBack',
+  left: 'studio.viewLeft',
+  right: 'studio.viewRight',
+  top: 'studio.viewTop',
+  bottom: 'studio.viewBottom',
+  iso: 'studio.viewIso',
+  custom: 'studio.view3d',
+};
+
+const LINE_WEIGHT_PRESETS = [
+  { key: 'pdf.lineHairline' as MessageKey, value: 0.25 },
+  { key: 'pdf.lineThin' as MessageKey, value: 0.5 },
+  { key: 'pdf.lineStd' as MessageKey, value: 0.8 },
+  { key: 'pdf.lineBold' as MessageKey, value: 1.4 },
+] as const;
+
+const MARGIN_PRESETS = [
+  { key: 'pdf.marginTight' as MessageKey, value: 6 },
+  { key: 'pdf.marginStd' as MessageKey, value: 10 },
+  { key: 'pdf.marginWide' as MessageKey, value: 16 },
+] as const;
+
+const PT_TO_PX = 96 / 72;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 8.0;
+
+function todayIsoDate(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function clampPt(v: number): number {
+  if (!Number.isFinite(v)) return 0.65;
+  return Math.round(Math.min(4.0, Math.max(0.1, v)) * 100) / 100;
+}
+
+function clampMm(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return Math.round(Math.min(hi, Math.max(lo, v)));
+}
+
+/** 交互式 PDF 实时预览与配置工作室（支持矢量线稿、高清图像与零件清单多页 PDF） */
+export function ExportPdfDialog() {
+  const t = useT();
+  const mode = useStore((s) => s.exportPdfMode);
+  const model = useStore((s) => s.model);
+  const stats = useStore((s) => s.stats);
+  const displayMode = useStore((s) => s.displayMode);
+  const renderMode = useStore((s) => s.renderMode);
+  const illustration = useStore((s) => s.illustration);
+  const projection = useStore((s) => s.projection);
+  const layout = useStore((s) => s.layout);
+  const quadViews = useStore((s) => s.quadViews);
+  const dimensionsVisible = useStore((s) => s.dimensionsVisible);
+  const dimensions = useStore((s) => s.dimensions);
+  const dimStyle = useStore((s) => s.dimensionStyle);
+  const lang = useStore((s) => s.lang);
+  const tile = useStore((s) => s.tile);
+  const partsReport = useStore((s) => s.partsReport);
+  const pdfPrefs = useStore((s) => s.pdfPrefs);
+
+  const open = mode !== null && !!model;
+  const isBom = mode === 'bom';
+  const quad = layout === 'quad' && !!model && !model.flat;
+  const hasVisibleDims = dimensionsVisible && dimensions.some((d) => d.visible);
+
+  // ── 视图内容类型（矢量线稿 / 当前画面图）
+  const defaultContentMode = (): 'vector' | 'raster' => {
+    if (!model) return 'vector';
+    if (model.flat) return 'vector';
+    return renderMode === 'raster' && (displayMode === 'illustration' || displayMode === 'hiddenLine') ? 'vector' : 'raster';
+  };
+  const [contentMode, setContentMode] = useState<'vector' | 'raster'>('vector');
+
+  // ── 纸张规格（持久化纸张尺寸与边距，方向按 view/bom 给合理初始值）
+  const [paperSize, setPaperSize] = useState<PdfPaperSizeId>(pdfPrefs.paperSize);
+  const [orientation, setOrientation] = useState<PdfOrientation>(pdfPrefs.orientation);
+  const [customWidthMm, setCustomWidthMm] = useState(pdfPrefs.customWidthMm);
+  const [customHeightMm, setCustomHeightMm] = useState(pdfPrefs.customHeightMm);
+  const [marginMm, setMarginMm] = useState(pdfPrefs.marginMm);
+
+  // ── 线条样式
+  const [weightMode, setWeightMode] = useState<PdfLineWeightMode>(pdfPrefs.weightMode);
+  const [lineWidthPt, setLineWidthPt] = useState(pdfPrefs.lineWidthPt);
+  const [silhouetteWidthPt, setSilhouetteWidthPt] = useState(pdfPrefs.silhouetteWidthPt);
+  const [creaseWidthPt, setCreaseWidthPt] = useState(pdfPrefs.creaseWidthPt);
+  const [lineColor, setLineColor] = useState(pdfPrefs.lineColor);
+  const [simplify, setSimplify] = useState<PdfSimplifyLevel>(pdfPrefs.simplify);
+  const [tangentEdges, setTangentEdges] = useState(illustration.tangentEdges);
+  const [showDimensions, setShowDimensions] = useState(true);
+
+  // ── BOM 选项
+  const [includeOverview, setIncludeOverview] = useState(true);
+  const [overviewLabelMode, setOverviewLabelMode] = useState<BomOverviewLabelMode>(pdfPrefs.bomOverviewLabelMode);
+  const [showPartName, setShowPartName] = useState(pdfPrefs.bomShowPartName);
+  const [showMaterial, setShowMaterial] = useState(pdfPrefs.bomShowMaterial);
+  const [showThumbnails, setShowThumbnails] = useState(pdfPrefs.bomShowThumbnails);
+
+  // ── 工程框架模板（可选）
+  const [frameEnabled, setFrameEnabled] = useState(pdfPrefs.frameEnabled);
+  const [frameStyle, setFrameStyle] = useState<PdfFrameStyle>(pdfPrefs.frameStyle);
+  const [company, setCompany] = useState(pdfPrefs.company);
+  const [productName, setProductName] = useState('');
+  const [productInfo, setProductInfo] = useState('');
+  const [version, setVersion] = useState('V1.0');
+  const [drawingNo, setDrawingNo] = useState('');
+  const [author, setAuthor] = useState(pdfPrefs.author);
+  const [date, setDate] = useState(todayIsoDate);
+  const [viewInfo, setViewInfo] = useState('');
+  const [specDims, setSpecDims] = useState('');
+  const [notes, setNotes] = useState('');
+
+  // ── 捕获数据与预览缓存
+  const [rawArt, setRawArt] = useState<LineArt | null>(null);
+  const [raster, setRaster] = useState<{ blob: Blob; url: string; width: number; height: number } | null>(null);
+  const [bomOverview, setBomOverview] = useState<{ blob: Blob | null; anchors: ProjectedTileAnchor[] }>({ blob: null, anchors: [] });
+  const [bomRendered, setBomRendered] = useState<RenderedBomPages | null>(null);
+  const [bomPageIndex, setBomPageIndex] = useState(0);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // ── 交互缩放与平移
+  const stageRef = useRef<HTMLDivElement>(null);
+  const bomCanvasHostRef = useRef<HTMLDivElement>(null);
+  const [stageSize, setStageSize] = useState({ w: 800, h: 640 });
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [panning, setPanning] = useState(false);
+  const [fitPending, setFitPending] = useState(true);
+  const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
+  const autoViewText = useMemo(() => {
+    if (isBom) return t('bom.title');
+    if (quad) return [...quadViews.map((v) => t(VIEW_LABEL[v])), t('quad.iso')].join(' · ');
+    const vk = getCurrentViewKindForPdf();
+    const base = t(VIEW_NAME_KEY[vk]);
+    const proj = t(projection === 'orthographic' ? 'view.orthographic' : 'view.perspective');
+    return `${base} · ${proj}`;
+  }, [isBom, quad, quadViews, projection, t, open]);
+
+  const autoSpecText = useMemo(() => {
+    if (!stats || !model) return '';
+    const vals = stats.size.map((v) => formatDimensionValue(v, model.unit, { ...dimStyle, showUnit: false }, lang));
+    const unitSample = formatDimensionValue(stats.size[0] || 1, model.unit, { ...dimStyle, showUnit: true }, lang);
+    const unitPart = unitSample.includes(' ') ? unitSample.slice(unitSample.lastIndexOf(' ')) : '';
+    return `${vals.join(' × ')}${unitPart}`;
+  }, [stats, model, dimStyle, lang]);
+
+  // ── 打开工作室时初始化上下文与偏好
+  useEffect(() => {
+    if (!open || !model) {
+      setRawArt(null);
+      setBomRendered(null);
+      setBomOverview({ blob: null, anchors: [] });
+      setRaster((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+      return;
+    }
+    const nextContent = defaultContentMode();
+    setContentMode(nextContent);
+    setPaperSize(pdfPrefs.paperSize);
+    setOrientation(isBom ? 'portrait' : pdfPrefs.orientation);
+    setCustomWidthMm(pdfPrefs.customWidthMm);
+    setCustomHeightMm(pdfPrefs.customHeightMm);
+    setMarginMm(pdfPrefs.marginMm);
+    setWeightMode(pdfPrefs.weightMode);
+    setLineWidthPt(pdfPrefs.lineWidthPt);
+    setSilhouetteWidthPt(pdfPrefs.silhouetteWidthPt);
+    setCreaseWidthPt(pdfPrefs.creaseWidthPt);
+    setLineColor(pdfPrefs.lineColor);
+    setSimplify(pdfPrefs.simplify);
+    setTangentEdges(illustration.tangentEdges);
+    setShowDimensions(hasVisibleDims);
+    setIncludeOverview(tile > 0.5);
+    setOverviewLabelMode(pdfPrefs.bomOverviewLabelMode);
+    setShowPartName(pdfPrefs.bomShowPartName);
+    setShowMaterial(pdfPrefs.bomShowMaterial);
+    setShowThumbnails(pdfPrefs.bomShowThumbnails);
+    setFrameEnabled(pdfPrefs.frameEnabled);
+    setFrameStyle(pdfPrefs.frameStyle);
+    setCompany(pdfPrefs.company);
+    setAuthor(pdfPrefs.author);
+    setProductName(model.name);
+    setDate(todayIsoDate());
+    setViewInfo(autoViewText);
+    setSpecDims(autoSpecText);
+    setBomPageIndex(0);
+    setFitPending(true);
+    setPan({ x: 0, y: 0 });
+  }, [open, mode, model?.name]);
+
+  // ── 视图模式：按需提取原始矢量线稿或截取高清图（提取一次，调参零延迟）
+  useEffect(() => {
+    if (!open || isBom) return;
+    let cancelled = false;
+    if (contentMode === 'vector') {
+      if (rawArt) return;
+      setLoadingPreview(true);
+      const id = requestAnimationFrame(() => {
+        if (cancelled) return;
+        try {
+          const art = extractRawLineArtForPdf();
+          if (!cancelled) setRawArt(art);
+        } finally {
+          if (!cancelled) setLoadingPreview(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(id);
+      };
+    } else {
+      if (raster) return;
+      setLoadingPreview(true);
+      void captureRasterForPdf()
+        .then((res) => {
+          if (cancelled || !res) return;
+          const url = URL.createObjectURL(res.blob);
+          setRaster({ ...res, url });
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingPreview(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [open, isBom, contentMode, rawArt, raster]);
+
+  // ── BOM 模式：打开时一次性截取平铺总览图与零件锚点
+  useEffect(() => {
+    if (!open || !isBom) return;
+    let cancelled = false;
+    setLoadingPreview(true);
+    void captureBomOverviewForPdf()
+      .then((res) => {
+        if (!cancelled) setBomOverview(res);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreview(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isBom]);
+
+  // ── 监听预览舞台尺寸变化
+  useEffect(() => {
+    if (!open) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => setStageSize({ w: Math.max(200, el.clientWidth), h: Math.max(200, el.clientHeight) });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open]);
+
+  // ── Esc 关闭
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeExportPdf();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+
+  // ── 组合配置对象
+  const pageSpec: PdfPageSpec = useMemo(
+    () => ({
+      paperSize,
+      orientation,
+      customWidthMm,
+      customHeightMm,
+      marginMm,
+    }),
+    [paperSize, orientation, customWidthMm, customHeightMm, marginMm],
+  );
+
+  const lineConfig: PdfLineConfig = useMemo(
+    () => ({
+      weightMode,
+      lineWidthPt,
+      silhouetteWidthPt,
+      creaseWidthPt,
+      tangentEdges,
+      tangentWidthRatio: 0.55,
+      tangentOpacity: 0.45,
+      color: lineColor,
+      simplify,
+      showDimensions: showDimensions && hasVisibleDims,
+    }),
+    [weightMode, lineWidthPt, silhouetteWidthPt, creaseWidthPt, tangentEdges, lineColor, simplify, showDimensions, hasVisibleDims],
+  );
+
+  const frameConfig: PdfFrameConfig = useMemo(
+    () => ({
+      enabled: frameEnabled,
+      style: frameStyle,
+      company,
+      productName,
+      productInfo,
+      version,
+      drawingNo,
+      author,
+      date,
+      viewInfo,
+      dimensions: specDims,
+      notes,
+    }),
+    [frameEnabled, frameStyle, company, productName, productInfo, version, drawingNo, author, date, viewInfo, specDims, notes],
+  );
+
+  const frameLabels: PdfFrameLabels = useMemo(
+    () => ({
+      company: t('pdf.fieldCompany'),
+      product: t('pdf.fieldProduct'),
+      info: t('pdf.fieldInfo'),
+      version: t('pdf.fieldVersion'),
+      drawingNo: t('pdf.fieldDrawingNo'),
+      author: t('pdf.fieldAuthor'),
+      date: t('pdf.fieldDate'),
+      view: t('pdf.fieldView'),
+      spec: t('pdf.fieldSpec'),
+      notes: t('pdf.fieldNotes'),
+      page: t('pdf.fieldPage'),
+    }),
+    [t],
+  );
+
+  const bomOptions: PdfBomOptions = useMemo(
+    () => ({
+      includeOverview: includeOverview && !!bomOverview.blob,
+      overviewLabelMode,
+      showPartName,
+      showMaterial,
+      showThumbnails,
+    }),
+    [includeOverview, bomOverview.blob, overviewLabelMode, showPartName, showMaterial, showThumbnails],
+  );
+
+  // ── 内容宽高比与最终页面物理尺寸
+  const contentAspect = useMemo(() => {
+    if (isBom) return 0.707;
+    if (contentMode === 'vector' && rawArt) return rawArt.width / Math.max(1, rawArt.height);
+    if (contentMode === 'raster' && raster) return raster.width / Math.max(1, raster.height);
+    return 1.414;
+  }, [isBom, contentMode, rawArt, raster]);
+
+  const resolvedPage = useMemo(() => resolvePaperSize(pageSpec, contentAspect), [pageSpec, contentAspect]);
+
+  // ── 矢量线稿优化（仅当原始线稿、线宽或清理模式变动时重新计算）
+  const optimizedArt = useMemo(() => {
+    if (isBom || contentMode !== 'vector' || !rawArt) return null;
+    return optimizeLineArtForPdf(rawArt, lineConfig);
+  }, [isBom, contentMode, rawArt, lineConfig.simplify, lineConfig.weightMode, lineConfig.lineWidthPt, lineConfig.silhouetteWidthPt, lineConfig.tangentWidthRatio]);
+
+  // ── 矢量视图实时 SVG 预览（1:1 对应最终导出 PDF）
+  const vectorPreview = useMemo(() => {
+    if (isBom || contentMode !== 'vector' || !optimizedArt) return null;
+    return lineArtToPreviewSvg(optimizedArt, lineConfig.lineWidthPt, {
+      page: pageSpec,
+      line: lineConfig,
+      frame: frameConfig,
+      frameLabels,
+      showDimensions: lineConfig.showDimensions,
+    });
+  }, [isBom, contentMode, optimizedArt, lineConfig, pageSpec, frameConfig, frameLabels]);
+
+  // ── 栅格视图实时 SVG 预览（白纸 + 图片 + 1:1 矢量图框）
+  const rasterPreviewSvg = useMemo(() => {
+    if (isBom || contentMode !== 'raster' || !raster) return null;
+    const { pw, ph, marginPt } = resolvedPage;
+    const frameLayout = buildPdfFrameLayout(pw, ph, marginPt, frameConfig, frameLabels, '1 / 1');
+    const rect = frameLayout.contentRect;
+    const scale = Math.min(rect.w / Math.max(1, raster.width), rect.h / Math.max(1, raster.height));
+    const w = raster.width * scale;
+    const h = raster.height * scale;
+    const ox = rect.x + (rect.w - w) * 0.5;
+    const oy = rect.y + (rect.h - h) * 0.5;
+    const frameSvg = renderPdfFrameSvg(frameLayout);
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw.toFixed(2)} ${ph.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}">
+  <rect x="0" y="0" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" fill="#ffffff"/>
+  <image href="${raster.url}" x="${ox.toFixed(2)}" y="${oy.toFixed(2)}" width="${w.toFixed(2)}" height="${h.toFixed(2)}" preserveAspectRatio="none"/>
+  ${frameSvg}
+</svg>`;
+  }, [isBom, contentMode, raster, resolvedPage, frameConfig, frameLabels]);
+
+  // ── BOM 多页实时渲染（防抖 90ms，防竞态）
+  const bomRenderSeq = useRef(0);
+  useEffect(() => {
+    if (!open || !isBom || !partsReport) return;
+    const seq = ++bomRenderSeq.current;
+    const timer = window.setTimeout(() => {
+      void buildBomPdfPages({
+        title: productName,
+        overview: bomOverview.blob,
+        overviewAnchors: bomOverview.anchors,
+        page: pageSpec,
+        frame: frameConfig,
+        frameLabels,
+        bom: bomOptions,
+        renderScale: 1.75,
+      }).then((res) => {
+        if (seq !== bomRenderSeq.current || !res) return;
+        setBomRendered(res);
+        setBomPageIndex((prev) => Math.min(prev, Math.max(0, res.pages.length - 1)));
+      });
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [open, isBom, partsReport, productName, bomOverview, pageSpec, frameConfig, frameLabels, bomOptions]);
+
+  // ── 把当前 BOM 页 Canvas 挂载到纸张预览容器
+  useEffect(() => {
+    const host = bomCanvasHostRef.current;
+    if (!host || !isBom) return;
+    host.innerHTML = '';
+    const page = bomRendered?.pages[bomPageIndex];
+    if (!page) return;
+    page.canvas.className = 'pdf-page-canvas';
+    host.appendChild(page.canvas);
+  }, [isBom, bomRendered, bomPageIndex]);
+
+  // ── 自动适应页面缩放计算
+  const fitZoom = useMemo(() => {
+    const pageCssW = resolvedPage.pw * PT_TO_PX;
+    const pageCssH = resolvedPage.ph * PT_TO_PX;
+    const availW = Math.max(120, stageSize.w - 64);
+    const availH = Math.max(120, stageSize.h - 76);
+    return Math.max(MIN_ZOOM, Math.min(1.5, Math.min(availW / pageCssW, availH / pageCssH)));
+  }, [resolvedPage.pw, resolvedPage.ph, stageSize.w, stageSize.h]);
+
+  const resetToFit = useCallback(() => {
+    setZoom(fitZoom);
+    setPan({ x: 0, y: 0 });
+  }, [fitZoom]);
+
+  useEffect(() => {
+    if (!open || !fitPending) return;
+    setZoom(fitZoom);
+    setPan({ x: 0, y: 0 });
+    setFitPending(false);
+  }, [open, fitPending, fitZoom]);
+
+  // 纸张尺寸或方向变化时重新自动适应舞台
+  useEffect(() => {
+    if (!open) return;
+    setZoom(fitZoom);
+    setPan({ x: 0, y: 0 });
+  }, [resolvedPage.pw, resolvedPage.ph]);
+
+  const stepZoom = (factor: number) => {
+    setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z * factor * 100) / 100)));
+  };
+
+  const handleStageWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z * factor)));
+  };
+
+  const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    setPanning(true);
+    panDragRef.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
+    const onMove = (ev: PointerEvent) => {
+      const drag = panDragRef.current;
+      if (!drag) return;
+      setPan({ x: drag.origX + (ev.clientX - drag.startX), y: drag.origY + (ev.clientY - drag.startY) });
+    };
+    const onUp = () => {
+      panDragRef.current = null;
+      setPanning(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  // ── 持久化偏好辅助
+  const updatePaperSize = (id: PdfPaperSizeId) => {
+    setPaperSize(id);
+    setPdfPrefs({ paperSize: id });
+  };
+  const updateOrientation = (o: PdfOrientation) => {
+    setOrientation(o);
+    if (!isBom) setPdfPrefs({ orientation: o });
+  };
+  const updateCustomMm = (w: number, h: number) => {
+    const nw = clampMm(w, 50, 2000);
+    const nh = clampMm(h, 50, 2000);
+    setCustomWidthMm(nw);
+    setCustomHeightMm(nh);
+    setPaperSize('custom');
+    setPdfPrefs({ paperSize: 'custom', customWidthMm: nw, customHeightMm: nh });
+  };
+  const updateMarginMm = (m: number) => {
+    const nm = clampMm(m, 0, 40);
+    setMarginMm(nm);
+    setPdfPrefs({ marginMm: nm });
+  };
+  const updateWeightMode = (m: PdfLineWeightMode) => {
+    setWeightMode(m);
+    setPdfPrefs({ weightMode: m });
+  };
+  const updateLineWidth = (v: number) => {
+    const nv = clampPt(v);
+    setLineWidthPt(nv);
+    setPdfPrefs({ lineWidthPt: nv });
+  };
+  const updateSilhouetteWidth = (v: number) => {
+    const nv = clampPt(v);
+    setSilhouetteWidthPt(nv);
+    setPdfPrefs({ silhouetteWidthPt: nv });
+  };
+  const updateCreaseWidth = (v: number) => {
+    const nv = clampPt(v);
+    setCreaseWidthPt(nv);
+    setPdfPrefs({ creaseWidthPt: nv });
+  };
+  const updateLineColor = (hex: string) => {
+    setLineColor(hex);
+    setPdfPrefs({ lineColor: hex });
+  };
+  const updateSimplify = (s: PdfSimplifyLevel) => {
+    setSimplify(s);
+    setPdfPrefs({ simplify: s });
+  };
+  const updateFrameEnabled = (on: boolean) => {
+    setFrameEnabled(on);
+    setPdfPrefs({ frameEnabled: on });
+  };
+  const updateFrameStyle = (st: PdfFrameStyle) => {
+    setFrameStyle(st);
+    setPdfPrefs({ frameStyle: st });
+  };
+  const updateCompany = (v: string) => {
+    setCompany(v);
+    setPdfPrefs({ company: v });
+  };
+  const updateAuthor = (v: string) => {
+    setAuthor(v);
+    setPdfPrefs({ author: v });
+  };
+  const updateBomLabelMode = (m: BomOverviewLabelMode) => {
+    setOverviewLabelMode(m);
+    setPdfPrefs({ bomOverviewLabelMode: m });
+  };
+  const updateBomShowPartName = (on: boolean) => {
+    setShowPartName(on);
+    setPdfPrefs({ bomShowPartName: on });
+  };
+  const updateBomShowMaterial = (on: boolean) => {
+    setShowMaterial(on);
+    setPdfPrefs({ bomShowMaterial: on });
+  };
+  const updateBomShowThumbs = (on: boolean) => {
+    setShowThumbnails(on);
+    setPdfPrefs({ bomShowThumbnails: on });
+  };
+
+  // ── 最终导出 PDF
+  const handleExport = async () => {
+    if (!model || exporting) return;
+    setExporting(true);
+    try {
+      const fileBase = productName.trim() || model.name;
+      if (isBom) {
+        await saveBomPdfFromOptions(
+          {
+            title: productName,
+            overview: bomOverview.blob,
+            overviewAnchors: bomOverview.anchors,
+            page: pageSpec,
+            frame: frameConfig,
+            frameLabels,
+            bom: bomOptions,
+          },
+          fileBase,
+        );
+      } else if (contentMode === 'vector') {
+        if (!optimizedArt) return;
+        await saveVectorLineArtPdf(optimizedArt, lineConfig.lineWidthPt, fileBase, {
+          page: pageSpec,
+          line: lineConfig,
+          frame: frameConfig,
+          frameLabels,
+          showDimensions: lineConfig.showDimensions,
+        });
+      } else {
+        if (!raster) return;
+        await saveRasterImagePdf(raster.blob, fileBase, {
+          page: pageSpec,
+          frame: frameConfig,
+          frameLabels,
+        });
+      }
+      closeExportPdf();
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  if (!open || !model) return null;
+
+  const pageCssW = resolvedPage.pw * PT_TO_PX;
+  const pageCssH = resolvedPage.ph * PT_TO_PX;
+  const totalBomPages = bomRendered?.pages.length ?? 1;
+  const paperSummary = `${paperSize === 'custom' ? t('pdf.paperCustom') : paperSize} ${t(resolvedPage.orientation === 'landscape' ? 'pdf.orientLandscape' : 'pdf.orientPortrait')} · ${Math.round(resolvedPage.widthMm)} × ${Math.round(resolvedPage.heightMm)} mm`;
+  const badgeLabel = isBom ? t('pdf.badgeBom') : contentMode === 'vector' ? t('pdf.badgeVector') : t('pdf.badgeRaster');
+
+  return (
+    <div className="pdf-studio-overlay" role="dialog" aria-modal="true" aria-label={t(isBom ? 'pdf.titleBom' : 'pdf.titleView')}>
+      {/* 顶栏 */}
+      <div className="pdf-studio-bar">
+        <div className="pdf-bar-left">
+          <IconButton label={t('common.close')} onClick={closeExportPdf} tipSide="bottom" className="sm">
+            <X size={16} />
+          </IconButton>
+          <FileText size={16} className="pdf-bar-icon" />
+          <b>{t(isBom ? 'pdf.titleBom' : 'pdf.titleView')}</b>
+          <span className="badge">{badgeLabel}</span>
+          <span className="badge subtle hide-narrow">{paperSummary}</span>
+        </div>
+
+        <div className="pdf-bar-center">
+          <div className="pdf-zoom-group">
+            <IconButton label={t('pdf.zoomOut')} onClick={() => stepZoom(1 / 1.25)} tipSide="bottom" className="sm">
+              <ZoomOut size={15} />
+            </IconButton>
+            <button type="button" className="pdf-zoom-readout" onClick={resetToFit} title={t('pdf.zoomFit')}>
+              {Math.round(zoom * 100)}%
+            </button>
+            <IconButton label={t('pdf.zoomIn')} onClick={() => stepZoom(1.25)} tipSide="bottom" className="sm">
+              <ZoomIn size={15} />
+            </IconButton>
+            <button type="button" className="dim-mini-btn" onClick={resetToFit} title={t('pdf.zoomFit')}>
+              <Maximize2 size={12} />
+            </button>
+            {!isBom && contentMode === 'vector' && (
+              <>
+                <button type="button" className={cls('dim-mini-btn', Math.abs(zoom - 1) < 0.05 && 'on')} onClick={() => setZoom(1)}>
+                  100%
+                </button>
+                <button type="button" className={cls('dim-mini-btn', Math.abs(zoom - 3) < 0.15 && 'on')} onClick={() => setZoom(3)}>
+                  300%
+                </button>
+              </>
+            )}
+          </div>
+
+          {isBom && totalBomPages > 1 && (
+            <div className="pdf-pager">
+              <IconButton
+                label="Prev"
+                disabled={bomPageIndex <= 0}
+                onClick={() => setBomPageIndex((p) => Math.max(0, p - 1))}
+                tipSide="none"
+                className="sm"
+              >
+                <ChevronLeft size={15} />
+              </IconButton>
+              <span>{t('pdf.pageOf', { page: bomPageIndex + 1, total: totalBomPages })}</span>
+              <IconButton
+                label="Next"
+                disabled={bomPageIndex >= totalBomPages - 1}
+                onClick={() => setBomPageIndex((p) => Math.min(totalBomPages - 1, p + 1))}
+                tipSide="none"
+                className="sm"
+              >
+                <ChevronRight size={15} />
+              </IconButton>
+            </div>
+          )}
+        </div>
+
+        <div className="pdf-bar-right">
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={exporting || loadingPreview || (!isBom && contentMode === 'vector' && !optimizedArt) || (!isBom && contentMode === 'raster' && !raster)}
+            onClick={() => void handleExport()}
+          >
+            <FileDown size={14} />
+            <span>{exporting ? t('pdf.exporting') : t('pdf.exportBtn')}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 主区域：左侧可缩放纸张预览 + 右侧参数控制面板 */}
+      <div className="pdf-studio-body">
+        <div
+          ref={stageRef}
+          className={cls('pdf-preview-stage', panning && 'is-panning')}
+          onWheel={handleStageWheel}
+          onPointerDown={handleStagePointerDown}
+          onDoubleClick={resetToFit}
+        >
+          {loadingPreview ? (
+            <div className="pdf-stage-loading">
+              <div className="spinner" />
+              <span>{t('pdf.preparing')}</span>
+            </div>
+          ) : (
+            <div
+              className="pdf-sheet-transform"
+              style={{
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              }}
+            >
+              <div className="pdf-paper-sheet" style={{ width: pageCssW, height: pageCssH }}>
+                {isBom ? (
+                  <div ref={bomCanvasHostRef} className="pdf-bom-canvas-host" />
+                ) : contentMode === 'vector' && vectorPreview ? (
+                  <div className="pdf-svg-host" dangerouslySetInnerHTML={{ __html: vectorPreview.svg }} />
+                ) : contentMode === 'raster' && rasterPreviewSvg ? (
+                  <div className="pdf-svg-host" dangerouslySetInnerHTML={{ __html: rasterPreviewSvg }} />
+                ) : null}
+              </div>
+            </div>
+          )}
+
+          {isBom && totalBomPages > 1 && (
+            <div className="pdf-page-pills">
+              {Array.from({ length: totalBomPages }, (_, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className={cls('pdf-page-pill', idx === bomPageIndex && 'on')}
+                  onClick={() => setBomPageIndex(idx)}
+                >
+                  {idx + 1}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="pdf-stage-hint">{t('pdf.stageHint')}</div>
+        </div>
+
+        {/* 右侧设置面板 */}
+        <aside className="pdf-studio-sidebar">
+          {/* ─── 区块 1：线条控制（视图模式）或 清单与名称选项（BOM 模式）─── */}
+          {!isBom ? (
+            <section className="pdf-sec">
+              <div className="pdf-sec-head">
+                <SlidersHorizontal size={14} />
+                <b>{t('pdf.sectionContent')}</b>
+              </div>
+
+              {!model.flat && (
+                <div className="pdf-field-row">
+                  <span className="pdf-label">{t('pdf.contentMode')}</span>
+                  <Segmented<'vector' | 'raster'>
+                    size="sm"
+                    value={contentMode}
+                    onChange={setContentMode}
+                    options={[
+                      { value: 'vector', label: t('pdf.modeVector'), text: t('pdf.modeVector') },
+                      { value: 'raster', label: t('pdf.modeRaster'), text: t('pdf.modeRaster') },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {contentMode === 'vector' && (
+                <>
+                  <div className="pdf-field-row">
+                    <span className="pdf-label">{t('pdf.weightMode')}</span>
+                    <Segmented<PdfLineWeightMode>
+                      size="sm"
+                      value={weightMode}
+                      onChange={updateWeightMode}
+                      options={[
+                        { value: 'uniform', label: t('pdf.weightUniform'), text: t('pdf.weightUniform') },
+                        { value: 'hierarchical', label: t('pdf.weightHierarchical'), text: t('pdf.weightHierarchical') },
+                      ]}
+                    />
+                  </div>
+
+                  {weightMode === 'uniform' ? (
+                    <div className="pdf-slider-block">
+                      <div className="pdf-slider-top">
+                        <span className="pdf-label">{t('pdf.lineWidth')}</span>
+                        <div className="pdf-num-inline">
+                          <input
+                            className="illus-lw-input"
+                            type="number"
+                            min={0.1}
+                            max={4.0}
+                            step={0.05}
+                            value={lineWidthPt}
+                            onChange={(e) => updateLineWidth(Number(e.target.value))}
+                          />
+                          <span>pt</span>
+                        </div>
+                      </div>
+                      <input
+                        className="slider"
+                        type="range"
+                        min={0.1}
+                        max={3.0}
+                        step={0.05}
+                        value={Math.min(3.0, lineWidthPt)}
+                        onChange={(e) => updateLineWidth(Number(e.target.value))}
+                        style={{ ['--fill' as string]: `${((Math.min(3.0, lineWidthPt) - 0.1) / 2.9) * 100}%` }}
+                      />
+                      <div className="pdf-preset-row">
+                        {LINE_WEIGHT_PRESETS.map((p) => (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className={cls('dim-mini-btn', Math.abs(lineWidthPt - p.value) < 0.02 && 'on')}
+                            onClick={() => updateLineWidth(p.value)}
+                          >
+                            {t(p.key)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="pdf-slider-block">
+                        <div className="pdf-slider-top">
+                          <span className="pdf-label">{t('pdf.silhouetteWidth')}</span>
+                          <div className="pdf-num-inline">
+                            <input
+                              className="illus-lw-input"
+                              type="number"
+                              min={0.1}
+                              max={4.0}
+                              step={0.05}
+                              value={silhouetteWidthPt}
+                              onChange={(e) => updateSilhouetteWidth(Number(e.target.value))}
+                            />
+                            <span>pt</span>
+                          </div>
+                        </div>
+                        <input
+                          className="slider"
+                          type="range"
+                          min={0.1}
+                          max={3.0}
+                          step={0.05}
+                          value={Math.min(3.0, silhouetteWidthPt)}
+                          onChange={(e) => updateSilhouetteWidth(Number(e.target.value))}
+                          style={{ ['--fill' as string]: `${((Math.min(3.0, silhouetteWidthPt) - 0.1) / 2.9) * 100}%` }}
+                        />
+                      </div>
+                      <div className="pdf-slider-block">
+                        <div className="pdf-slider-top">
+                          <span className="pdf-label">{t('pdf.creaseWidth')}</span>
+                          <div className="pdf-num-inline">
+                            <input
+                              className="illus-lw-input"
+                              type="number"
+                              min={0.1}
+                              max={4.0}
+                              step={0.05}
+                              value={creaseWidthPt}
+                              onChange={(e) => updateCreaseWidth(Number(e.target.value))}
+                            />
+                            <span>pt</span>
+                          </div>
+                        </div>
+                        <input
+                          className="slider"
+                          type="range"
+                          min={0.1}
+                          max={3.0}
+                          step={0.05}
+                          value={Math.min(3.0, creaseWidthPt)}
+                          onChange={(e) => updateCreaseWidth(Number(e.target.value))}
+                          style={{ ['--fill' as string]: `${((Math.min(3.0, creaseWidthPt) - 0.1) / 2.9) * 100}%` }}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {/* 线条颜色 */}
+                  <div className="pdf-field-row">
+                    <span className="pdf-label">{t('pdf.lineColor')}</span>
+                    <div className="pdf-swatches">
+                      {PDF_LINE_COLORS.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className={cls('pdf-swatch', lineColor.toLowerCase() === c.hex && 'on')}
+                          style={{ background: c.hex }}
+                          aria-label={c.hex}
+                          onClick={() => updateLineColor(c.hex)}
+                        />
+                      ))}
+                      <label className="pdf-color-picker" title={t('pdf.lineColor')}>
+                        <input type="color" value={lineColor} onChange={(e) => updateLineColor(e.target.value)} />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* 重叠线清理 */}
+                  <div className="pdf-stack-field">
+                    <span className="pdf-label">{t('pdf.cleanup')}</span>
+                    <div className="pdf-chip-grid cols-4">
+                      {(['off', 'auto', 'more', 'max'] as const).map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          className={cls('dim-mini-btn', simplify === lvl && 'on')}
+                          onClick={() => updateSimplify(lvl)}
+                        >
+                          {t(`pdf.cleanup${lvl[0].toUpperCase()}${lvl.slice(1)}` as MessageKey)}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="pdf-hint-text">{t('pdf.cleanupHint')}</div>
+                  </div>
+
+                  {/* 相切边 / 尺寸标注开关 */}
+                  <div className="pdf-toggle-row">
+                    {!model.flat && (
+                      <button
+                        type="button"
+                        className={cls('toggle-chip', tangentEdges && 'on')}
+                        aria-pressed={tangentEdges}
+                        onClick={() => setTangentEdges((v) => !v)}
+                      >
+                        <span>{t('pdf.tangentEdges')}</span>
+                      </button>
+                    )}
+                    {hasVisibleDims && (
+                      <button
+                        type="button"
+                        className={cls('toggle-chip', showDimensions && 'on')}
+                        aria-pressed={showDimensions}
+                        onClick={() => setShowDimensions((v) => !v)}
+                      >
+                        <span>{t('pdf.showDimensions')}</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
+          ) : (
+            <section className="pdf-sec">
+              <div className="pdf-sec-head">
+                <SlidersHorizontal size={14} />
+                <b>{t('pdf.sectionBom')}</b>
+              </div>
+
+              {bomOverview.blob ? (
+                <>
+                  <div className="pdf-toggle-row">
+                    <button
+                      type="button"
+                      className={cls('toggle-chip', includeOverview && 'on')}
+                      aria-pressed={includeOverview}
+                      onClick={() => setIncludeOverview((v) => !v)}
+                    >
+                      <span>{t('pdf.bomOverview')}</span>
+                    </button>
+                  </div>
+
+                  {includeOverview && bomOverview.anchors.length > 0 && (
+                    <div className="pdf-stack-field">
+                      <span className="pdf-label">{t('pdf.bomOverviewLabels')}</span>
+                      <div className="pdf-chip-grid cols-2">
+                        {(
+                          [
+                            ['none', 'pdf.bomLabelNone'],
+                            ['code', 'pdf.bomLabelCode'],
+                            ['codeName', 'pdf.bomLabelCodeName'],
+                            ['codeNameSize', 'pdf.bomLabelCodeNameSize'],
+                          ] as const
+                        ).map(([val, key]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className={cls('dim-mini-btn', overviewLabelMode === val && 'on')}
+                            onClick={() => updateBomLabelMode(val)}
+                          >
+                            {t(key)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="pdf-hint-text">{t('pdf.bomOverviewNoTile')}</div>
+              )}
+
+              <div className="pdf-stack-field">
+                <span className="pdf-label">{t('pdf.bomColumns')}</span>
+                <div className="pdf-toggle-row">
+                  <button
+                    type="button"
+                    className={cls('toggle-chip', showPartName && 'on')}
+                    aria-pressed={showPartName}
+                    onClick={() => updateBomShowPartName(!showPartName)}
+                  >
+                    <span>{t('pdf.bomShowPartName')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={cls('toggle-chip', showMaterial && 'on')}
+                    aria-pressed={showMaterial}
+                    onClick={() => updateBomShowMaterial(!showMaterial)}
+                  >
+                    <span>{t('pdf.bomShowMaterial')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={cls('toggle-chip', showThumbnails && 'on')}
+                    aria-pressed={showThumbnails}
+                    onClick={() => updateBomShowThumbs(!showThumbnails)}
+                  >
+                    <span>{t('pdf.bomShowThumbs')}</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* ─── 区块 2：纸张尺寸与版面 ─── */}
+          <section className="pdf-sec">
+            <div className="pdf-sec-head">
+              <FileText size={14} />
+              <b>{t('pdf.sectionPaper')}</b>
+            </div>
+
+            <div className="pdf-stack-field">
+              <span className="pdf-label">{t('pdf.paperSize')}</span>
+              <div className="pdf-chip-grid cols-4">
+                {PDF_PAPER_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={cls('dim-mini-btn', paperSize === p.id && 'on')}
+                    onClick={() => updatePaperSize(p.id)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={cls('dim-mini-btn', paperSize === 'custom' && 'on')}
+                  onClick={() => updatePaperSize('custom')}
+                >
+                  {t('pdf.paperCustom')}
+                </button>
+              </div>
+            </div>
+
+            {paperSize === 'custom' && (
+              <div className="pdf-custom-size">
+                <input
+                  className="text-input studio-num-input"
+                  type="number"
+                  min={50}
+                  max={2000}
+                  value={customWidthMm}
+                  aria-label={t('studio.width')}
+                  onChange={(e) => updateCustomMm(Number(e.target.value), customHeightMm)}
+                />
+                <span className="muted">×</span>
+                <input
+                  className="text-input studio-num-input"
+                  type="number"
+                  min={50}
+                  max={2000}
+                  value={customHeightMm}
+                  aria-label={t('studio.height')}
+                  onChange={(e) => updateCustomMm(customWidthMm, Number(e.target.value))}
+                />
+                <span className="muted">mm</span>
+                <IconButton
+                  label={t('studio.swapSize')}
+                  onClick={() => updateCustomMm(customHeightMm, customWidthMm)}
+                  tipSide="top"
+                  className="sm"
+                >
+                  <ArrowLeftRight size={13} />
+                </IconButton>
+              </div>
+            )}
+
+            <div className="pdf-field-row">
+              <span className="pdf-label">{t('pdf.orientation')}</span>
+              <Segmented<PdfOrientation>
+                size="sm"
+                value={orientation}
+                onChange={updateOrientation}
+                options={
+                  isBom
+                    ? [
+                        { value: 'portrait', label: t('pdf.orientPortrait'), text: t('pdf.orientPortrait') },
+                        { value: 'landscape', label: t('pdf.orientLandscape'), text: t('pdf.orientLandscape') },
+                      ]
+                    : [
+                        { value: 'auto', label: t('pdf.orientAuto'), text: t('pdf.orientAuto') },
+                        { value: 'landscape', label: t('pdf.orientLandscape'), text: t('pdf.orientLandscape') },
+                        { value: 'portrait', label: t('pdf.orientPortrait'), text: t('pdf.orientPortrait') },
+                      ]
+                }
+              />
+            </div>
+
+            <div className="pdf-slider-block">
+              <div className="pdf-slider-top">
+                <span className="pdf-label">{t('pdf.margin')}</span>
+                <span className="pdf-val-muted">{marginMm} mm</span>
+              </div>
+              <input
+                className="slider"
+                type="range"
+                min={0}
+                max={30}
+                step={1}
+                value={Math.min(30, marginMm)}
+                onChange={(e) => updateMarginMm(Number(e.target.value))}
+                style={{ ['--fill' as string]: `${(Math.min(30, marginMm) / 30) * 100}%` }}
+              />
+              <div className="pdf-preset-row">
+                {MARGIN_PRESETS.map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    className={cls('dim-mini-btn', marginMm === p.value && 'on')}
+                    onClick={() => updateMarginMm(p.value)}
+                  >
+                    {t(p.key)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* ─── 区块 3：工程框架模板（可选：公司名、产品信息、版本等）─── */}
+          <section className="pdf-sec">
+            <div className="pdf-sec-head">
+              <Frame size={14} />
+              <b>{t('pdf.sectionFrame')}</b>
+              <div className="spacer" />
+              <button
+                type="button"
+                className={cls('toggle-chip', frameEnabled && 'on')}
+                aria-pressed={frameEnabled}
+                onClick={() => updateFrameEnabled(!frameEnabled)}
+              >
+                <span>{frameEnabled ? t('clip.enabled') : t('clip.disabled')}</span>
+              </button>
+            </div>
+
+            {frameEnabled && (
+              <div className="pdf-frame-form">
+                <div className="pdf-stack-field">
+                  <span className="pdf-label">{t('pdf.frameStyle')}</span>
+                  <Segmented<PdfFrameStyle>
+                    size="sm"
+                    value={frameStyle}
+                    onChange={updateFrameStyle}
+                    options={[
+                      { value: 'engineering', label: t('pdf.styleEngineering'), text: t('pdf.styleEngineering') },
+                      { value: 'minimal', label: t('pdf.styleMinimal'), text: t('pdf.styleMinimal') },
+                      { value: 'bottomBar', label: t('pdf.styleBottomBar'), text: t('pdf.styleBottomBar') },
+                    ]}
+                  />
+                </div>
+
+                <label className="pdf-input-field">
+                  <span>{t('pdf.fieldCompany')}</span>
+                  <input
+                    className="text-input"
+                    value={company}
+                    placeholder={t('pdf.fieldCompanyPh')}
+                    onChange={(e) => updateCompany(e.target.value)}
+                  />
+                </label>
+
+                <label className="pdf-input-field">
+                  <span>{t('pdf.fieldProduct')}</span>
+                  <input
+                    className="text-input"
+                    value={productName}
+                    placeholder={t('pdf.fieldProductPh')}
+                    onChange={(e) => setProductName(e.target.value)}
+                  />
+                </label>
+
+                <label className="pdf-input-field">
+                  <span>{t('pdf.fieldInfo')}</span>
+                  <input
+                    className="text-input"
+                    value={productInfo}
+                    placeholder={t('pdf.fieldInfoPh')}
+                    onChange={(e) => setProductInfo(e.target.value)}
+                  />
+                </label>
+
+                <div className="pdf-form-grid-2">
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldVersion')}</span>
+                    <input
+                      className="text-input"
+                      value={version}
+                      placeholder={t('pdf.fieldVersionPh')}
+                      onChange={(e) => setVersion(e.target.value)}
+                    />
+                  </label>
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldDrawingNo')}</span>
+                    <input
+                      className="text-input"
+                      value={drawingNo}
+                      placeholder={t('pdf.fieldDrawingNoPh')}
+                      onChange={(e) => setDrawingNo(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className="pdf-form-grid-2">
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldAuthor')}</span>
+                    <input
+                      className="text-input"
+                      value={author}
+                      placeholder={t('pdf.fieldAuthorPh')}
+                      onChange={(e) => updateAuthor(e.target.value)}
+                    />
+                  </label>
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldDate')}</span>
+                    <input className="text-input" value={date} onChange={(e) => setDate(e.target.value)} />
+                  </label>
+                </div>
+
+                <div className="pdf-form-grid-2">
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldView')}</span>
+                    <input className="text-input" value={viewInfo} onChange={(e) => setViewInfo(e.target.value)} />
+                  </label>
+                  <label className="pdf-input-field">
+                    <span>{t('pdf.fieldSpec')}</span>
+                    <input className="text-input" value={specDims} onChange={(e) => setSpecDims(e.target.value)} />
+                  </label>
+                </div>
+
+                <label className="pdf-input-field">
+                  <span>{t('pdf.fieldNotes')}</span>
+                  <input
+                    className="text-input"
+                    value={notes}
+                    placeholder={t('pdf.fieldNotesPh')}
+                    onChange={(e) => setNotes(e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}

@@ -68,6 +68,27 @@ body {
   font-size: 13px;
   color: var(--text);
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+::selection {
+  background: transparent;
+  color: inherit;
+}
+
+input::selection,
+textarea::selection,
+[contenteditable='true']::selection {
+  background: rgba(128, 138, 158, 0.28);
+  color: inherit;
 }
 
 .sl-root {

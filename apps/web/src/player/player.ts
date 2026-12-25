@@ -2115,5 +2115,17 @@ function start(): void {
     });
 }
 
+window.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+});
+
+window.addEventListener('keydown', (e) => {
+  const el = e.target as HTMLElement | null;
+  const typing = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+  if (!typing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+  }
+});
+
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
 else start();

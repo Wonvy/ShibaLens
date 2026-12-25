@@ -39,4 +39,13 @@ export {
 } from './dimensions';
 export type { DimensionColorContext } from './dimensions';
 export { groupCode } from './parts';
+export {
+  SHIBALENS_CAD_MAGIC,
+  extractPartContours2D,
+  layoutCadParts2D,
+  parseShibaLensCadPayload,
+  serializeShibaLensCadPayload,
+} from './part2d';
+export type { CadCircle2D, CadContour2D, CadContourKind, CadPart2D, ShibaLensCadPayload } from './part2d';
+export type { ProjectedTileAnchor } from './tile';
 export type * from './types';

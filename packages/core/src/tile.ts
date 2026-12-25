@@ -43,6 +43,15 @@ const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 
+export interface ProjectedTileAnchor {
+  id: number;
+  group: number;
+  /** 归一化视口坐标 0..1（左上角为 0,0） */
+  x: number;
+  y: number;
+  stacked: boolean;
+}
+
 export class TileController {
   readonly group = new THREE.Group();
   private readonly labelRenderer = new CSS2DRenderer();
@@ -282,6 +291,23 @@ export class TileController {
       if (overlaps) el.style.visibility = 'hidden';
       else placed.push(r);
     }
+  }
+
+  /** 把平铺零件的标注锚点投影为归一化视口坐标（0..1），用于 BOM PDF 总览图绘制可选零件名称与编号 */
+  getProjectedAnchors(camera: THREE.Camera): ProjectedTileAnchor[] {
+    if (!this.anchors.length) return [];
+    camera.updateMatrixWorld();
+    const out: ProjectedTileAnchor[] = [];
+    const p = new THREE.Vector3();
+    for (const a of this.anchors) {
+      p.copy(a.position).project(camera);
+      if (p.z < -1 || p.z > 1) continue;
+      const x = (p.x + 1) * 0.5;
+      const y = (1 - p.y) * 0.5;
+      if (x < -0.05 || x > 1.05 || y < -0.05 || y > 1.05) continue;
+      out.push({ id: a.id, group: a.group, x, y, stacked: this.stacked });
+    }
+    return out;
   }
 
   dispose(): void {

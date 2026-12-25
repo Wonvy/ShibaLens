@@ -387,6 +387,101 @@ describe('extractLineArtBvh (3D HLR)', () => {
     expect(totalLen(clipped)).toBeGreaterThan(0);
     expect(totalLen(clipped)).toBeLessThan(totalLen(raw) * 0.8);
   });
+
+  it('does not chew gaps at acute converging corners (4°–15°) and unifies connected contours when requested', () => {
+    // Two separate acute junctions: 8° at (0, 100) and 4° at (100, 100)
+    const out = optimizeLineArtPaths(
+      [
+        { kind: 'silhouette', points: [0, 0, 0, 100] },
+        { kind: 'crease', points: [14, 0, 0, 100] },
+        { kind: 'silhouette', points: [100, 0, 100, 100] },
+        { kind: 'crease', points: [107, 0, 100, 100] },
+      ],
+      { mergeDistance: 2.0, minLength: 1.0, strokeWidths: { silhouette: 2.0, crease: 1.2 }, strokeMergeFactor: 1.0 },
+    );
+
+    const creases = out.filter((p) => p.kind === 'crease');
+    expect(creases.length).toBe(2);
+    const hasVertex = (vx: number, vy: number) =>
+      creases.some((c) => {
+        const pts = c.points;
+        return (
+          Math.hypot(pts[0] - vx, pts[1] - vy) <= 0.05 ||
+          Math.hypot(pts[pts.length - 2] - vx, pts[pts.length - 1] - vy) <= 0.05
+        );
+      });
+    // Both 8° and 4° corners must connect right to the exact vertex (<= 0.05px, zero gap!)
+    expect(hasVertex(0, 100)).toBe(true);
+    expect(hasVertex(100, 100)).toBe(true);
+
+    // unifyOutlines chains connected silhouette + crease into a single unbroken polyline
+    const unified = optimizeLineArtPaths(
+      [
+        { kind: 'silhouette', points: [0, 0, 50, 0] },
+        { kind: 'crease', points: [50, 0, 100, 0, 100, 40] },
+      ],
+      { mergeDistance: 0, minLength: 0.25, unifyOutlines: true },
+    );
+    expect(unified.length).toBe(1);
+    expect(unified[0].kind).toBe('silhouette');
+    expect(unified[0].points).toEqual([0, 0, 100, 0, 100, 40]);
+  });
+
+  it('preserves edges on grazing walls, STEP sharpEdges, and exact orthographic box silhouettes', () => {
+    const root = new THREE.Group();
+    const mat = new THREE.MeshStandardMaterial();
+    const boxGeo = new THREE.BoxGeometry(100, 60, 40);
+    // Attach explicit B-rep style sharpEdges covering front face perimeter to verify incident-triangle skipping
+    boxGeo.userData.slSharpEdges = new Float32Array([
+      -50, -30, 20, 50, -30, 20,
+      50, -30, 20, 50, 30, 20,
+      50, 30, 20, -50, 30, 20,
+      -50, 30, 20, -50, -30, 20,
+    ]);
+    const box = new THREE.Mesh(boxGeo, mat);
+    root.add(box);
+    root.updateMatrixWorld(true);
+
+    // Exact front orthographic camera: side faces are strictly edge-on (dot = 0)
+    const orthoCam = new THREE.OrthographicCamera(-100, 100, 100, -100, 1, 500);
+    orthoCam.position.set(0, 0, 200);
+    orthoCam.lookAt(0, 0, 0);
+    orthoCam.updateMatrixWorld(true);
+    orthoCam.updateProjectionMatrix();
+
+    const orthoPaths = optimizeLineArtPaths(extractLineArtBvh(root, orthoCam, 400, 400), {
+      mergeDistance: 0,
+      minLength: 0.25,
+    });
+    // Outer perimeter of the box must be classified as silhouette (not downgraded to crease)
+    const sils = orthoPaths.filter((p) => p.kind === 'silhouette');
+    expect(sils.length).toBeGreaterThanOrEqual(1);
+    const silLen = sils.reduce((sum, p) => {
+      for (let i = 2; i < p.points.length; i += 2) sum += Math.hypot(p.points[i] - p.points[i - 2], p.points[i + 1] - p.points[i - 1]);
+      return sum;
+    }, 0);
+    // Projected 100x60 box in 200x200 ortho frustum at 400x400 px -> 200x120 px rectangle -> perimeter 640 px
+    expect(silLen).toBeCloseTo(640, 0);
+
+    // Nearly edge-on grazing angle (2° off front): grazing wall edges must remain continuous with no breaks
+    const grazingCam = new THREE.PerspectiveCamera(35, 1, 1, 2000);
+    grazingCam.position.set(8, 5, 320);
+    grazingCam.lookAt(0, 0, 0);
+    grazingCam.updateMatrixWorld(true);
+    grazingCam.updateProjectionMatrix();
+
+    const grazingPaths = optimizeLineArtPaths(extractLineArtBvh(root, grazingCam, 400, 400), {
+      mergeDistance: 0,
+      minLength: 0.25,
+      unifyOutlines: true,
+    });
+    const totalGrazingLen = grazingPaths.reduce((sum, p) => {
+      for (let i = 2; i < p.points.length; i += 2) sum += Math.hypot(p.points[i] - p.points[i - 2], p.points[i + 1] - p.points[i - 1]);
+      return sum;
+    }, 0);
+    // Front rectangle + visible grazing side edges must all survive intact
+    expect(totalGrazingLen).toBeGreaterThan(550);
+  });
 });
 
 describe('resolveViewportBackground', () => {

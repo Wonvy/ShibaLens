@@ -2,12 +2,14 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, optimizeLineArt, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, optimizeLineArt, serializeShibaLensCadPayload, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type ProjectedTileAnchor, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
-import { bomCsv, bomPdf } from './export/bom';
-import { imageToPdf, lineArtToPdf, type PdfPageMode } from './export/pdf';
+import { bomCsv, bomPagesToPdf, renderBomPages, type BomPdfOptions, type RenderedBomPages } from './export/bom';
+import { cadPayloadToDxf, lineArtToDxf } from './export/dxf';
+import { imageToPdf, lineArtToPdf, type ImagePdfOptions, type LineArtPdfOptions, type PdfPageMode } from './export/pdf';
+import type { PdfExportPrefs, PdfLineConfig } from './export/pdfTemplate';
 import {
   canvasToBlob,
   composeExportSheetCanvas,
@@ -223,6 +225,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         dimensionSelected: null,
         dimensions: v.getDimensions(),
         exportStudioOpen: info ? st.exportStudioOpen : false,
+        exportPdfMode: info ? st.exportPdfMode : null,
         panels:
           st.panels.parts || st.panels.clip || (!info && st.panels.dimension)
             ? { ...st.panels, parts: false, clip: false, dimension: info ? st.panels.dimension : false }
@@ -435,7 +438,7 @@ export function closeModel(): void {
 
 // ───────────────────────── 视图 ─────────────────────────
 
-export const DISPLAY_MODES: DisplayMode[] = ['shaded', 'shadedEdges', 'wireframe', 'hiddenLine', 'xray', 'illustration'];
+export const DISPLAY_MODES: DisplayMode[] = ['illustration', 'shaded', 'shadedEdges', 'wireframe', 'hiddenLine', 'xray'];
 
 export function setIllustration(patch: Partial<IllustrationSettings>): void {
   setState((s) => ({ illustration: { ...s.illustration, ...patch } }));
@@ -674,19 +677,10 @@ export async function exportBomCsv(): Promise<void> {
   }
 }
 
-export async function exportBomPdf(): Promise<void> {
+export function exportBomPdf(): void {
   const report = getState().partsReport;
   if (!report || !viewer) return;
-  try {
-    // 平铺好的时候把平铺总览图放在第一页
-    const overview = getState().tile > 0.99 ? await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' }) : null;
-    const pdf = await bomPdf(report, { ...bomContext(), overview, thumbnail: (g) => partThumbnail(g, 160, 120) });
-    const name = `${exportName()}-BOM.pdf`;
-    await getPlatform().saveFile(name, pdf);
-    toast('success', 'export.saved', { name });
-  } catch (err) {
-    toast('error', 'export.failed', { detail: errorDetail(err) });
-  }
+  openExportPdf('bom');
 }
 
 // ───────────────────────── 测量 ─────────────────────────
@@ -775,6 +769,10 @@ export function confirmDimensionPlacement(): boolean {
 /** Esc：先关闭文字搜索或取消正在进行的测量/尺寸标注，没有的话取消选中 */
 export function escape(): void {
   if (getState().cadEditMode) return cadEscape();
+  if (getState().exportPdfMode !== null) {
+    setState({ exportPdfMode: null });
+    return;
+  }
   if (getState().exportStudioOpen) {
     setState({ exportStudioOpen: false });
     return;
@@ -966,6 +964,102 @@ export async function saveSvg(): Promise<void> {
   }
 }
 
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      /* 尝试 execCommand 兜底（非 https 局域网访问或部分 WebView） */
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) throw new Error('Clipboard write unavailable');
+}
+
+/**
+ * 复制 1:1 真实尺寸二维零件轮廓到系统剪贴板，可在 AutoCAD 的 ShibaCAD 插件中直接粘贴（SV / R_PASTE_SHIBALENS）。
+ */
+export async function copyToShibaCad(scope: 'selected' | 'all' | 'group' = 'selected', groupIndex?: number): Promise<void> {
+  const s = getState();
+  if (!viewer || !s.model || s.model.flat) return;
+  try {
+    const resolvedScope = scope === 'selected' && s.selection === null && s.panels.parts ? 'all' : scope;
+    const payload = await viewer.extractPartsForCad({
+      scope: resolvedScope,
+      stacked: s.tileStack,
+      groupIndex,
+    });
+    if (!payload || !payload.parts.length) {
+      toast('info', 'export.cadNoPart');
+      return;
+    }
+    const text = serializeShibaLensCadPayload(payload);
+    await copyTextToClipboard(text);
+    const totalQty = payload.parts.reduce((acc, p) => acc + Math.max(1, p.qty), 0);
+    if (payload.parts.length === 1) {
+      const p = payload.parts[0];
+      const title = [p.code, p.name].filter(Boolean).join(' ').trim();
+      toast('success', 'export.cadCopiedOne', {
+        name: title || s.model.name,
+        size: `${p.length}×${p.width}×${p.thickness}`,
+        qty: totalQty,
+      });
+    } else {
+      toast('success', 'export.cadCopiedMany', { kinds: payload.parts.length, count: totalQty });
+    }
+  } catch (err) {
+    toast('error', 'export.copyFailed', { detail: errorDetail(err) });
+  }
+}
+
+/** 导出 1:1 真实尺寸板件展开 DXF（外框、通孔、盲孔、挖槽分图层，可直接用于 AutoCAD / CNC 排料） */
+export async function exportPartsDxf(scope: 'selected' | 'all' | 'group' = 'all', groupIndex?: number): Promise<void> {
+  const s = getState();
+  if (!viewer || !s.model || s.model.flat) return;
+  try {
+    const payload = await viewer.extractPartsForCad({
+      scope,
+      stacked: s.tileStack,
+      groupIndex,
+    });
+    if (!payload || !payload.parts.length) {
+      toast('info', 'export.cadNoPart');
+      return;
+    }
+    const dxf = cadPayloadToDxf(payload);
+    const suffix = scope === 'all' ? '-parts' : `-${payload.parts[0].code ?? 'part'}`;
+    const fileName = `${exportName()}${suffix}.dxf`;
+    await getPlatform().saveFile(fileName, new Blob([dxf], { type: 'application/dxf' }));
+    toast('success', 'export.saved', { name: fileName });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+/** 导出当前三维视角的二维矢量线稿 DXF */
+export async function exportViewDxf(): Promise<void> {
+  try {
+    const art = currentLineArt();
+    if (!art) return;
+    const dxf = lineArtToDxf(art);
+    const fileName = `${exportName()}.dxf`;
+    await getPlatform().saveFile(fileName, new Blob([dxf], { type: 'application/dxf' }));
+    toast('success', 'export.saved', { name: fileName });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
 export function setExportStudioOpen(open: boolean): void {
   if (open && !getState().model) return;
   if (open) {
@@ -1098,25 +1192,140 @@ export async function printExportSheet(req: ExportSheetRequest): Promise<void> {
   }
 }
 
-/** PDF：说明书 / 消隐线是矢量线稿，其他显示模式嵌入高清图片 */
-export async function exportPdf(): Promise<void> {
+/** 打开 PDF 实时预览与配置工作室（支持视图/线稿 PDF 与零件清单 PDF） */
+export function openExportPdf(mode: 'view' | 'bom'): void {
   if (!viewer || !getState().model) return;
-  const { displayMode, illustration, renderMode } = getState();
+  if (mode === 'bom' && !getState().partsReport) return;
+  setState({ exportPdfMode: mode });
+}
+
+export function closeExportPdf(): void {
+  setState({ exportPdfMode: null });
+}
+
+export function setPdfPrefs(patch: Partial<PdfExportPrefs>): void {
+  setState((s) => ({ pdfPrefs: { ...s.pdfPrefs, ...patch } }));
+}
+
+/** 菜单入口：打开视图/线稿 PDF 预览工作室 */
+export function exportPdf(): void {
+  openExportPdf('view');
+}
+
+/** 提取原始三维矢量线稿（一次性提取并包含相切边，后续预览调线宽/去重/换纸张零延迟） */
+export function extractRawLineArtForPdf(): LineArt | null {
+  if (!viewer || !getState().model) return null;
+  return viewer.exportLineArt({ tangentEdges: true });
+}
+
+/** 按 PDF 预览设置优化线稿：精准模式零误吞，统一线宽模式自动拼接轮廓与折边为连续路径 */
+export function optimizeLineArtForPdf(raw: LineArt, lineCfg: PdfLineConfig): LineArt {
+  const factor = SIMPLIFY_STROKE_FACTOR[lineCfg.simplify];
+  const baseCss = Math.max(0.45, (lineCfg.weightMode === 'uniform' ? lineCfg.lineWidthPt : lineCfg.silhouetteWidthPt) * 1.35);
+  const lw = effectiveLineWidth(baseCss, raw.views.length);
+  const strokeWidths =
+    lineCfg.weightMode === 'uniform'
+      ? { silhouette: lw, crease: lw, line: lw, tangent: lw * lineCfg.tangentWidthRatio }
+      : strokeWidthMap(lw);
+  const merge = factor > 0 ? lw * factor * 0.42 : 0;
+  const minLength = factor <= 0 ? 0.25 : Math.max(0.45, strokeWidths.crease * factor * 0.9, lw * 0.35);
+  return optimizeLineArt(raw, {
+    mergeDistance: merge,
+    minLength,
+    strokeWidths,
+    strokeMergeFactor: factor,
+    unifyOutlines: lineCfg.weightMode === 'uniform',
+  });
+}
+
+/** 截取当前视口白底高清图，供栅格 PDF 预览与导出 */
+export async function captureRasterForPdf(): Promise<{ blob: Blob; width: number; height: number } | null> {
+  if (!viewer || !getState().model) return null;
+  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
+  const bmp = await createImageBitmap(blob);
+  const width = bmp.width;
+  const height = bmp.height;
+  bmp.close();
+  return { blob, width, height };
+}
+
+/** 截取零件平铺总览图及每个零件/分组的屏幕锚点，供 BOM PDF 叠加可选零件名称与编号 */
+export async function captureBomOverviewForPdf(): Promise<{ blob: Blob | null; anchors: ProjectedTileAnchor[] }> {
+  if (!viewer || !getState().model) return { blob: null, anchors: [] };
+  if (getState().tile <= 0.5) return { blob: null, anchors: [] };
+  const anchors = viewer.getTileOverviewAnchors();
+  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
+  return { blob, anchors };
+}
+
+/** 渲染 BOM PDF 页面画布（供多页预览或最终导出） */
+export async function buildBomPdfPages(
+  options: Omit<BomPdfOptions, 't' | 'lang' | 'unit' | 'name' | 'thumbnail'> & { title?: string },
+): Promise<RenderedBomPages | null> {
+  const report = getState().partsReport;
+  if (!report || !viewer) return null;
+  const ctx = bomContext();
+  return renderBomPages(report, {
+    ...ctx,
+    name: options.title?.trim() || ctx.name,
+    overview: options.overview,
+    overviewAnchors: options.overviewAnchors,
+    page: options.page,
+    frame: options.frame,
+    frameLabels: options.frameLabels,
+    bom: options.bom,
+    renderScale: options.renderScale,
+    thumbnail: (g) => partThumbnail(g, 160, 120),
+  });
+}
+
+/** 保存矢量线稿 PDF */
+export async function saveVectorLineArtPdf(art: LineArt, lineWidth: number, fileBase: string, options: LineArtPdfOptions): Promise<void> {
   try {
-    let pdf: Blob;
-    if (renderMode === 'raster' && (displayMode === 'illustration' || displayMode === 'hiddenLine')) {
-      const art = currentLineArt();
-      if (!art) return;
-      pdf = lineArtToPdf(art, illustration.lineWidth, exportName());
-    } else {
-      const jpeg = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
-      pdf = await imageToPdf(jpeg, exportName());
-    }
-    await getPlatform().saveFile(`${exportName()}.pdf`, pdf);
-    toast('success', 'export.saved', { name: `${exportName()}.pdf` });
+    const title = options.frame?.enabled && options.frame.productName.trim() ? options.frame.productName.trim() : fileBase;
+    const pdf = lineArtToPdf(art, lineWidth, title, options);
+    const name = `${fileBase}.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
   } catch (err) {
     toast('error', 'export.failed', { detail: errorDetail(err) });
   }
+}
+
+/** 保存高清图像 PDF */
+export async function saveRasterImagePdf(jpeg: Blob, fileBase: string, options: ImagePdfOptions): Promise<void> {
+  try {
+    const title = options.frame?.enabled && options.frame.productName.trim() ? options.frame.productName.trim() : fileBase;
+    const pdf = await imageToPdf(jpeg, title, options);
+    const name = `${fileBase}.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+/** 保存多页零件清单 PDF */
+export async function saveBomPdfFromOptions(
+  options: Omit<BomPdfOptions, 't' | 'lang' | 'unit' | 'name' | 'thumbnail'> & { title?: string },
+  fileBase: string,
+): Promise<void> {
+  try {
+    const rendered = await buildBomPdfPages({ ...options, renderScale: 2.5 });
+    if (!rendered) return;
+    const docTitle = options.frame?.enabled && options.frame.productName.trim() ? options.frame.productName.trim() : fileBase;
+    const pdf = await bomPagesToPdf(rendered, `${docTitle} · ${getT()('bom.title')}`);
+    const name = `${fileBase}-BOM.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
+/** 读取当前视口标准视图方向（用于自动填入 PDF 图框的视图栏） */
+export function getCurrentViewKindForPdf(): StandardView | 'custom' {
+  return viewer?.getCurrentViewKind() ?? 'iso';
 }
 
 /** 展示页面超过这个大小时提醒（手机打开会比较慢） */

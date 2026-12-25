@@ -4,6 +4,7 @@ import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
   confirmDimensionPlacement,
+  copyToShibaCad,
   startUpdateSchedule,
   DISPLAY_MODES,
   escape,
@@ -41,6 +42,7 @@ import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
 import { ExportCropStudio } from './components/ExportCropStudio';
 import { ExportPageDialog } from './components/ExportPageDialog';
+import { ExportPdfDialog } from './components/ExportPdfDialog';
 import { LayoutTabs } from './components/LayoutTabs';
 import { MeasurePanel } from './components/MeasurePanel';
 import { ModelTree } from './components/ModelTree';
@@ -73,7 +75,7 @@ function isTyping(target: EventTarget | null): boolean {
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || getState().settingsOpen || getState().cadEditMode) return;
+      if (isTyping(e.target) || getState().settingsOpen || getState().cadEditMode || getState().exportPdfMode !== null) return;
       const mod = e.metaKey || e.ctrlKey;
       // 当前操作方式（Blender / Rhino / SolidWorks…）的视图快捷键优先
       if (getState().model) {
@@ -83,6 +85,17 @@ function useShortcuts() {
           runViewCommand(cmd);
           return;
         }
+      }
+      if (mod && e.key.toLowerCase() === 'c' && getState().model && !getState().model?.flat) {
+        if (getState().selection !== null || getState().panels.parts) {
+          e.preventDefault();
+          void copyToShibaCad('selected');
+          return;
+        }
+      }
+      if (mod && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        return;
       }
       if (mod && e.key.toLowerCase() === 'o') {
         e.preventDefault();
@@ -135,14 +148,14 @@ function useShortcuts() {
 }
 
 /** 实时监测顶部工具栏下边缘，避免工具栏折行时遮挡左右侧边栏标签与视图立方体 */
-function useTopbarBottom(): number {
+function useTopbarBottom(hasModel: boolean): number {
   const [bottom, setBottom] = useState(70);
   useEffect(() => {
-    const bar = document.querySelector('.topbar');
+    const bar = document.querySelector('.topbar') ?? document.querySelector('.window-titlebar');
     if (!bar) return;
     const update = () => {
       const rect = bar.getBoundingClientRect();
-      setBottom(Math.max(66, Math.round(rect.bottom + 10)));
+      setBottom(Math.max(52, Math.round(rect.bottom + 10)));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -152,7 +165,7 @@ function useTopbarBottom(): number {
       ro.disconnect();
       window.removeEventListener('resize', update);
     };
-  }, []);
+  }, [hasModel]);
   return bottom;
 }
 
@@ -263,7 +276,7 @@ export function App() {
     !panels.measure &&
     !panels.dimension &&
     ((panels.tree && leftTab === 'animation') || assemblyActive || assemblyExporting !== null);
-  const topbarBottom = useTopbarBottom();
+  const topbarBottom = useTopbarBottom(!!model);
   const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
   const appStyle: CSSProperties = {
     ...quadInsets,
@@ -348,6 +361,7 @@ export function App() {
       <SettingsDialog />
       <ShareDialog />
       <ExportPageDialog />
+      <ExportPdfDialog />
       {shareAuth === 'required' && <AccessGate />}
       <Toasts />
     </div>

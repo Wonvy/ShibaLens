@@ -12,6 +12,12 @@ import {
 } from './assembly';
 import { ExplodeController } from './explode';
 import { analyzeParts, type PartFrame } from './parts';
+import {
+  extractPartContours2D,
+  layoutCadParts2D,
+  type CadPart2D,
+  type ShibaLensCadPayload,
+} from './part2d';
 import { PartThumbnails } from './partpreview';
 import { TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
@@ -365,7 +371,7 @@ export class Viewer {
   private drawingHighlight: THREE.LineLoop | null = null;
   private drawingHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   private theme: ViewerTheme = DEFAULT_VIEWER_THEME;
-  private displayMode: DisplayMode = 'shaded';
+  private displayMode: DisplayMode = 'illustration';
   private projection: Projection = 'perspective';
   private selectedId: number | null = null;
   private explodeMode: ExplodeMode = 'hierarchical';
@@ -1396,6 +1402,149 @@ export class Viewer {
   setTileLabels(data: { parts: Map<number, TileLabel>; groups: Map<number, TileLabel> } | null): void {
     this.tile.setLabels(data);
     this.needsRender = true;
+  }
+
+  /** 返回当前主视口下平铺零件的标注锚点（归一化坐标 0..1），供 BOM PDF 总览图叠加零件编号与名称 */
+  getTileOverviewAnchors() {
+    if (!this.tile.active || this.tileFactor < 0.5) return [];
+    return this.tile.getProjectedAnchors(this.camera);
+  }
+
+  /**
+   * 提取选中零件 / 指定分组 / 全部零件的 1:1 真实毫米二维轮廓（外框、通孔、盲孔、挖槽），
+   * 用于「复制到 ShibaCAD」和「导出 1:1 DXF」。
+   */
+  async extractPartsForCad(options: {
+    scope: 'selected' | 'all' | 'group';
+    stacked?: boolean;
+    groupIndex?: number;
+  }): Promise<ShibaLensCadPayload | null> {
+    if (!this.model || !this.info || this.info.flat) return null;
+    const report = await this.getPartsReport();
+    if (!report || !this.parts) return null;
+
+    const mmPerUnit = MM_PER_UNIT[this.info.unit] ?? 1;
+    const stacked = options.stacked ?? this.tileOptions.stack;
+    const partById = new Map(report.parts.map((p) => [p.id, p]));
+    const extracted: CadPart2D[] = [];
+
+    const pushGroup = (g: (typeof report.groups)[number], useStacked: boolean) => {
+      if (useStacked) {
+        const repId = g.ids[0];
+        const obj = this.getObject(repId);
+        const frame = this.parts?.frames.get(repId);
+        if (!obj || !frame) return;
+        const geo = extractPartContours2D(obj, frame, mmPerUnit);
+        if (!geo.contours.length) return;
+        extracted.push({
+          code: g.code,
+          name: g.name || g.names[0] || g.code,
+          length: geo.length,
+          width: geo.width,
+          thickness: geo.thickness,
+          qty: g.ids.length,
+          material: g.materials[0],
+          x: 0,
+          y: 0,
+          contours: geo.contours,
+        });
+      } else {
+        for (const id of g.ids) {
+          const obj = this.getObject(id);
+          const frame = this.parts?.frames.get(id);
+          const entry = partById.get(id);
+          if (!obj || !frame) continue;
+          const geo = extractPartContours2D(obj, frame, mmPerUnit);
+          if (!geo.contours.length) continue;
+          extracted.push({
+            code: entry?.code ?? g.code,
+            name: entry?.name || g.name || g.code,
+            length: geo.length,
+            width: geo.width,
+            thickness: geo.thickness,
+            qty: 1,
+            material: g.materials[0],
+            x: 0,
+            y: 0,
+            contours: geo.contours,
+          });
+        }
+      }
+    };
+
+    if (options.scope === 'group' && options.groupIndex !== undefined) {
+      const g = report.groups[options.groupIndex];
+      if (!g) return null;
+      pushGroup(g, stacked);
+    } else if (options.scope === 'selected') {
+      if (this.selectedId === null) return null;
+      const selObj = this.getObject(this.selectedId);
+      if (!selObj) return null;
+
+      // 优先精确匹配单个零件；若选中的是装配父节点，收集其下所有子零件
+      const directFrame = this.parts.frames.get(this.selectedId);
+      if (directFrame) {
+        const entry = partById.get(this.selectedId);
+        const g = entry ? report.groups[entry.group] : undefined;
+        // 叠放模式下选到某一种零件时，若整组数量 > 1，保留叠放语义（1 份轮廓 + qty = 同种数量）
+        if (g && stacked && this.tileFactor > 0.5) {
+          pushGroup(g, true);
+        } else {
+          const geo = extractPartContours2D(selObj, directFrame, mmPerUnit);
+          if (geo.contours.length) {
+            extracted.push({
+              code: entry?.code ?? g?.code,
+              name: entry?.name || g?.name || selObj.name || 'Part',
+              length: geo.length,
+              width: geo.width,
+              thickness: geo.thickness,
+              qty: 1,
+              material: g?.materials[0],
+              x: 0,
+              y: 0,
+              contours: geo.contours,
+            });
+          }
+        }
+      } else {
+        for (const p of report.parts) {
+          const obj = this.getObject(p.id);
+          const frame = this.parts.frames.get(p.id);
+          if (!obj || !frame || !isAncestorOrSelf(selObj, obj)) continue;
+          const g = report.groups[p.group];
+          const geo = extractPartContours2D(obj, frame, mmPerUnit);
+          if (!geo.contours.length) continue;
+          extracted.push({
+            code: p.code,
+            name: p.name || g?.name || obj.name || p.code,
+            length: geo.length,
+            width: geo.width,
+            thickness: geo.thickness,
+            qty: 1,
+            material: g?.materials[0],
+            x: 0,
+            y: 0,
+            contours: geo.contours,
+          });
+        }
+      }
+    } else {
+      for (const g of report.groups) pushGroup(g, stacked);
+    }
+
+    if (!extracted.length) return null;
+    layoutCadParts2D(extracted);
+
+    return {
+      protocol: 'shibalens-cad',
+      version: 1,
+      source: 'ShibaLens',
+      unit: 'mm',
+      modelName: this.info.name,
+      mode: 'parts',
+      stacked,
+      parts: extracted,
+    };
   }
 
   private prepareTile(): void {

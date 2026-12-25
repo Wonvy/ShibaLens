@@ -1,11 +1,11 @@
-import { FileDown, FileSpreadsheet, FileText, Layers3, Search, X } from 'lucide-react';
+import { ClipboardCopy, FileDown, FileSpreadsheet, FileText, Layers3, Search, X } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { PartGroup, PartsReport } from '@shibalens/core';
-import { exportBomCsv, exportBomPdf, focusObject, partThumbnail, selectGroup, setPartsMode } from '../actions';
+import { copyToShibaCad, exportBomCsv, exportBomPdf, exportPartsDxf, focusObject, partThumbnail, selectGroup, setPartsMode } from '../actions';
 import { formatNumber, formatSize, groupLabel, materialName, scaleOf, suffixOf } from '../format';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
 import { PartsIcon } from './icons';
-import { cls, IconButton, Menu, MenuItem, ResizeHandle } from './ui';
+import { cls, IconButton, Menu, MenuItem, MenuSeparator, ResizeHandle } from './ui';
 
 // ───────────────────────── 缩略图：排队渲染，每帧只花十几毫秒 ─────────────────────────
 
@@ -141,6 +141,10 @@ export function PartsPanel() {
         >
           {(close) => (
             <>
+              <MenuItem icon={<ClipboardCopy size={16} />} label={t('parts.copyCad')} onClick={() => (close(), void copyToShibaCad('all'))} />
+              <MenuItem icon={<FileDown size={16} />} label={t('parts.exportDxf')} onClick={() => (close(), void exportPartsDxf('all'))} />
+              <div className="menu-note">{t('parts.exportDxfHint')}</div>
+              <MenuSeparator />
               <MenuItem icon={<FileSpreadsheet size={16} />} label={t('parts.exportCsv')} onClick={() => (close(), void exportBomCsv())} />
               <MenuItem icon={<FileText size={16} />} label={t('parts.exportPdf')} onClick={() => (close(), void exportBomPdf())} />
               <div className="menu-note">{t('parts.exportPdfHint')}</div>
@@ -225,9 +229,24 @@ export function PartsPanel() {
                         {g.names.length > 1 && <span className="part-chip subtle">{t('parts.moreNames', { count: g.names.length })}</span>}
                       </div>
                     </div>
-                    <div className="part-qty">
-                      <small>×</small>
-                      {g.ids.length}
+                    <div className="part-qty-col">
+                      <div className="part-qty">
+                        <small>×</small>
+                        {g.ids.length}
+                      </div>
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        className="part-copy-btn"
+                        title={t('parts.copyOneCad')}
+                        aria-label={t('parts.copyOneCad')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void copyToShibaCad('group', g.index);
+                        }}
+                      >
+                        <ClipboardCopy size={13} />
+                      </span>
                     </div>
                   </button>
                 ))}

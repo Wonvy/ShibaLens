@@ -19,8 +19,11 @@ import {
   closeModel,
   copyImage,
   copySvg,
+  copyToShibaCad,
   DISPLAY_MODES,
+  exportPartsDxf,
   exportPdf,
+  exportViewDxf,
   fitAll,
   pickAndOpen,
   redo,
@@ -116,46 +119,201 @@ export function TopBar() {
       <Logo />
       <div className="brand-text">
         <b>ShibaLens</b>
-        <span>{t('app.tagline')}</span>
+        {!winControls && <span>{t('app.tagline')}</span>}
       </div>
+    </>
+  );
+
+  const fileActions = (
+    <>
+      <button type="button" className="btn primary" onClick={() => void pickAndOpen()} data-tip={t('toolbar.openTip')}>
+        <FolderOpen size={16} />
+        <span>{t('toolbar.open')}</span>
+      </button>
+      <IconButton label={t('cad.newDxf')} onClick={() => void createNewBlankDxf()}>
+        <FilePlus2 size={17} />
+      </IconButton>
+      <RecentMenu />
+    </>
+  );
+
+  const appRightActions = (
+    <>
+      <SyncChip />
+      <PresenceBar />
+      <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
+        <QrCode size={18} />
+      </IconButton>
+      <Menu
+        align="end"
+        trigger={({ open, toggle }) => (
+          <IconButton label={t('toolbar.theme')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
+            <ThemeIcon size={18} />
+          </IconButton>
+        )}
+      >
+        {(close) =>
+          THEME_PREFS.map((p) => {
+            const Icon = THEME_ICONS[p];
+            return (
+              <MenuItem
+                key={p}
+                icon={<Icon size={16} />}
+                label={t(`theme.${p}`)}
+                checked={themePref === p}
+                onClick={() => {
+                  setThemePref(p);
+                  close();
+                }}
+              />
+            );
+          })
+        }
+      </Menu>
+      <Menu
+        align="end"
+        trigger={({ open, toggle }) => (
+          <IconButton label={t('toolbar.language')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
+            <Languages size={18} />
+          </IconButton>
+        )}
+      >
+        {(close) => (
+          <>
+            {listLanguages(customPacks).map((l) => (
+              <MenuItem
+                key={l.code}
+                label={l.name}
+                hint={l.code}
+                checked={lang === l.code}
+                onClick={() => {
+                  setLanguage(l.code);
+                  close();
+                }}
+              />
+            ))}
+            <MenuSeparator />
+            <MenuItem
+              icon={<Settings size={15} />}
+              label={`${t('lang.import')} / ${t('lang.export')}…`}
+              onClick={() => {
+                setState({ settingsOpen: true });
+                close();
+              }}
+            />
+          </>
+        )}
+      </Menu>
+      <IconButton label={t('toolbar.settings')} onClick={() => setState({ settingsOpen: true })}>
+        <Settings size={18} />
+      </IconButton>
     </>
   );
 
   return (
     <>
-      {winControls && <div className="window-drag-strip" onMouseDown={handleTitlebarMouseDown} />}
-      <header className="topbar">
-      <div className="panel topbar-group brand" onMouseDown={handleTitlebarMouseDown}>
-        {model ? (
-          <button
-            type="button"
-            className="brand-home clickable"
-            onClick={closeModel}
-            title={t('toolbar.home')}
-            aria-label={t('toolbar.home')}
-          >
-            {brandBody}
-          </button>
-        ) : (
-          <div className="brand-home">{brandBody}</div>
-        )}
-        <VersionBadge />
-      </div>
+      {winControls && (
+        <div className="window-titlebar" onMouseDown={handleTitlebarMouseDown}>
+          <div className="wtb-left">
+            {model ? (
+              <button
+                type="button"
+                className="brand-home clickable"
+                onClick={closeModel}
+                title={t('toolbar.home')}
+                aria-label={t('toolbar.home')}
+              >
+                {brandBody}
+              </button>
+            ) : (
+              <div className="brand-home">{brandBody}</div>
+            )}
+            <VersionBadge />
+            {!model && (
+              <>
+                <div className="divider-v" />
+                <div className="wtb-actions">{fileActions}</div>
+              </>
+            )}
+          </div>
+
+          <div className="wtb-center">
+            {model ? (
+              <div className="model-chip wtb-model-chip" title={model.name}>
+                <span className="model-name">{model.name}</span>
+                <span className="badge">{model.format}</span>
+                <IconButton label={t('toolbar.close')} onClick={closeModel} className="sm model-close-btn">
+                  <X size={13} />
+                </IconButton>
+              </div>
+            ) : (
+              <span className="wtb-tagline">{t('app.tagline')}</span>
+            )}
+          </div>
+
+          <div className="wtb-right">
+            <div className="wtb-actions">{appRightActions}</div>
+            <div className="window-controls">
+              <button
+                type="button"
+                className="win-btn"
+                onClick={() => void winControls.minimize()}
+                title={t('window.minimize')}
+                aria-label={t('window.minimize')}
+              >
+                <Minus size={16} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                className="win-btn"
+                onClick={() => void winControls.toggleMaximize()}
+                title={t(maximized ? 'window.restore' : 'window.maximize')}
+                aria-label={t(maximized ? 'window.restore' : 'window.maximize')}
+              >
+                {maximized ? <Copy size={13} strokeWidth={1.8} /> : <Square size={13} strokeWidth={1.8} />}
+              </button>
+              <button
+                type="button"
+                className="win-btn win-close"
+                onClick={() => void winControls.close()}
+                title={t('window.close')}
+                aria-label={t('window.close')}
+              >
+                <X size={16} strokeWidth={1.9} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(!winControls || model) && (
+      <header className={winControls ? 'topbar topbar-below-titlebar' : 'topbar'}>
+      {!winControls && (
+        <div className="panel topbar-group brand">
+          {model ? (
+            <button
+              type="button"
+              className="brand-home clickable"
+              onClick={closeModel}
+              title={t('toolbar.home')}
+              aria-label={t('toolbar.home')}
+            >
+              {brandBody}
+            </button>
+          ) : (
+            <div className="brand-home">{brandBody}</div>
+          )}
+          <VersionBadge />
+        </div>
+      )}
 
       <div className="panel topbar-group">
-        <button type="button" className="btn primary" onClick={() => void pickAndOpen()} data-tip={t('toolbar.openTip')}>
-          <FolderOpen size={16} />
-          <span>{t('toolbar.open')}</span>
-        </button>
-        <IconButton label={t('cad.newDxf')} onClick={() => void createNewBlankDxf()}>
-          <FilePlus2 size={17} />
-        </IconButton>
-        <RecentMenu />
-        {model && (
+        {fileActions}
+        {!winControls && model && (
           <div className="model-chip" title={model.name}>
             <span className="model-name">{model.name}</span>
             <span className="badge">{model.format}</span>
-            <IconButton label={t('toolbar.close')} onClick={closeModel} className="sm">
+            <IconButton label={t('toolbar.close')} onClick={closeModel} className="sm model-close-btn">
               <X size={14} />
             </IconButton>
           </div>
@@ -518,113 +676,13 @@ export function TopBar() {
               </>
             )}
             <ExportMenu />
-            <div className="divider-v" />
+            {!winControls && <div className="divider-v" />}
           </>
         )}
-        <SyncChip />
-        <PresenceBar />
-        <IconButton label={t('toolbar.share')} onClick={() => setState({ shareOpen: true })}>
-          <QrCode size={18} />
-        </IconButton>
-        <Menu
-          align="end"
-          trigger={({ open, toggle }) => (
-            <IconButton label={t('toolbar.theme')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
-              <ThemeIcon size={18} />
-            </IconButton>
-          )}
-        >
-          {(close) =>
-            THEME_PREFS.map((p) => {
-              const Icon = THEME_ICONS[p];
-              return (
-                <MenuItem
-                  key={p}
-                  icon={<Icon size={16} />}
-                  label={t(`theme.${p}`)}
-                  checked={themePref === p}
-                  onClick={() => {
-                    setThemePref(p);
-                    close();
-                  }}
-                />
-              );
-            })
-          }
-        </Menu>
-        <Menu
-          align="end"
-          trigger={({ open, toggle }) => (
-            <IconButton label={t('toolbar.language')} active={open} onClick={toggle} tipSide={open ? 'none' : 'bottom'} className="hide-narrow">
-              <Languages size={18} />
-            </IconButton>
-          )}
-        >
-          {(close) => (
-            <>
-              {listLanguages(customPacks).map((l) => (
-                <MenuItem
-                  key={l.code}
-                  label={l.name}
-                  hint={l.code}
-                  checked={lang === l.code}
-                  onClick={() => {
-                    setLanguage(l.code);
-                    close();
-                  }}
-                />
-              ))}
-              <MenuSeparator />
-              <MenuItem
-                icon={<Settings size={15} />}
-                label={`${t('lang.import')} / ${t('lang.export')}…`}
-                onClick={() => {
-                  setState({ settingsOpen: true });
-                  close();
-                }}
-              />
-            </>
-          )}
-        </Menu>
-        <IconButton label={t('toolbar.settings')} onClick={() => setState({ settingsOpen: true })}>
-          <Settings size={18} />
-        </IconButton>
-        {winControls && (
-          <>
-            <div className="divider-v" />
-            <div className="window-controls">
-              <button
-                type="button"
-                className="win-btn"
-                onClick={() => void winControls.minimize()}
-                title={t('window.minimize')}
-                aria-label={t('window.minimize')}
-              >
-                <Minus size={15} />
-              </button>
-              <button
-                type="button"
-                className="win-btn"
-                onClick={() => void winControls.toggleMaximize()}
-                title={t(maximized ? 'window.restore' : 'window.maximize')}
-                aria-label={t(maximized ? 'window.restore' : 'window.maximize')}
-              >
-                {maximized ? <Copy size={13} /> : <Square size={13} />}
-              </button>
-              <button
-                type="button"
-                className="win-btn win-close"
-                onClick={() => void winControls.close()}
-                title={t('window.close')}
-                aria-label={t('window.close')}
-              >
-                <X size={15} />
-              </button>
-            </div>
-          </>
-        )}
+        {!winControls && appRightActions}
       </div>
       </header>
+      )}
     </>
   );
 }
@@ -825,6 +883,9 @@ function IllustrationMenu() {
 /** 导出：截图、透明 PNG / SVG 线稿到剪贴板、PDF */
 function ExportMenu() {
   const t = useT();
+  const model = useStore((s) => s.model);
+  const selection = useStore((s) => s.selection);
+  const drawing = !!model?.flat;
   const run = (close: () => void, fn: () => void) => () => {
     close();
     fn();
@@ -843,6 +904,23 @@ function ExportMenu() {
           <MenuItem icon={<Crop size={16} />} label={t('export.studio')} onClick={run(close, () => setExportStudioOpen(true))} />
           <div className="menu-note">{t('export.studioHint')}</div>
           <MenuSeparator />
+          {!drawing && (
+            <>
+              <MenuItem
+                icon={<ClipboardCopy size={16} />}
+                label={selection !== null ? t('export.copyCadSelected') : t('export.copyCadAll')}
+                hint="Ctrl+C"
+                onClick={run(close, () => void copyToShibaCad(selection !== null ? 'selected' : 'all'))}
+              />
+              <MenuItem
+                icon={<FileDown size={16} />}
+                label={selection !== null ? t('export.savePartsDxfSelected') : t('export.savePartsDxf')}
+                onClick={run(close, () => void exportPartsDxf(selection !== null ? 'selected' : 'all'))}
+              />
+              <MenuItem icon={<FileDown size={16} />} label={t('export.saveViewDxf')} onClick={run(close, () => void exportViewDxf())} />
+              <MenuSeparator />
+            </>
+          )}
           <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copyPng')} onClick={run(close, copyImage)} />
           <MenuItem icon={<ClipboardCopy size={16} />} label={t('export.copySvg')} onClick={run(close, copySvg)} />
           <MenuSeparator />

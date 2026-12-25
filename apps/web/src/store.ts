@@ -37,6 +37,7 @@ import {
 } from '@shibalens/core';
 import type { AnimationExportFormat } from './export/animationExport';
 import type { AssemblyTextStyle } from './export/assemblyOverlay';
+import { DEFAULT_PDF_PREFS, type PdfExportPrefs } from './export/pdfTemplate';
 
 export interface CameraBookmark {
   id: string;
@@ -344,6 +345,10 @@ export interface AppState {
   shareOpen: boolean;
   exportPageOpen: boolean;
   exportStudioOpen: boolean;
+  /** PDF 预览导出工作室模式：null = 关闭，'view' = 视图/线稿 PDF，'bom' = 零件清单 PDF */
+  exportPdfMode: null | 'view' | 'bom';
+  /** 持久化的 PDF 导出偏好（公司名、制图人、纸张、线宽与图框偏好） */
+  pdfPrefs: PdfExportPrefs;
   toasts: Toast[];
 }
 
@@ -374,6 +379,7 @@ const KEYS = {
   assembly: 'shibalens.assembly',
   assemblyPresets: 'shibalens.assemblyPresets',
   dimensionStyle: 'shibalens.dimensionStyle',
+  pdfPrefs: 'shibalens.pdfPrefs',
 } as const;
 
 const storage = getPlatform().storage;
@@ -486,7 +492,7 @@ export const useStore = create<AppState>()(() => ({
   canRedo: false,
   bookmarks: readJson<Record<string, CameraBookmark[]>>(KEYS.bookmarks, {}),
 
-  displayMode: 'shaded',
+  displayMode: 'illustration',
   projection: 'perspective',
   explodeMode: 'hierarchical',
   explode: 0,
@@ -548,6 +554,8 @@ export const useStore = create<AppState>()(() => ({
   shareOpen: false,
   exportPageOpen: false,
   exportStudioOpen: false,
+  exportPdfMode: null,
+  pdfPrefs: { ...DEFAULT_PDF_PREFS, ...readJson<Partial<PdfExportPrefs>>(KEYS.pdfPrefs, {}) },
   toasts: [],
 }));
 
@@ -579,6 +587,7 @@ useStore.subscribe((s, prev) => {
   if (s.assemblySettings !== prev.assemblySettings) storage.set(KEYS.assembly, JSON.stringify(s.assemblySettings));
   if (s.assemblyPresets !== prev.assemblyPresets) storage.set(KEYS.assemblyPresets, JSON.stringify(s.assemblyPresets));
   if (s.dimensionStyle !== prev.dimensionStyle) storage.set(KEYS.dimensionStyle, JSON.stringify(s.dimensionStyle));
+  if (s.pdfPrefs !== prev.pdfPrefs) storage.set(KEYS.pdfPrefs, JSON.stringify(s.pdfPrefs));
 });
 
 export function useT(): TFunction {

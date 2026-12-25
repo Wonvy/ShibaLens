@@ -59,9 +59,11 @@ const MAX_SILHOUETTE_TRIS = 1_500_000;
 /** 超过这个总三角面数时跳过 BVH 构建，退回改进的深度缓冲消隐 */
 const MAX_BVH_TRIS = 800_000;
 /** 单次导出精确 BVH 射线的安全上限，避免极端网格卡顿 */
-const MAX_BVH_RAYS = 400_000;
-/** 重叠合并时判定「近似平行」的夹角阈值（28°） */
-const PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(28));
+const MAX_BVH_RAYS = 2_000_000;
+/** 近距离合并时判定「近似平行」的严格夹角阈值（6°），避免啃掉锐角拐角与斜交路口 */
+const PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(6));
+/** 精确重合去重（≤ 0.12px）的严格共线夹角阈值（2°），确保 4°~15° 锐角交汇处零缺口 */
+const EXACT_PARALLEL_COS = Math.cos(THREE.MathUtils.degToRad(2));
 /** 始终生效的精确重合去重容差（CSS 像素）：即使「不合并」模式也确保完全重合的边只保留一条 */
 const EXACT_DEDUP_TOL = 0.12;
 /** 2D 屏幕网格分辨率（用于快速筛选可能遮挡射线的网格） */
@@ -78,6 +80,8 @@ interface EdgeData {
   tris: Int32Array;
   /** 非流形边（3 个及以上三角形共用一条边）：edgeIndex → [nx, ny, nz, triIndex, …] */
   extra: Map<number, number[]> | null;
+  /** 根据局部坐标端点反查边下标（供 B-rep 折边/相切边跳过自身相邻三角形，避免自遮挡断线） */
+  lookupEdge: (ax: number, ay: number, az: number, bx: number, by: number, bz: number) => number;
   count: number;
   /** 构建缓存时的 boundsTree 引用（非 indirect BVH 会重排 index，引用变化时重建） */
   bvh: THREE.BufferGeometry['boundsTree'];
@@ -315,13 +319,60 @@ function edgeDataOf(geometry: THREE.BufferGeometry): EdgeData | null {
   for (const [key, t] of first) {
     if (t < 0) continue;
     const [ia, ib] = firstVerts.get(key)!;
-    pushPair(ia, ib, t, -1, 1);
+    const edgeIdx = pushPair(ia, ib, t, -1, 1);
+    first.set(key, -(edgeIdx + 1));
   }
+  const findWelded = (x: number, y: number, z: number): number => {
+    const ux = (x - minX) * invCell;
+    const uy = (y - minY) * invCell;
+    const uz = (z - minZ) * invCell;
+    const ix = Math.floor(ux);
+    const iy = Math.floor(uy);
+    const iz = Math.floor(uz);
+    const fx = ux - ix;
+    const fy = uy - iy;
+    const fz = uz - iz;
+    const dx0 = fx <= borderRatio ? -1 : 0;
+    const dx1 = fx >= 1 - borderRatio ? 1 : 0;
+    const dy0 = fy <= borderRatio ? -1 : 0;
+    const dy1 = fy >= 1 - borderRatio ? 1 : 0;
+    const dz0 = fz <= borderRatio ? -1 : 0;
+    const dz1 = fz >= 1 - borderRatio ? 1 : 0;
+    for (let dz = dz0; dz <= dz1; dz++) {
+      const cz = iz + dz + 1;
+      for (let dy = dy0; dy <= dy1; dy++) {
+        const cy = iy + dy + 1;
+        for (let dx = dx0; dx <= dx1; dx++) {
+          const cx = ix + dx + 1;
+          const bucket = cells.get((cx * STRIDE + cy) * STRIDE + cz);
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const id = bucket[b];
+            const ex = x - wx[id];
+            const ey = y - wy[id];
+            const ez = z - wz[id];
+            if (ex * ex + ey * ey + ez * ez <= tol2) return id;
+          }
+        }
+      }
+    }
+    return -1;
+  };
+  const lookupEdge = (ax: number, ay: number, az: number, bx: number, by: number, bz: number): number => {
+    const wa = findWelded(ax, ay, az);
+    if (wa < 0) return -1;
+    const wb = findWelded(bx, by, bz);
+    if (wb < 0 || wa === wb) return -1;
+    const key = wa < wb ? wa * n + wb : wb * n + wa;
+    const v = first.get(key);
+    return v !== undefined && v < 0 ? -v - 1 : -1;
+  };
   const result: EdgeData = {
     data: Float32Array.from(out),
     crease: Uint8Array.from(crease),
     tris: Int32Array.from(tris),
     extra: extra.size ? extra : null,
+    lookupEdge,
     count: crease.length,
     bvh: geometry.boundsTree,
   };
@@ -869,6 +920,7 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
   let curTargetDist = 1;
   let curBaseEps = 1e-5;
   let curMaxGrazingEps = 1e-3;
+  const curMaxCoplanarDist = sceneDiag * 0.25;
   const hasClipPlanes = clippingPlanes.length > 0;
 
   const shapecastCallbacks = {
@@ -998,16 +1050,23 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
           if (clipped) continue;
         }
 
-        // 掠射面保护：与视线几乎平行的相邻面（如 B-rep 折边所在侧壁）允许更宽松的浮点容差
+        // 共面与掠射面保护：
+        // 1. 对近掠射三角形取消重心外扩，防止紧贴侧壁边缘的射线被外部 1e-6 区域误拦截；
+        // 2. 若目标点落在该三角形所在平面内（同一平面四边形的另一三角形、相邻贴合件的共面壁、凹角邻面），
+        //    其到平面的垂直距离 planeDist = (1 - u) * curTargetDist * cosAngle 趋近于 0，不应自遮挡导致断线。
         _triNorm
           .set(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x)
           .applyMatrix3(entry.normalMatrix);
         const nLen = _triNorm.length();
         if (nLen > 1e-12) {
           const cosAngle = Math.abs((_triNorm.x * _rayDirW.x + _triNorm.y * _rayDirW.y + _triNorm.z * _rayDirW.z) / nLen);
-          if (cosAngle < 0.1) {
+          if (cosAngle < 0.15 && (baryU < 0 || baryV < 0 || baryU + baryV > 1)) continue;
+          const hitDistBehind = (1 - u) * curTargetDist;
+          const planeDist = hitDistBehind * cosAngle;
+          if (planeDist <= curBaseEps && hitDistBehind <= curMaxCoplanarDist) continue;
+          if (cosAngle < 0.15) {
             const grazingEps = Math.min(curBaseEps / Math.max(cosAngle, 0.01), curMaxGrazingEps);
-            if (u >= 1 - grazingEps / curTargetDist) continue;
+            if (hitDistBehind <= grazingEps) continue;
           }
         }
         return true;
@@ -1054,7 +1113,7 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
       curUMin = viewDepth > 1e-7 ? Math.max(0, Math.min(1, near / viewDepth)) : 0;
     }
 
-    const baseEps = Math.max(sceneDiag * 3e-5, curTargetDist * 3e-5, 1e-6);
+    const baseEps = Math.max(sceneDiag * 4e-5, curTargetDist * 3e-5, 1e-6);
     curBaseEps = baseEps;
     curMaxGrazingEps = Math.min(pixelWorld * (ortho ? 1 : viewDepth) * 0.6, sceneDiag * 2e-3);
     curUMax = 1 - baseEps / curTargetDist;
@@ -1116,9 +1175,10 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
       const fastAcceptEps = Math.max(d * 1e-4, sceneDiag * 3e-5, 1e-7);
       // 整个 3×3 邻域里没有任何几何体比当前点更近 → 必然可见
       if (d <= depthStats.min + fastAcceptEps) return true;
-      // 整个 3×3 邻域都不是背景且全比当前点近很多 → 必然被遮挡
-      const rejectMargin = pw * 8 + sceneDiag * 1e-4 + 1e-7;
-      if (!depthStats.hasBg && d > depthStats.max + rejectMargin) return false;
+      // 仅当 3×3 邻域深度平缓（非陡峭掠射面或凹角深度跳变）且明显更近时才快拒；其余全部交给精确 BVH 判定
+      const depthSpan = depthStats.max - depthStats.min;
+      const rejectMargin = Math.max(pw * 12, depthSpan * 3) + sceneDiag * 2e-4 + 1e-7;
+      if (!depthStats.hasBg && depthSpan <= pw * 6 && d > depthStats.max + rejectMargin) return false;
 
       lastWasAmbiguous = true;
       if (!useBvh || hasUnindexedOccluder || bvhRayCount >= MAX_BVH_RAYS) {
@@ -1328,6 +1388,8 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
   };
 
   const normalMatrix = new THREE.Matrix3();
+  const instMat = new THREE.Matrix4();
+  const worldMat = new THREE.Matrix4();
   const a = new THREE.Vector3();
   const b = new THREE.Vector3();
   const n1 = new THREE.Vector3();
@@ -1338,65 +1400,101 @@ function extractLineArtCore(params: ExtractInternalParams): LineArtPath[] {
   const crease = bucketOf('crease');
   const tangent = bucketOf('tangent');
 
-  forEachMesh(
-    model,
-    (mesh) => {
-      const m = mesh.matrixWorld;
-      normalMatrix.getNormalMatrix(m);
-      const edges = edgeDataOf(mesh.geometry);
-      // STEP / IGES 有 B-rep 算好的折边：折边用它，三角形的边只用来找轮廓线
-      const sharp = mesh.geometry.userData.slSharpEdges as Float32Array | undefined;
-      if (sharp) {
-        for (let i = 0; i < sharp.length; i += 6) {
-          a.set(sharp[i], sharp[i + 1], sharp[i + 2]).applyMatrix4(m);
-          b.set(sharp[i + 3], sharp[i + 4], sharp[i + 5]).applyMatrix4(m);
+  const processMeshInstance = (mesh: THREE.Mesh, m: THREE.Matrix4, edges: EdgeData | null) => {
+    normalMatrix.getNormalMatrix(m);
+    const tris = edges?.tris;
+    const extraMap = edges?.extra ?? null;
+    // STEP / IGES 有 B-rep 算好的折边：折边用它（并反查相邻三角形以防自遮挡），三角形的边只用来找轮廓线
+    const sharp = mesh.geometry.userData.slSharpEdges as Float32Array | undefined;
+    if (sharp) {
+      for (let i = 0; i < sharp.length; i += 6) {
+        const ax = sharp[i];
+        const ay = sharp[i + 1];
+        const az = sharp[i + 2];
+        const bx = sharp[i + 3];
+        const by = sharp[i + 4];
+        const bz = sharp[i + 5];
+        a.set(ax, ay, az).applyMatrix4(m);
+        b.set(bx, by, bz).applyMatrix4(m);
+        const ei = edges ? edges.lookupEdge(ax, ay, az, bx, by, bz) : -1;
+        if (ei >= 0 && tris) {
+          addSegment(a, b, crease, mesh, tris[ei * 2], tris[ei * 2 + 1], extraMap ? (extraMap.get(ei) ?? null) : null);
+        } else {
           addSegment(a, b, crease, mesh);
         }
       }
-      if (edges) {
-        const d = edges.data;
-        const tris = edges.tris;
-        const extraMap = edges.extra;
-        for (let e = 0; e < edges.count; e++) {
-          const o = e * 12;
-          a.set(d[o], d[o + 1], d[o + 2]).applyMatrix4(m);
-          b.set(d[o + 3], d[o + 4], d[o + 5]).applyMatrix4(m);
-          let isSilhouette = false;
-          const extraList = extraMap ? (extraMap.get(e) ?? null) : null;
-          if (!Number.isNaN(d[o + 9])) {
-            n1.set(d[o + 6], d[o + 7], d[o + 8]).applyMatrix3(normalMatrix);
-            n2.set(d[o + 9], d[o + 10], d[o + 11]).applyMatrix3(normalMatrix);
-            if (ortho) toCam.copy(camDir).negate();
-            else toCam.copy(camPos).sub(a).add(camPos).sub(b).multiplyScalar(0.5);
-            const dot1 = n1.dot(toCam);
-            const dot2 = n2.dot(toCam);
-            if (!extraList) {
-              isSilhouette = dot1 * dot2 < 0;
-            } else {
-              let hasPos = dot1 > 0 || dot2 > 0;
-              let hasNeg = dot1 < 0 || dot2 < 0;
-              for (let k = 0; k < extraList.length && !(hasPos && hasNeg); k += 4) {
-                nEx.set(extraList[k], extraList[k + 1], extraList[k + 2]).applyMatrix3(normalMatrix);
-                const dk = nEx.dot(toCam);
-                if (dk > 0) hasPos = true;
-                else if (dk < 0) hasNeg = true;
-              }
-              isSilhouette = hasPos && hasNeg;
+    }
+    if (edges && tris) {
+      const d = edges.data;
+      const edgeOnEps = 1e-4;
+      for (let e = 0; e < edges.count; e++) {
+        const o = e * 12;
+        a.set(d[o], d[o + 1], d[o + 2]).applyMatrix4(m);
+        b.set(d[o + 3], d[o + 4], d[o + 5]).applyMatrix4(m);
+        let isSilhouette = false;
+        const extraList = extraMap ? (extraMap.get(e) ?? null) : null;
+        if (!Number.isNaN(d[o + 9])) {
+          n1.set(d[o + 6], d[o + 7], d[o + 8]).applyMatrix3(normalMatrix);
+          n2.set(d[o + 9], d[o + 10], d[o + 11]).applyMatrix3(normalMatrix);
+          if (ortho) toCam.copy(camDir).negate();
+          else toCam.copy(camPos).sub(a).add(camPos).sub(b).multiplyScalar(0.5);
+          const lenCam = toCam.length() || 1;
+          const c1 = n1.dot(toCam) / ((n1.length() || 1) * lenCam);
+          const c2 = n2.dot(toCam) / ((n2.length() || 1) * lenCam);
+          if (!extraList) {
+            isSilhouette = (c1 > edgeOnEps && c2 <= edgeOnEps) || (c2 > edgeOnEps && c1 <= edgeOnEps);
+          } else {
+            let hasPos = c1 > edgeOnEps || c2 > edgeOnEps;
+            let hasNegOrEdge = c1 <= edgeOnEps || c2 <= edgeOnEps;
+            for (let k = 0; k < extraList.length && !(hasPos && hasNegOrEdge); k += 4) {
+              nEx.set(extraList[k], extraList[k + 1], extraList[k + 2]).applyMatrix3(normalMatrix);
+              const ck = nEx.dot(toCam) / ((nEx.length() || 1) * lenCam);
+              if (ck > edgeOnEps) hasPos = true;
+              else hasNegOrEdge = true;
             }
+            isSilhouette = hasPos && hasNegOrEdge;
           }
-          const t1 = tris[e * 2];
-          const t2 = tris[e * 2 + 1];
-          if (isSilhouette) addSegment(a, b, silhouette, mesh, t1, t2, extraList);
-          else if (edges.crease[e] && !sharp) addSegment(a, b, crease, mesh, t1, t2, extraList);
         }
+        const t1 = tris[e * 2];
+        const t2 = tris[e * 2 + 1];
+        if (isSilhouette) addSegment(a, b, silhouette, mesh, t1, t2, extraList);
+        else if (edges.crease[e] && !sharp) addSegment(a, b, crease, mesh, t1, t2, extraList);
       }
-      const t = mesh.geometry.userData.slTangentEdges as Float32Array | undefined;
-      if (t && options.tangentEdges !== false) {
-        for (let i = 0; i < t.length; i += 6) {
-          a.set(t[i], t[i + 1], t[i + 2]).applyMatrix4(m);
-          b.set(t[i + 3], t[i + 4], t[i + 5]).applyMatrix4(m);
+    }
+    const t = mesh.geometry.userData.slTangentEdges as Float32Array | undefined;
+    if (t && options.tangentEdges !== false) {
+      for (let i = 0; i < t.length; i += 6) {
+        const ax = t[i];
+        const ay = t[i + 1];
+        const az = t[i + 2];
+        const bx = t[i + 3];
+        const by = t[i + 4];
+        const bz = t[i + 5];
+        a.set(ax, ay, az).applyMatrix4(m);
+        b.set(bx, by, bz).applyMatrix4(m);
+        const ei = edges ? edges.lookupEdge(ax, ay, az, bx, by, bz) : -1;
+        if (ei >= 0 && tris) {
+          addSegment(a, b, tangent, mesh, tris[ei * 2], tris[ei * 2 + 1], extraMap ? (extraMap.get(ei) ?? null) : null);
+        } else {
           addSegment(a, b, tangent, mesh);
         }
+      }
+    }
+  };
+
+  forEachMesh(
+    model,
+    (mesh) => {
+      const edges = edgeDataOf(mesh.geometry);
+      if ((mesh as THREE.InstancedMesh).isInstancedMesh) {
+        const inst = mesh as THREE.InstancedMesh;
+        for (let k = 0; k < inst.count; k++) {
+          inst.getMatrixAt(k, instMat);
+          worldMat.multiplyMatrices(inst.matrixWorld, instMat);
+          processMeshInstance(mesh, worldMat, edges);
+        }
+      } else {
+        processMeshInstance(mesh, mesh.matrixWorld, edges);
       }
     },
     true,
@@ -1529,6 +1627,8 @@ export interface LineArtOptimizeOptions {
   strokeWidths?: Partial<Record<LineKind, number>>;
   /** 可选：按描边宽度合并的倍率（默认在传了 strokeWidths 且 mergeDistance > 0 时为 1；0 = 仅精确去重） */
   strokeMergeFactor?: number;
+  /** 可选：将外轮廓（silhouette）与折边（crease）统一连接为连续路径（统一线宽导出时消除跨类断点） */
+  unifyOutlines?: boolean;
 }
 
 const KIND_PRIORITY: Record<LineKind, number> = { silhouette: 0, crease: 1, line: 2, tangent: 3 };
@@ -1923,7 +2023,14 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
   // 当前折线已扫描通过的自身线段，每条 9 个数：ax, ay, bx, by, ux, uy, len, arcStart, arcEnd
   const selfSegs: number[] = [];
 
-  const isCovered = (
+  const minCoverCos = Math.min(PARALLEL_COS, EXACT_PARALLEL_COS);
+  /**
+   * 覆盖分级：
+   * - 0 = 可见
+   * - 1 = 近平行合并覆盖（夹角 ≤ 6° 且垂直距离 ≤ limit）
+   * - 2 = 精确重合覆盖（夹角 ≤ 2° 且垂直距离 ≤ 0.12px，完全叠画）
+   */
+  const coverLevelAt = (
     x: number,
     y: number,
     dirX: number,
@@ -1932,15 +2039,16 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
     sampleArc: number,
     totalArc: number,
     isClosed: boolean,
-  ): boolean => {
+  ): 0 | 1 | 2 => {
+    let level: 0 | 1 | 2 = 0;
     // 1. 检查已保留的其他折线（按实际描边重叠半径或固定 merge 距离，且始终执行精确重合去重）
     const list = hash.get(hashKey(Math.floor(x / bucket), Math.floor(y / bucket)));
     if (list) {
       for (let i = 0; i < list.length; i += 8) {
         const ux = list[i + 4];
         const uy = list[i + 5];
-        // 必须近似平行才算重叠；垂直/斜交转角与路口绝不互吃
-        if (Math.abs(dirX * ux + dirY * uy) < PARALLEL_COS) continue;
+        const absDot = Math.abs(dirX * ux + dirY * uy);
+        if (absDot < minCoverCos) continue;
         const ax = list[i];
         const ay = list[i + 1];
         const len = list[i + 6];
@@ -1949,11 +2057,14 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         // 投影必须落在已有线段内部（不向端点外扩张 merge 半径），轮廓接折边处零缺口
         const s = rx * ux + ry * uy;
         if (s < -endTol || s > len + endTol) continue;
-        const existHalfW = list[i + 7];
-        const strokeLimit = strokeFactor > 0 ? (existHalfW + candHalfW) * strokeFactor : 0;
-        const limit = Math.max(EXACT_DEDUP_TOL, merge, strokeLimit);
         const perp = Math.abs(rx * uy - ry * ux);
-        if (perp <= limit) return true;
+        if (absDot >= EXACT_PARALLEL_COS && perp <= EXACT_DEDUP_TOL) return 2;
+        if (absDot >= PARALLEL_COS) {
+          const existHalfW = list[i + 7];
+          const strokeLimit = strokeFactor > 0 ? (existHalfW + candHalfW) * strokeFactor : 0;
+          const limit = Math.max(EXACT_DEDUP_TOL, merge, strokeLimit);
+          if (perp <= limit) level = 1;
+        }
       }
     }
 
@@ -1967,7 +2078,8 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         const ux = selfSegs[i + 4];
         const uy = selfSegs[i + 5];
         const dot = dirX * ux + dirY * uy;
-        if (Math.abs(dot) < PARALLEL_COS) continue;
+        const absDot = Math.abs(dot);
+        if (absDot < minCoverCos) continue;
         const ax = selfSegs[i];
         const ay = selfSegs[i + 1];
         const len = selfSegs[i + 6];
@@ -1977,14 +2089,44 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         if (s < -endTol || s > len + endTol) continue;
         const perp = Math.abs(rx * uy - ry * ux);
         // 严格 180° 原路折返：哪怕紧邻折返点也必定是重复叠画
-        if (dot < -0.99 && perp <= EXACT_DEDUP_TOL) return true;
-        if (perp <= selfLimit) {
+        if (dot < -0.99 && perp <= EXACT_DEDUP_TOL) return 2;
+        if (absDot >= EXACT_PARALLEL_COS && perp <= EXACT_DEDUP_TOL) {
           const footArc = selfSegs[i + 7] + Math.max(0, Math.min(len, s));
           const rawDiff = Math.abs(sampleArc - footArc);
           const arcDist = isClosed ? Math.min(rawDiff, totalArc - rawDiff) : rawDiff;
-          if (arcDist > selfGuard) return true;
+          if (arcDist > selfGuard) return 2;
+        }
+        if (absDot >= PARALLEL_COS && perp <= selfLimit) {
+          const footArc = selfSegs[i + 7] + Math.max(0, Math.min(len, s));
+          const rawDiff = Math.abs(sampleArc - footArc);
+          const arcDist = isClosed ? Math.min(rawDiff, totalArc - rawDiff) : rawDiff;
+          if (arcDist > selfGuard) level = 1;
         }
       }
+    }
+    return level;
+  };
+
+  /** 判断可见样本是否仍位于某条近平行覆盖线段投影区间内（即从侧向离开合并管而非从端点续接） */
+  const isSidewaysExit = (x: number, y: number, dirX: number, dirY: number, candHalfW: number): boolean => {
+    const list = hash.get(hashKey(Math.floor(x / bucket), Math.floor(y / bucket)));
+    if (!list) return false;
+    for (let i = 0; i < list.length; i += 8) {
+      const ux = list[i + 4];
+      const uy = list[i + 5];
+      if (Math.abs(dirX * ux + dirY * uy) < PARALLEL_COS) continue;
+      const ax = list[i];
+      const ay = list[i + 1];
+      const len = list[i + 6];
+      const rx = x - ax;
+      const ry = y - ay;
+      const s = rx * ux + ry * uy;
+      if (s < -endTol || s > len + endTol) continue;
+      const existHalfW = list[i + 7];
+      const strokeLimit = strokeFactor > 0 ? (existHalfW + candHalfW) * strokeFactor : 0;
+      const limit = Math.max(EXACT_DEDUP_TOL, merge, strokeLimit);
+      const perp = Math.abs(rx * uy - ry * ux);
+      if (perp <= limit * 2.5 + 0.5) return true;
     }
     return false;
   };
@@ -2016,7 +2158,9 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       t: number;
       arcStart: number;
       segLen: number;
+      level: 0 | 1 | 2;
       hidden: boolean;
+      exactOnly: boolean;
     }
     const samples: SampleMeta[] = [];
     let anyHidden = false;
@@ -2039,13 +2183,14 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
         const t = j / n;
         const x = ax + (bx - ax) * t;
         const y = ay + (by - ay) * t;
-        const h = isCovered(x, y, ux, uy, candHalfW, curArc + t * segLen, totalArc, closed);
+        const lvl = coverLevelAt(x, y, ux, uy, candHalfW, curArc + t * segLen, totalArc, closed);
+        const h = lvl > 0;
         if (h) anyHidden = true;
         else {
           allHidden = false;
           segHasVisible = true;
         }
-        samples.push({ x, y, ax, ay, bx, by, ux, uy, t, arcStart: curArc, segLen, hidden: h });
+        samples.push({ x, y, ax, ay, bx, by, ux, uy, t, arcStart: curArc, segLen, level: lvl, hidden: h, exactOnly: lvl === 2 });
       }
       if (segHasVisible) {
         selfSegs.push(ax, ay, bx, by, ux, uy, segLen, curArc, curArc + segLen);
@@ -2054,6 +2199,34 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
     }
 
     if (allHidden || samples.length < 2) continue;
+
+    // 锐角汇合/拐角保护：对于部分可见的折线，如果一段仅因「近平行距离」被标为 level=1 的区间
+    // 是从侧向与可见段汇合或分离（典型如锐角转角、圆弧切入轮廓线），保留该过渡段直到精确重合点（level=2）
+    // 或真实顶点，彻底消除锐角端点的悬空断线。
+    if (anyHidden && mergingNear) {
+      let idx = 0;
+      while (idx < samples.length) {
+        if (samples[idx].level !== 1) {
+          idx++;
+          continue;
+        }
+        const start = idx;
+        while (idx < samples.length && samples[idx].level === 1) idx++;
+        const end = idx - 1;
+        const prevVis = start > 0 && samples[start - 1].level === 0 ? samples[start - 1] : null;
+        const nextVis = end + 1 < samples.length && samples[end + 1].level === 0 ? samples[end + 1] : null;
+        const sideways =
+          (prevVis !== null && isSidewaysExit(prevVis.x, prevVis.y, prevVis.ux, prevVis.uy, candHalfW)) ||
+          (nextVis !== null && isSidewaysExit(nextVis.x, nextVis.y, nextVis.ux, nextVis.uy, candHalfW));
+        if (sideways) {
+          for (let m = start; m <= end; m++) {
+            samples[m].hidden = false;
+            samples[m].exactOnly = true;
+          }
+        }
+      }
+      anyHidden = samples.some((s) => s.hidden);
+    }
 
     if (!anyHidden) {
       if (totalArc < options.minLength) continue;
@@ -2069,13 +2242,17 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       if (visSample.ax !== hidSample.ax || visSample.ay !== hidSample.ay || visSample.bx !== hidSample.bx || visSample.by !== hidSample.by) {
         return [visSample.x, visSample.y];
       }
+      const minLevel = visSample.exactOnly || hidSample.level === 2 ? 2 : 1;
       let tv = visSample.t;
       let th = hidSample.t;
       const { ax, ay, bx, by, ux, uy, arcStart, segLen } = visSample;
       for (let iter = 0; iter < 5; iter++) {
         const tm = (tv + th) * 0.5;
-        if (isCovered(ax + (bx - ax) * tm, ay + (by - ay) * tm, ux, uy, candHalfW, arcStart + tm * segLen, totalArc, closed)) th = tm;
-        else tv = tm;
+        if (coverLevelAt(ax + (bx - ax) * tm, ay + (by - ay) * tm, ux, uy, candHalfW, arcStart + tm * segLen, totalArc, closed) >= minLevel) {
+          th = tm;
+        } else {
+          tv = tm;
+        }
       }
       const tMid = (tv + th) * 0.5;
       return [ax + (bx - ax) * tMid, ay + (by - ay) * tMid];
@@ -2142,6 +2319,13 @@ export function optimizeLineArtPaths(paths: LineArtPath[], options: LineArtOptim
       for (let k = 0; k + 3 < simple.length; k += 2) addStoredSegment(simple[k], simple[k + 1], simple[k + 2], simple[k + 3], candHalfW);
       out.push({ kind: p.kind, color: p.color, points: simple.map(round) });
     }
+  }
+  if (options.unifyOutlines) {
+    const unified = out.map((p) => (p.kind === 'crease' ? { ...p, kind: 'silhouette' as LineKind } : p));
+    return joinPaths(unified, mergingNear ? Math.min(maxRadius, 0.5) : 0).map((p) => ({
+      ...p,
+      points: simplifyCollinear(p.points).map(round),
+    }));
   }
   return out;
 }

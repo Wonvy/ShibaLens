@@ -16,6 +16,43 @@ import type { FormatId } from './types';
 
 const DEFAULT_COLOR = '#b9c0cc';
 
+/**
+ * 解码文本型 3D 文件（OBJ / MTL / DAE / WRL）：
+ * 优先按 BOM 与严格 UTF-8 解码；失败时回退到 GB18030（涵盖 GBK/GB2312，
+ * 常见于中文 Windows 下 3ds Max / Rhino / CAD 导出的 OBJ/MTL），最后回退 Big5 / Shift-JIS / Latin-1。
+ */
+export function decodeTextBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    for (const enc of ['gb18030', 'big5', 'shift-jis'] as const) {
+      try {
+        return new TextDecoder(enc, { fatal: true }).decode(bytes);
+      } catch {
+        /* 尝试下一个编码 */
+      }
+    }
+    try {
+      return new TextDecoder('gb18030').decode(bytes);
+    } catch {
+      return new TextDecoder('latin1').decode(bytes);
+    }
+  }
+}
+
+async function readTextAuto(file: File): Promise<string> {
+  return decodeTextBytes(new Uint8Array(await file.arrayBuffer()));
+}
+
 /** 上一次加载创建的 blob URL，下一次加载时统一回收（贴图可能在模型显示后才真正读取完） */
 let activeUrls: string[] = [];
 
@@ -116,22 +153,27 @@ export async function loadWithThree(
       break;
     }
     case 'obj': {
-      const text = await main.text();
+      const text = await readTextAuto(main);
       const loader = new OBJLoader(manager);
       const mtlName = /^mtllib\s+(.+?)\s*$/m.exec(text)?.[1]?.toLowerCase();
       const mtlFile =
         files.find((f) => mtlName && f.name.toLowerCase() === mtlName.split(/[\\/]/).pop()) ??
         files.find((f) => extensionOf(f.name) === 'mtl');
       if (mtlFile) {
-        const materials = new MTLLoader(manager).parse(await mtlFile.text(), basePath);
+        const materials = new MTLLoader(manager).parse(await readTextAuto(mtlFile), basePath);
         materials.preload();
         loader.setMaterials(materials);
       } else if (mtlName && basePath) {
-        // 从 URL 打开时，按 mtllib 引用去同目录下取材质文件
+        // 从 URL 打开时，按 mtllib 引用去同目录下取材质文件（同样支持非 UTF-8 编码）
         try {
-          const materials = await new MTLLoader(manager).setPath(basePath).loadAsync(mtlName);
-          materials.preload();
-          loader.setMaterials(materials);
+          const mtlUrl = new URL(mtlName, new URL(basePath, globalThis.location?.href ?? 'http://localhost/')).href;
+          const res = await fetch(mtlUrl);
+          if (res.ok) {
+            const mtlText = decodeTextBytes(new Uint8Array(await res.arrayBuffer()));
+            const materials = new MTLLoader(manager).parse(mtlText, basePath);
+            materials.preload();
+            loader.setMaterials(materials);
+          }
         } catch {
           /* 没有材质也能显示 */
         }
@@ -157,7 +199,7 @@ export async function loadWithThree(
       root = new FBXLoader(manager).parse(await main.arrayBuffer(), basePath);
       break;
     case 'dae': {
-      const collada = new ColladaLoader(manager).parse(await main.text(), basePath);
+      const collada = new ColladaLoader(manager).parse(await readTextAuto(main), basePath);
       if (!collada) throw new Error('Invalid Collada document');
       root = collada.scene;
       break;
@@ -167,7 +209,7 @@ export async function loadWithThree(
       makeDoubleSided(root);
       break;
     case 'wrl':
-      root = new VRMLLoader(manager).parse(await main.text(), basePath);
+      root = new VRMLLoader(manager).parse(await readTextAuto(main), basePath);
       break;
     case 'amf':
       root = new AMFLoader(manager).parse(await main.arrayBuffer());

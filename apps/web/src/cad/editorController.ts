@@ -1037,7 +1037,7 @@ export class CadEditorController {
   private readonly onPointerDown = (e: PointerEvent): void => {
     // 忽略浮在画布上的面板/菜单点击
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .cad-sub-flyout')) return;
+    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .window-titlebar, .cad-sub-flyout')) return;
 
     this.callbacks.onContextMenu(null);
 
@@ -1214,7 +1214,7 @@ export class CadEditorController {
 
   private readonly onPointerMove = (e: PointerEvent): void => {
     const target = e.target as HTMLElement | null;
-    this.pointerOverUi = !!(target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .cad-sub-flyout'));
+    this.pointerOverUi = !!(target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .window-titlebar, .cad-sub-flyout'));
 
     const rect = this.container.getBoundingClientRect();
     if (
@@ -1508,7 +1508,7 @@ export class CadEditorController {
 
   private readonly onContextMenu = (e: MouseEvent): void => {
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar')) return;
+    if (target && target.closest('.panel, .cad-toolbar, .cad-hud, .cad-ctx-menu, .topbar, .window-titlebar')) return;
     e.preventDefault();
   };
 

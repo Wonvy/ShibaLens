@@ -15,6 +15,11 @@ import './styles.css';
 installGlobalErrorHandlers();
 const appLog = createLogger('app');
 
+// 全局禁止浏览器默认右键菜单（自定义右键菜单会在各自容器内单独处理）
+window.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+});
+
 // 桌面版：换成 Tauri 的平台实现（原生对话框、文件关联、在线更新）。
 // store 在加载时就会读取本地存储和最近文件，所以必须先设置好平台，再动态加载界面代码。
 if (isTauri()) {
