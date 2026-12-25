@@ -19,7 +19,7 @@ import {
   type ShibaLensCadPayload,
 } from './part2d';
 import { PartThumbnails } from './partpreview';
-import { TileController, type TileItem } from './tile';
+import { groupOrientationFixes, TileController, type TileItem } from './tile';
 import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, clearLibraryTextureCache, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
@@ -1087,6 +1087,45 @@ export class Viewer {
     void this.controls.rotate(azimuth, polar, animate);
   }
 
+  /**
+   * 无动画地直接调整相机（PDF 导出预览里拖动调视角用），调用后相机矩阵立即生效，可马上提取线稿或截图。
+   * - rotate：方位角 / 极角增量（弧度）
+   * - truck：按视口 CSS 像素平移
+   * - dolly：缩放倍数（> 1 放大，< 1 缩小）
+   */
+  adjustCamera(op: { rotate?: [number, number]; truck?: [number, number]; dolly?: number }): void {
+    if (op.rotate) void this.controls.rotate(op.rotate[0], op.rotate[1], false);
+    if (op.truck) {
+      const { height } = this.size();
+      const worldPerPx =
+        this.projection === 'orthographic'
+          ? this.orthoHeight / Math.max(1e-6, this.orthoCam.zoom) / height
+          : (2 * this.controls.distance * Math.tan(THREE.MathUtils.degToRad(this.perspCam.fov) / 2)) / height;
+      void this.controls.truck(op.truck[0] * worldPerPx, op.truck[1] * worldPerPx, false);
+    }
+    if (op.dolly && op.dolly > 0 && Math.abs(op.dolly - 1) > 1e-6) {
+      if (this.projection === 'orthographic') void this.controls.zoomTo(this.orthoCam.zoom * op.dolly, false);
+      else void this.controls.dolly(this.controls.distance * (1 - 1 / op.dolly), false);
+    }
+    this.settleCamera();
+  }
+
+  /** 立即结束相机过渡动画，让相机矩阵马上处于目标位置 */
+  settleCamera(): void {
+    this.controls.update(10);
+    this.controls.update(10);
+    this.camera.updateMatrixWorld();
+    for (const v of this.auxViews) v.camera.updateMatrixWorld();
+    this.auxFitDirty = true;
+    this.needsRender = true;
+    this.events.emit('camera', null);
+  }
+
+  /** 主视口 CSS 尺寸 */
+  getViewportSize(): { width: number; height: number } {
+    return this.size();
+  }
+
   /** 设置鼠标操作方式（例如 Blender、Rhino 的习惯）；invertWheel 反转滚轮缩放方向 */
   setNavigation(bindings: NavBinding[], options: { invertWheel?: boolean } = {}): void {
     this.navBindings = bindings;
@@ -1428,13 +1467,31 @@ export class Viewer {
     const partById = new Map(report.parts.map((p) => [p.id, p]));
     const extracted: CadPart2D[] = [];
 
+    // 计算同种零件与平铺视图一致的朝向修正，使展开复制 / 导出 DXF 时每件方向统一整齐
+    const fixById = new Map<number, THREE.Matrix4>();
+    const ensureGroupFixes = (groupIndices: Iterable<number>) => {
+      const items: TileItem[] = [];
+      for (const gi of groupIndices) {
+        const g = report.groups[gi];
+        if (!g || g.ids.length < 2) continue;
+        for (const id of g.ids) {
+          const obj = this.getObject(id);
+          const frame = this.parts?.frames.get(id);
+          if (obj && frame) items.push({ obj, group: gi, frame });
+        }
+      }
+      if (!items.length) return;
+      const fixes = groupOrientationFixes(items);
+      for (const [it, mat] of fixes) fixById.set(it.obj.id, mat);
+    };
+
     const pushGroup = (g: (typeof report.groups)[number], useStacked: boolean) => {
       if (useStacked) {
         const repId = g.ids[0];
         const obj = this.getObject(repId);
         const frame = this.parts?.frames.get(repId);
         if (!obj || !frame) return;
-        const geo = extractPartContours2D(obj, frame, mmPerUnit);
+        const geo = extractPartContours2D(obj, frame, mmPerUnit, fixById.get(repId));
         if (!geo.contours.length) return;
         extracted.push({
           code: g.code,
@@ -1454,7 +1511,7 @@ export class Viewer {
           const frame = this.parts?.frames.get(id);
           const entry = partById.get(id);
           if (!obj || !frame) continue;
-          const geo = extractPartContours2D(obj, frame, mmPerUnit);
+          const geo = extractPartContours2D(obj, frame, mmPerUnit, fixById.get(id));
           if (!geo.contours.length) continue;
           extracted.push({
             code: entry?.code ?? g.code,
@@ -1475,6 +1532,7 @@ export class Viewer {
     if (options.scope === 'group' && options.groupIndex !== undefined) {
       const g = report.groups[options.groupIndex];
       if (!g) return null;
+      if (!stacked) ensureGroupFixes([g.index]);
       pushGroup(g, stacked);
     } else if (options.scope === 'selected') {
       if (this.selectedId === null) return null;
@@ -1490,7 +1548,8 @@ export class Viewer {
         if (g && stacked && this.tileFactor > 0.5) {
           pushGroup(g, true);
         } else {
-          const geo = extractPartContours2D(selObj, directFrame, mmPerUnit);
+          if (g) ensureGroupFixes([g.index]);
+          const geo = extractPartContours2D(selObj, directFrame, mmPerUnit, fixById.get(this.selectedId));
           if (geo.contours.length) {
             extracted.push({
               code: entry?.code ?? g?.code,
@@ -1507,12 +1566,22 @@ export class Viewer {
           }
         }
       } else {
+        const touchedGroups = new Set<number>();
+        const matchedParts: typeof report.parts = [];
         for (const p of report.parts) {
           const obj = this.getObject(p.id);
           const frame = this.parts.frames.get(p.id);
           if (!obj || !frame || !isAncestorOrSelf(selObj, obj)) continue;
+          touchedGroups.add(p.group);
+          matchedParts.push(p);
+        }
+        ensureGroupFixes(touchedGroups);
+        for (const p of matchedParts) {
+          const obj = this.getObject(p.id);
+          const frame = this.parts.frames.get(p.id);
+          if (!obj || !frame) continue;
           const g = report.groups[p.group];
-          const geo = extractPartContours2D(obj, frame, mmPerUnit);
+          const geo = extractPartContours2D(obj, frame, mmPerUnit, fixById.get(p.id));
           if (!geo.contours.length) continue;
           extracted.push({
             code: p.code,
@@ -1529,6 +1598,7 @@ export class Viewer {
         }
       }
     } else {
+      if (!stacked) ensureGroupFixes(report.groups.map((g) => g.index));
       for (const g of report.groups) pushGroup(g, stacked);
     }
 

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
-import { boxOf } from './model';
+import { boxOf, forEachMesh } from './model';
 import { alignMatrix, type PartFrame } from './parts';
 import type { TileLabel, TileOptions } from './types';
 
@@ -42,6 +42,92 @@ interface Cell {
 const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
+
+/** 摆正后的四种等价朝向（外接盒不变）：不动、绕上方向转 180°、绕长边翻面、绕宽边翻面 */
+const ORIENTATIONS = [
+  new THREE.Matrix4(),
+  new THREE.Matrix4().makeRotationY(Math.PI),
+  new THREE.Matrix4().makeRotationX(Math.PI),
+  new THREE.Matrix4().makeRotationZ(Math.PI),
+];
+
+/** 零件摆正后的顶点采样（外接盒中心在原点） */
+function alignedSamples(it: TileItem, max: number): Float64Array {
+  const align = alignMatrix(it.obj, it.frame);
+  const meshes: THREE.Mesh[] = [];
+  forEachMesh(it.obj, (m) => meshes.push(m));
+  let total = 0;
+  for (const m of meshes) total += m.geometry.getAttribute('position')?.count ?? 0;
+  const stride = Math.max(1, Math.ceil(total / max));
+  const out: number[] = [];
+  const v = new THREE.Vector3();
+  const mat = new THREE.Matrix4();
+  let k = 0;
+  for (const m of meshes) {
+    const pos = m.geometry.getAttribute('position');
+    if (!pos) continue;
+    m.updateWorldMatrix(true, false);
+    mat.multiplyMatrices(align, m.matrixWorld);
+    for (let i = 0; i < pos.count; i++, k++) {
+      if (k % stride) continue;
+      v.fromBufferAttribute(pos, i).applyMatrix4(mat);
+      out.push(v.x, v.y, v.z);
+    }
+  }
+  return Float64Array.from(out);
+}
+
+/** 候选点集（先做变换 R）到参考点集的平均最近距离 */
+function matchScore(ref: Float64Array, cand: Float64Array, r: THREE.Matrix4): number {
+  const e = r.elements;
+  let sum = 0;
+  const n = cand.length / 3;
+  for (let i = 0; i < cand.length; i += 3) {
+    const x0 = cand[i], y0 = cand[i + 1], z0 = cand[i + 2];
+    const x = e[0] * x0 + e[4] * y0 + e[8] * z0;
+    const y = e[1] * x0 + e[5] * y0 + e[9] * z0;
+    const z = e[2] * x0 + e[6] * y0 + e[10] * z0;
+    let best = Infinity;
+    for (let j = 0; j < ref.length; j += 3) {
+      const dx = ref[j] - x, dy = ref[j + 1] - y, dz = ref[j + 2] - z;
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < best) best = d;
+    }
+    sum += Math.sqrt(best);
+  }
+  return n ? sum / n : 0;
+}
+
+/**
+ * 同一种零件按第一件的朝向统一：每件在 4 种等价朝向里挑和第一件最吻合的。
+ * 优先不翻面（保持复杂面朝上），只有翻面明显更吻合时才翻。
+ */
+export function groupOrientationFixes(items: TileItem[]): Map<TileItem, THREE.Matrix4> {
+  const fixes = new Map<TileItem, THREE.Matrix4>();
+  const byGroup = new Map<number, TileItem[]>();
+  for (const it of items) {
+    const list = byGroup.get(it.group);
+    if (list) list.push(it);
+    else byGroup.set(it.group, [it]);
+  }
+  for (const list of byGroup.values()) {
+    if (list.length < 2) continue;
+    const ref = alignedSamples(list[0], 1500);
+    if (!ref.length) continue;
+    const diag = Math.hypot(...list[0].frame.size);
+    for (let k = 1; k < list.length; k++) {
+      const cand = alignedSamples(list[k], 160);
+      if (!cand.length) continue;
+      const scores = ORIENTATIONS.map((r) => matchScore(ref, cand, r));
+      let best = scores[0] <= scores[1] ? 0 : 1;
+      for (const i of [2, 3]) {
+        if (scores[i] < scores[best] - Math.max(diag * 1e-3, scores[best] * 0.2)) best = i;
+      }
+      if (best !== 0) fixes.set(list[k], ORIENTATIONS[best]);
+    }
+  }
+  return fixes;
+}
 
 export interface ProjectedTileAnchor {
   id: number;
@@ -139,6 +225,8 @@ export class TileController {
     const lift = Math.max(width, depth) * 0.12;
     const up = new THREE.Vector3(0, lift, 0);
     this.target.makeEmpty();
+    // 同一种零件统一朝向：都跟第一件对齐（否则转了 180° / 翻面的同种件叠起来参差不齐）
+    const fixes = groupOrientationFixes(sorted);
     for (const c of cells) {
       const cx = ox + c.x;
       const cz = oz + c.z;
@@ -147,7 +235,7 @@ export class TileController {
         const T = it.frame.size[2];
         const dest = new THREE.Vector3(cx, y + T / 2, cz);
         y += T * (options.stack ? 1.04 : 1);
-        this.addUnit(it, dest, up);
+        this.addUnit(it, dest, up, fixes.get(it));
       }
       this.target.expandByPoint(new THREE.Vector3(cx - c.w / 2, groundY, cz - c.d / 2));
       this.target.expandByPoint(new THREE.Vector3(cx + c.w / 2, y, cz + c.d / 2));
@@ -159,13 +247,15 @@ export class TileController {
     this.rebuildLabels();
   }
 
-  private addUnit(it: TileItem, dest: THREE.Vector3, up: THREE.Vector3): void {
+  private addUnit(it: TileItem, dest: THREE.Vector3, up: THREE.Vector3, fix?: THREE.Matrix4): void {
     const obj = it.obj;
     const parent = obj.parent;
     if (!parent) return;
     obj.updateWorldMatrix(true, false);
-    // 目标世界矩阵 = 平移到格子 × 摆正 × 当前世界矩阵；再换算回父节点的局部坐标
-    const world = new THREE.Matrix4().makeTranslation(dest.x, dest.y, dest.z).multiply(alignMatrix(obj, it.frame)).multiply(obj.matrixWorld);
+    // 目标世界矩阵 = 平移到格子 × 朝向修正 × 摆正 × 当前世界矩阵；再换算回父节点的局部坐标
+    const world = new THREE.Matrix4().makeTranslation(dest.x, dest.y, dest.z);
+    if (fix) world.multiply(fix);
+    world.multiply(alignMatrix(obj, it.frame)).multiply(obj.matrixWorld);
     const parentInv = parent.matrixWorld.clone().invert();
     const local = parentInv.clone().multiply(world);
     const pos1 = new THREE.Vector3();

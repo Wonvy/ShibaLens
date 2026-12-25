@@ -552,13 +552,15 @@ function pointCoveredByTris(x: number, y: number, tris: Tri2D[]): boolean {
 
 /**
  * 从单个 3D 零件提取 1:1 真实毫米二维轮廓（主面朝上，长沿 X，宽沿 Y，左下角归零）。
+ * 可传入 orientationFix（与平铺对齐一致的朝向修正矩阵），确保同种零件导出/复制方向完全一致。
  */
 export function extractPartContours2D(
   obj: THREE.Object3D,
   frame: PartFrame,
   mmPerUnit = 1,
+  orientationFix?: THREE.Matrix4,
 ): { length: number; width: number; thickness: number; contours: CadContour2D[] } {
-  const align = alignMatrix(obj, frame);
+  const align = orientationFix ? orientationFix.clone().multiply(alignMatrix(obj, frame)) : alignMatrix(obj, frame);
   const scale = mmPerUnit > 0 ? mmPerUnit : 1;
 
   const meshes: THREE.Mesh[] = [];

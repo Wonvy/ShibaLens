@@ -1323,6 +1323,60 @@ export async function saveBomPdfFromOptions(
   }
 }
 
+/** PDF 预览里直接调整视角（无动画，立即生效） */
+export function adjustPdfCamera(op: { rotate?: [number, number]; truck?: [number, number]; dolly?: number }): void {
+  viewer?.adjustCamera(op);
+}
+
+/** PDF 预览里切换到标准视图（无动画，立即生效） */
+export function setPdfStandardView(view: StandardView): void {
+  if (!viewer) return;
+  viewer.setView(view, false);
+  viewer.settleCamera();
+}
+
+/** PDF 预览里切换投影方式 */
+export function setPdfProjection(p: Projection): void {
+  if (!viewer) return;
+  setProjection(p);
+  viewer.settleCamera();
+}
+
+/** PDF 预览里让模型居中适应 */
+export function fitPdfView(): void {
+  if (!viewer) return;
+  viewer.fitAll(false);
+  viewer.settleCamera();
+}
+
+/** PDF 预览里切换单视图 / 四视图 */
+export function setPdfLayout(next: 'single' | 'quad'): void {
+  if (getState().layout === next) return;
+  setLayout(next);
+}
+
+/** PDF 预览里应用已保存的视角书签（无动画，立即生效） */
+export function applyPdfBookmark(bookmark: CameraBookmark): void {
+  if (!viewer) return;
+  viewer.setCameraState(bookmark.camera, false);
+  viewer.settleCamera();
+}
+
+/** 主视口 CSS 尺寸（用来把纸面上的拖动距离换算成视口像素） */
+export function getPdfViewportSize(): { width: number; height: number } {
+  return viewer?.getViewportSize() ?? { width: 1, height: 1 };
+}
+
+/** 调视角时的低清实时快照（拖动过程中先显示，松开后再生成精确矢量预览） */
+export async function captureLivePdfPreview(): Promise<{ blob: Blob; width: number; height: number } | null> {
+  if (!viewer || !getState().model) return null;
+  const blob = await viewer.captureImage({ scale: 0.75, background: '#ffffff', type: 'image/jpeg' });
+  const bmp = await createImageBitmap(blob);
+  const res = { blob, width: bmp.width, height: bmp.height };
+  bmp.close();
+  return res;
+}
+
 /** 读取当前视口标准视图方向（用于自动填入 PDF 图框的视图栏） */
 export function getCurrentViewKindForPdf(): StandardView | 'custom' {
   return viewer?.getCurrentViewKind() ?? 'iso';

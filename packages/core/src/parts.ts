@@ -59,7 +59,8 @@ const MAX_BOARD_MM = 50;
 /** 选外接盒方向时最多用多少个顶点（太多的话抽样；最后的尺寸仍按全部顶点算） */
 const FRAME_SAMPLE = 60_000;
 
-const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+const nextFrame = () =>
+  new Promise<void>((r) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => r()) : setTimeout(r, 0)));
 
 // ───────────────────────── 几何 ─────────────────────────
 
@@ -377,6 +378,21 @@ function orientedBox(soup: Soup): { axes: THREE.Vector3[]; min: number[]; max: n
   return { axes, min: ranges.map((r) => r[0]), max: ranges.map((r) => r[1]) };
 }
 
+/**
+ * 导出软件自动生成的「材质」名，其实只是对象显示颜色，不代表真实板材：
+ * 3ds Max 的 wire_xxxxxxxxx（每个对象随机线框色）、Material #12、默认材质等。
+ * 这些名字不参与相同零件的合并判断，也不在清单里显示。
+ */
+export function isAutoMaterialName(name: string): boolean {
+  const n = name.trim();
+  return (
+    !n ||
+    /^wire_\d{6,}$/i.test(n) ||
+    /^material(\s*#?\s*\d+)?$/i.test(n) ||
+    /^(default|defaultmaterial|default_material|none|null|initialshadinggroup|lambert\d*)$/i.test(n)
+  );
+}
+
 function materialNames(part: THREE.Object3D): string[] {
   const names = new Set<string>();
   forEachMesh(part, (m) => {
@@ -387,7 +403,7 @@ function materialNames(part: THREE.Object3D): string[] {
       return;
     }
     const orig = (m.userData.slOrig ?? m.material) as THREE.Material | THREE.Material[];
-    for (const mat of Array.isArray(orig) ? orig : [orig]) if (mat?.name) names.add(mat.name);
+    for (const mat of Array.isArray(orig) ? orig : [orig]) if (mat?.name && !isAutoMaterialName(mat.name)) names.add(mat.name);
   });
   return [...names];
 }
@@ -572,8 +588,8 @@ function buildReport(list: Analysis[], tol: number): PartsReport {
         (g) =>
           g.kind === a.kind &&
           g.materialKey === materialKey &&
-          g.size.every((s, i) => Math.abs(s - a.frame.size[i]) <= tol) &&
-          Math.abs(g.area - a.area) <= Math.max(g.area * 5e-4, tol * tol),
+          g.size.every((s, i) => Math.abs(s - a.frame.size[i]) <= Math.max(tol, s * 1e-3)) &&
+          Math.abs(g.area - a.area) <= Math.max(g.area * 1e-3, tol * tol),
       );
     }
     if (found) {

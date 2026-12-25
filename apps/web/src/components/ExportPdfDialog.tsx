@@ -1,11 +1,16 @@
 import {
   ArrowLeftRight,
+  Bookmark,
   ChevronLeft,
   ChevronRight,
   FileDown,
   FileText,
   Frame,
+  Grid2x2,
   Maximize2,
+  Move,
+  Rotate3d,
+  Scan,
   SlidersHorizontal,
   X,
   ZoomIn,
@@ -14,12 +19,20 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
 import type { LineArt, ProjectedTileAnchor, StandardView } from '@shibalens/core';
 import {
+  adjustPdfCamera,
+  applyPdfBookmark,
   buildBomPdfPages,
   captureBomOverviewForPdf,
+  captureLivePdfPreview,
   captureRasterForPdf,
   closeExportPdf,
   extractRawLineArtForPdf,
+  fitPdfView,
   getCurrentViewKindForPdf,
+  getPdfViewportSize,
+  setPdfLayout,
+  setPdfProjection,
+  setPdfStandardView,
   optimizeLineArtForPdf,
   saveBomPdfFromOptions,
   saveRasterImagePdf,
@@ -50,7 +63,7 @@ import { formatDimensionValue } from '../format';
 import type { MessageKey } from '../i18n';
 import { useStore, useT } from '../store';
 import { VIEW_LABEL } from './QuadViews';
-import { cls, IconButton, Segmented } from './ui';
+import { cls, IconButton, Menu, MenuItem, Segmented } from './ui';
 
 const VIEW_NAME_KEY: Record<StandardView | 'custom', MessageKey> = {
   front: 'studio.viewFront',
@@ -77,6 +90,7 @@ const MARGIN_PRESETS = [
 ] as const;
 
 const PT_TO_PX = 96 / 72;
+const STD_VIEWS: StandardView[] = ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'];
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8.0;
 
@@ -117,6 +131,8 @@ export function ExportPdfDialog() {
   const tile = useStore((s) => s.tile);
   const partsReport = useStore((s) => s.partsReport);
   const pdfPrefs = useStore((s) => s.pdfPrefs);
+  const bookmarksMap = useStore((s) => s.bookmarks);
+  const modelBookmarks = model ? (bookmarksMap[model.name] ?? []) : [];
 
   const open = mode !== null && !!model;
   const isBom = mode === 'bom';
@@ -188,6 +204,18 @@ export function ExportPdfDialog() {
   const [fitPending, setFitPending] = useState(true);
   const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
+  // ── 在预览里直接调视角：拖动时先显示低清快照，松开后重新生成精确预览
+  const [stageMode, setStageMode] = useState<'camera' | 'paper'>('camera');
+  const [camVersion, setCamVersion] = useState(0);
+  const [camAdjusting, setCamAdjusting] = useState(false);
+  const [liveShot, setLiveShot] = useState<{ url: string; width: number; height: number } | null>(null);
+  const liveBusyRef = useRef(false);
+  const livePendingRef = useRef(false);
+  const settleTimerRef = useRef(0);
+  const lastAutoViewRef = useRef('');
+  const cameraActive = !isBom && stageMode === 'camera';
+  const currentViewKind = useMemo(() => (open ? getCurrentViewKindForPdf() : 'iso'), [open, camVersion, layout]);
+
   const autoViewText = useMemo(() => {
     if (isBom) return t('bom.title');
     if (quad) return [...quadViews.map((v) => t(VIEW_LABEL[v])), t('quad.iso')].join(' · ');
@@ -195,7 +223,14 @@ export function ExportPdfDialog() {
     const base = t(VIEW_NAME_KEY[vk]);
     const proj = t(projection === 'orthographic' ? 'view.orthographic' : 'view.perspective');
     return `${base} · ${proj}`;
-  }, [isBom, quad, quadViews, projection, t, open]);
+  }, [isBom, quad, quadViews, projection, t, open, camVersion]);
+
+  // 视角变了：图框里的「视图」栏如果还是自动填的内容，就跟着更新
+  useEffect(() => {
+    if (!open) return;
+    setViewInfo((cur) => (cur === lastAutoViewRef.current || !cur.trim() ? autoViewText : cur));
+    lastAutoViewRef.current = autoViewText;
+  }, [autoViewText, open]);
 
   const autoSpecText = useMemo(() => {
     if (!stats || !model) return '';
@@ -244,7 +279,10 @@ export function ExportPdfDialog() {
     setProductName(model.name);
     setDate(todayIsoDate());
     setViewInfo(autoViewText);
+    lastAutoViewRef.current = autoViewText;
     setSpecDims(autoSpecText);
+    setStageMode(isBom ? 'paper' : 'camera');
+    setCamAdjusting(false);
     setBomPageIndex(0);
     setFitPending(true);
     setPan({ x: 0, y: 0 });
@@ -317,18 +355,78 @@ export function ExportPdfDialog() {
     return () => ro.disconnect();
   }, [open]);
 
-  // ── Esc 关闭
+  /** 立即刷新矢量/高清预览（供点击标准视图、投影、四视图、书签等离散操作 0ms 响应） */
+  const refreshPreviewNow = useCallback((waitLayoutFrames = false) => {
+    window.clearTimeout(settleTimerRef.current);
+    setCamAdjusting(false);
+    const trigger = () => {
+      setCamVersion((v) => v + 1);
+      setRawArt(null);
+      setRaster((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+    if (waitLayoutFrames) {
+      requestAnimationFrame(() => requestAnimationFrame(trigger));
+    } else {
+      trigger();
+    }
+  }, []);
+
+  /** 快速切换到指定标准视图（四视图模式下自动切回单视图，立即刷新预览） */
+  const switchStandardView = useCallback(
+    (v: StandardView) => {
+      const wasQuad = layout === 'quad';
+      if (wasQuad) setPdfLayout('single');
+      setPdfStandardView(v);
+      refreshPreviewNow(wasQuad);
+    },
+    [layout, refreshPreviewNow],
+  );
+
+  const togglePdfQuad = useCallback(() => {
+    if (!model || model.flat) return;
+    setPdfLayout(layout === 'quad' ? 'single' : 'quad');
+    refreshPreviewNow(true);
+  }, [model, layout, refreshPreviewNow]);
+
+  // ── 快捷键：Esc 关闭；视图 PDF 下支持 1~7 切标准视图、P 切投影、Q 切四视图、F 居中适应
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         closeExportPdf();
+        return;
+      }
+      if (isBom || !model || model.flat) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const idx = Number(e.key) - 1;
+      if (e.key >= '1' && e.key <= '7' && STD_VIEWS[idx]) {
+        e.preventDefault();
+        switchStandardView(STD_VIEWS[idx]);
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'p') {
+        e.preventDefault();
+        setPdfProjection(projection === 'perspective' ? 'orthographic' : 'perspective');
+        refreshPreviewNow();
+      } else if (k === 'q') {
+        e.preventDefault();
+        togglePdfQuad();
+      } else if (k === 'f') {
+        e.preventDefault();
+        fitPdfView();
+        refreshPreviewNow();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
+  }, [open, isBom, model, projection, switchStandardView, refreshPreviewNow, togglePdfQuad]);
 
   // ── 组合配置对象
   const pageSpec: PdfPageSpec = useMemo(
@@ -433,23 +531,106 @@ export function ExportPdfDialog() {
   }, [isBom, contentMode, optimizedArt, lineConfig, pageSpec, frameConfig, frameLabels]);
 
   // ── 栅格视图实时 SVG 预览（白纸 + 图片 + 1:1 矢量图框）
-  const rasterPreviewSvg = useMemo(() => {
-    if (isBom || contentMode !== 'raster' || !raster) return null;
-    const { pw, ph, marginPt } = resolvedPage;
-    const frameLayout = buildPdfFrameLayout(pw, ph, marginPt, frameConfig, frameLabels, '1 / 1');
-    const rect = frameLayout.contentRect;
-    const scale = Math.min(rect.w / Math.max(1, raster.width), rect.h / Math.max(1, raster.height));
-    const w = raster.width * scale;
-    const h = raster.height * scale;
-    const ox = rect.x + (rect.w - w) * 0.5;
-    const oy = rect.y + (rect.h - h) * 0.5;
-    const frameSvg = renderPdfFrameSvg(frameLayout);
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw.toFixed(2)} ${ph.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}">
+  const buildImageSheetSvg = useCallback(
+    (url: string, imgW: number, imgH: number) => {
+      const { pw, ph, marginPt } = resolvedPage;
+      const frameLayout = buildPdfFrameLayout(pw, ph, marginPt, frameConfig, frameLabels, '1 / 1');
+      const rect = frameLayout.contentRect;
+      const scale = Math.min(rect.w / Math.max(1, imgW), rect.h / Math.max(1, imgH));
+      const w = imgW * scale;
+      const h = imgH * scale;
+      const ox = rect.x + (rect.w - w) * 0.5;
+      const oy = rect.y + (rect.h - h) * 0.5;
+      const frameSvg = renderPdfFrameSvg(frameLayout);
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw.toFixed(2)} ${ph.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}">
   <rect x="0" y="0" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" fill="#ffffff"/>
-  <image href="${raster.url}" x="${ox.toFixed(2)}" y="${oy.toFixed(2)}" width="${w.toFixed(2)}" height="${h.toFixed(2)}" preserveAspectRatio="none"/>
+  <image href="${url}" x="${ox.toFixed(2)}" y="${oy.toFixed(2)}" width="${w.toFixed(2)}" height="${h.toFixed(2)}" preserveAspectRatio="none"/>
   ${frameSvg}
 </svg>`;
-  }, [isBom, contentMode, raster, resolvedPage, frameConfig, frameLabels]);
+    },
+    [resolvedPage, frameConfig, frameLabels],
+  );
+
+  const rasterPreviewSvg = useMemo(() => {
+    if (isBom || contentMode !== 'raster' || !raster) return null;
+    return buildImageSheetSvg(raster.url, raster.width, raster.height);
+  }, [isBom, contentMode, raster, buildImageSheetSvg]);
+
+  const liveSheetSvg = useMemo(() => {
+    if (isBom || !liveShot) return null;
+    return buildImageSheetSvg(liveShot.url, liveShot.width, liveShot.height);
+  }, [isBom, liveShot, buildImageSheetSvg]);
+
+  // ── 调视角：拍低清快照（节流，同一时间只有一张在生成）
+  const requestLiveShot = useCallback(() => {
+    if (liveBusyRef.current) {
+      livePendingRef.current = true;
+      return;
+    }
+    liveBusyRef.current = true;
+    void captureLivePdfPreview()
+      .then((res) => {
+        if (!res) return;
+        const url = URL.createObjectURL(res.blob);
+        setLiveShot((prev) => {
+          if (prev) URL.revokeObjectURL(prev.url);
+          return { url, width: res.width, height: res.height };
+        });
+      })
+      .finally(() => {
+        liveBusyRef.current = false;
+        if (livePendingRef.current) {
+          livePendingRef.current = false;
+          requestAnimationFrame(() => requestLiveShot());
+        }
+      });
+  }, []);
+
+  /** 相机变了：立刻显示快照，停手 320ms 后重新提取矢量线稿 / 高清图 */
+  const onCameraChanged = useCallback(() => {
+    setCamAdjusting(true);
+    requestLiveShot();
+    window.clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = window.setTimeout(() => {
+      setCamAdjusting(false);
+      setCamVersion((v) => v + 1);
+      setRawArt(null);
+      setRaster((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    }, 320);
+  }, [requestLiveShot]);
+
+  // 精确预览生成好以后去掉快照
+  useEffect(() => {
+    if (camAdjusting || loadingPreview || !liveShot) return;
+    const ready = contentMode === 'vector' ? !!rawArt : !!raster;
+    if (!ready) return;
+    setLiveShot((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  }, [camAdjusting, loadingPreview, liveShot, contentMode, rawArt, raster]);
+
+  // 关闭时清理
+  useEffect(() => {
+    if (open) return;
+    window.clearTimeout(settleTimerRef.current);
+    setLiveShot((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  }, [open]);
+
+  /** 纸面上 1 个屏幕像素对应多少个视口像素（平移模型时让模型跟手） */
+  const viewportPxPerScreenPx = useCallback(() => {
+    const vp = getPdfViewportSize();
+    const { pw, ph, marginPt } = resolvedPage;
+    const rect = buildPdfFrameLayout(pw, ph, marginPt, frameConfig, frameLabels, '1 / 1').contentRect;
+    const s = Math.min(rect.w / Math.max(1, vp.width), rect.h / Math.max(1, vp.height)) * PT_TO_PX * zoom;
+    return s > 1e-6 ? 1 / s : 1;
+  }, [resolvedPage, frameConfig, frameLabels, zoom]);
 
   // ── BOM 多页实时渲染（防抖 90ms，防竞态）
   const bomRenderSeq = useRef(0);
@@ -520,13 +701,51 @@ export function ExportPdfDialog() {
 
   const handleStageWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (cameraActive) {
+      adjustPdfCamera({ dolly: e.deltaY < 0 ? 1.12 : 1 / 1.12 });
+      onCameraChanged();
+      return;
+    }
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
     setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z * factor)));
   };
 
   const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button, input, .pdf-view-toolbar, .pdf-page-pills')) return;
+    if (cameraActive) {
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      e.preventDefault();
+      const panMode = e.button !== 0 || e.shiftKey || !!model?.flat;
+      const scale = viewportPxPerScreenPx();
+      let lastX = e.clientX;
+      let lastY = e.clientY;
+      setPanning(true);
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - lastX;
+        const dy = ev.clientY - lastY;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (!dx && !dy) return;
+        if (panMode) {
+          adjustPdfCamera({ truck: [-dx * scale, -dy * scale] });
+        } else {
+          const h = Math.max(200, stageSize.h);
+          adjustPdfCamera({ rotate: [(-2 * Math.PI * dx) / h, (-2 * Math.PI * dy) / h] });
+        }
+        onCameraChanged();
+      };
+      const onUp = () => {
+        setPanning(false);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+      return;
+    }
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
     setPanning(true);
     panDragRef.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
@@ -748,7 +967,7 @@ export function ExportPdfDialog() {
           <button
             type="button"
             className="btn primary sm"
-            disabled={exporting || loadingPreview || (!isBom && contentMode === 'vector' && !optimizedArt) || (!isBom && contentMode === 'raster' && !raster)}
+            disabled={exporting || loadingPreview || camAdjusting || (!isBom && contentMode === 'vector' && !optimizedArt) || (!isBom && contentMode === 'raster' && !raster)}
             onClick={() => void handleExport()}
           >
             <FileDown size={14} />
@@ -761,12 +980,18 @@ export function ExportPdfDialog() {
       <div className="pdf-studio-body">
         <div
           ref={stageRef}
-          className={cls('pdf-preview-stage', panning && 'is-panning')}
+          className={cls('pdf-preview-stage', panning && 'is-panning', cameraActive && 'is-camera')}
           onWheel={handleStageWheel}
           onPointerDown={handleStagePointerDown}
-          onDoubleClick={resetToFit}
+          onDoubleClick={(e) => {
+            if ((e.target as HTMLElement).closest('.pdf-view-toolbar')) return;
+            if (cameraActive) {
+              fitPdfView();
+              refreshPreviewNow();
+            } else resetToFit();
+          }}
         >
-          {loadingPreview ? (
+          {loadingPreview && !liveSheetSvg ? (
             <div className="pdf-stage-loading">
               <div className="spinner" />
               <span>{t('pdf.preparing')}</span>
@@ -781,12 +1006,128 @@ export function ExportPdfDialog() {
               <div className="pdf-paper-sheet" style={{ width: pageCssW, height: pageCssH }}>
                 {isBom ? (
                   <div ref={bomCanvasHostRef} className="pdf-bom-canvas-host" />
+                ) : liveSheetSvg ? (
+                  <div className="pdf-svg-host" dangerouslySetInnerHTML={{ __html: liveSheetSvg }} />
                 ) : contentMode === 'vector' && vectorPreview ? (
                   <div className="pdf-svg-host" dangerouslySetInnerHTML={{ __html: vectorPreview.svg }} />
                 ) : contentMode === 'raster' && rasterPreviewSvg ? (
                   <div className="pdf-svg-host" dangerouslySetInnerHTML={{ __html: rasterPreviewSvg }} />
                 ) : null}
               </div>
+            </div>
+          )}
+
+          {!isBom && (
+            <div className="pdf-view-toolbar" onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+              <Segmented<'camera' | 'paper'>
+                size="sm"
+                value={stageMode}
+                onChange={setStageMode}
+                options={[
+                  { value: 'camera', label: t('pdf.stageCamera'), icon: <Rotate3d size={13} />, text: t('pdf.stageCamera') },
+                  { value: 'paper', label: t('pdf.stagePaper'), icon: <Move size={13} />, text: t('pdf.stagePaper') },
+                ]}
+              />
+              {!model.flat && (
+                <>
+                  <span className="pdf-tb-divider" />
+                  {STD_VIEWS.map((v, i) => (
+                    <button
+                      key={v}
+                      type="button"
+                      className={cls('dim-mini-btn', !quad && currentViewKind === v && 'on')}
+                      title={`${t(`view.${v}` as MessageKey)} (${i + 1})`}
+                      onClick={() => switchStandardView(v)}
+                    >
+                      {t(`view.${v}` as MessageKey)}
+                    </button>
+                  ))}
+                  <span className="pdf-tb-divider" />
+                  <button
+                    type="button"
+                    className={cls('dim-mini-btn', quad && 'on')}
+                    title={t('toolbar.quad')}
+                    onClick={togglePdfQuad}
+                  >
+                    <Grid2x2 size={12} />
+                    <span>{t('shortcut.quad')}</span>
+                  </button>
+                  <span className="pdf-tb-divider" />
+                  <button
+                    type="button"
+                    className={cls('dim-mini-btn', projection === 'perspective' && 'on')}
+                    title={`${t('view.perspective')} (P)`}
+                    onClick={() => {
+                      setPdfProjection('perspective');
+                      refreshPreviewNow();
+                    }}
+                  >
+                    {t('view.perspective')}
+                  </button>
+                  <button
+                    type="button"
+                    className={cls('dim-mini-btn', projection === 'orthographic' && 'on')}
+                    title={`${t('view.orthographic')} (P)`}
+                    onClick={() => {
+                      setPdfProjection('orthographic');
+                      refreshPreviewNow();
+                    }}
+                  >
+                    {t('view.orthographic')}
+                  </button>
+                  {modelBookmarks.length > 0 && (
+                    <>
+                      <span className="pdf-tb-divider" />
+                      <Menu
+                        align="end"
+                        trigger={({ open: menuOpen, toggle }) => (
+                          <button type="button" className={cls('dim-mini-btn', menuOpen && 'on')} onClick={toggle} title={t('bookmark.title')}>
+                            <Bookmark size={12} />
+                            <span>{t('bookmark.title')}</span>
+                          </button>
+                        )}
+                      >
+                        {(closeMenu) =>
+                          modelBookmarks.map((bm) => (
+                            <MenuItem
+                              key={bm.id}
+                              icon={<Bookmark size={14} />}
+                              label={bm.name}
+                              onClick={() => {
+                                const wasQuad = layout === 'quad';
+                                if (wasQuad) setPdfLayout('single');
+                                applyPdfBookmark(bm);
+                                refreshPreviewNow(wasQuad);
+                                closeMenu();
+                              }}
+                            />
+                          ))
+                        }
+                      </Menu>
+                    </>
+                  )}
+                </>
+              )}
+              <span className="pdf-tb-divider" />
+              <button
+                type="button"
+                className="dim-mini-btn"
+                title={`${t('pdf.viewFit')} (F)`}
+                onClick={() => {
+                  fitPdfView();
+                  refreshPreviewNow();
+                }}
+              >
+                <Scan size={12} />
+                <span>{t('pdf.viewFit')}</span>
+              </button>
+            </div>
+          )}
+
+          {!isBom && (camAdjusting || (loadingPreview && liveSheetSvg)) && (
+            <div className="pdf-updating-badge">
+              <div className="spinner sm" />
+              <span>{t('pdf.updating')}</span>
             </div>
           )}
 
@@ -805,7 +1146,7 @@ export function ExportPdfDialog() {
             </div>
           )}
 
-          <div className="pdf-stage-hint">{t('pdf.stageHint')}</div>
+          <div className="pdf-stage-hint">{t(cameraActive ? (model.flat ? 'pdf.cameraHintFlat' : 'pdf.cameraHint') : 'pdf.stageHint')}</div>
         </div>
 
         {/* 右侧设置面板 */}

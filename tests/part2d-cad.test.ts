@@ -8,7 +8,8 @@ import {
   serializeShibaLensCadPayload,
   type ShibaLensCadPayload,
 } from '../packages/core/src/part2d';
-import { analyzeParts } from '../packages/core/src/parts';
+import { alignMatrix, analyzeParts } from '../packages/core/src/parts';
+import { groupOrientationFixes } from '../packages/core/src/tile';
 import { cadPayloadToDxf } from '../apps/web/src/export/dxf';
 import { parseDxfText } from '../packages/loaders/src/dxf/dxfParser';
 
@@ -44,6 +45,85 @@ function makeBoardWithHoles(): THREE.Mesh {
 }
 
 describe('part2d & ShibaCAD bridge', () => {
+  it('aligns identical asymmetric parts to the same orientation when tiling/stacking', async () => {
+    const lShape = new THREE.Shape();
+    lShape.moveTo(0, 0);
+    lShape.lineTo(300, 0);
+    lShape.lineTo(300, 60);
+    lShape.lineTo(80, 60);
+    lShape.lineTo(80, 140);
+    lShape.lineTo(0, 140);
+    lShape.closePath();
+    const geo = new THREE.ExtrudeGeometry(lShape, { depth: 15, bevelEnabled: false });
+    const mk = (ry: number, x: number) => {
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial());
+      m.userData.slPart = true;
+      m.rotation.set(-Math.PI / 2, 0, ry);
+      m.position.set(x, 0, 0);
+      return m;
+    };
+    const root = new THREE.Group();
+    const a = mk(0, 0);
+    const b = mk(Math.PI, 800);
+    root.add(a, b);
+    root.updateMatrixWorld(true);
+
+    const { report, frames } = await analyzeParts(root, { mmPerUnit: 1 });
+    expect(report.groups.length).toBe(1);
+    // 模拟真实模型里的情况：第二件的外接盒方向取反（长、宽轴都反向 = 摆正后转了 180°）
+    const fb = frames.get(b.id)!;
+    const flipped = { ...fb, axes: [fb.axes[0].clone().negate(), fb.axes[1].clone().negate(), fb.axes[2].clone()] as typeof fb.axes };
+    const items = [
+      { obj: a, group: 0, frame: frames.get(a.id)! },
+      { obj: b, group: 0, frame: flipped },
+    ];
+    const fixes = groupOrientationFixes(items);
+    expect(fixes.size).toBe(1);
+
+    // 摆正 + 修正后，两件的顶点集合应完全重合
+    const pts = (it: (typeof items)[number]) => {
+      const m = new THREE.Matrix4();
+      const fix = fixes.get(it);
+      if (fix) m.copy(fix);
+      m.multiply(alignMatrix(it.obj, it.frame)).multiply(it.obj.matrixWorld);
+      const pos = geo.getAttribute('position');
+      const v = new THREE.Vector3();
+      const out: string[] = [];
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(m);
+        out.push(`${Math.round(v.x * 10)},${Math.round(v.y * 10)},${Math.round(v.z * 10)}`);
+      }
+      return new Set(out);
+    };
+    const pa = pts(items[0]);
+    const pb = pts(items[1]);
+    expect([...pb].every((p) => pa.has(p))).toBe(true);
+
+    // 用同一个朝向修正提取 2D CAD 轮廓，两件输出的轮廓顶点集合也完全一致
+    const c0 = extractPartContours2D(items[0].obj, items[0].frame, 1, fixes.get(items[0]));
+    const c1 = extractPartContours2D(items[1].obj, items[1].frame, 1, fixes.get(items[1]));
+    const norm = (pts2: [number, number][]) =>
+      new Set(pts2.map(([x, y]) => `${Math.round(x * 10)},${Math.round(y * 10)}`));
+    expect(norm(c1.contours[0].points)).toEqual(norm(c0.contours[0].points));
+  });
+
+  it('merges identical parts regardless of rotation and 3ds Max auto wire_ colors', async () => {
+    const root = new THREE.Group();
+    const a = makeBoardWithHoles();
+    (a.material as THREE.Material).name = 'wire_085028177';
+    const b = makeBoardWithHoles();
+    b.material = new THREE.MeshStandardMaterial({ name: 'wire_028028177' });
+    b.rotation.set(0, 0, Math.PI / 2);
+    b.position.set(900, 0, 0);
+    b.updateMatrixWorld(true);
+    root.add(a, b);
+
+    const { report } = await analyzeParts(root, { mmPerUnit: 1 });
+    expect(report.groups.length).toBe(1);
+    expect(report.groups[0].ids.length).toBe(2);
+    expect(report.groups[0].materials).toEqual([]);
+  });
+
   it('extracts exact 1:1 outer contour, rectangular through-hole, and circular hole from a rotated 3D board', async () => {
     const root = new THREE.Group();
     const board = makeBoardWithHoles();
