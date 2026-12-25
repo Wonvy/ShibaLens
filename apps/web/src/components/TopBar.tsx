@@ -1,4 +1,4 @@
-import { Aperture, ArrowUp, Bookmark, BookmarkPlus, Camera, Check, Contrast, Copy, Crop, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, Film, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, RefreshCw, Rotate3d, RotateCw, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, X } from 'lucide-react';
+import { Aperture, ArrowUp, Bookmark, BookmarkPlus, Box, Camera, Check, Contrast, Copy, Crop, PanelsTopLeft, ClipboardCopy, FileDown, FileImage, FilePlus2, Film, FolderOpen, Grid2x2, ImageDown, Info, Languages, Layers, LayoutGrid, ListTree, Lock, Maximize, Minus, Monitor, Moon, Palette, Pencil, QrCode, Redo2, RefreshCw, Rotate3d, RotateCw, Ruler, Save, Scissors, Search, Settings, SlidersHorizontal, Sparkles, Square, Sun, Undo2, Unlock, Video, X } from 'lucide-react';
 import { useEffect, useState, type MouseEvent, type ReactNode, type WheelEvent } from 'react';
 import type { StandardView } from '@shibalens/core';
 import { getPlatform } from '@shibalens/platform';
@@ -16,6 +16,7 @@ import {
 } from '../cad/cadActions';
 import {
   applyBookmark,
+  applySceneCamera,
   closeModel,
   copyImage,
   copySvg,
@@ -397,6 +398,24 @@ export function TopBar() {
                 <MenuLabel>{t('view.upAxis')}</MenuLabel>
                 <MenuItem label={t('view.upY')} checked={model.upAxis === 'Y'} onClick={() => setUpAxis('Y')} />
                 <MenuItem label={t('view.upZ')} checked={model.upAxis === 'Z'} onClick={() => setUpAxis('Z')} />
+                {model.cameras && model.cameras.length > 0 && (
+                  <>
+                    <MenuSeparator />
+                    <MenuLabel>{t('view.sceneCameras')}</MenuLabel>
+                    {model.cameras.map((cam, idx) => (
+                      <MenuItem
+                        key={`${cam.name}-${idx}`}
+                        icon={<Video size={14} />}
+                        label={cam.name}
+                        hint={cam.projection === 'orthographic' ? '2D' : undefined}
+                        onClick={() => {
+                          applySceneCamera(cam);
+                          close();
+                        }}
+                      />
+                    ))}
+                  </>
+                )}
                 <MenuSeparator />
                 <MenuLabel>{t('bookmark.title')}</MenuLabel>
                 {modelBookmarks.map((bm) => (
@@ -906,6 +925,9 @@ function ExportMenu() {
           <MenuSeparator />
           {!drawing && (
             <>
+              <MenuItem icon={<Box size={16} />} label={t('export3d.menu')} onClick={run(close, () => setState({ export3dOpen: true }))} />
+              <div className="menu-note">{t('export3d.menuHint')}</div>
+              <MenuSeparator />
               <MenuItem
                 icon={<ClipboardCopy size={16} />}
                 label={selection !== null ? t('export.copyCadSelected') : t('export.copyCadAll')}

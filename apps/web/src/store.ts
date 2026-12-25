@@ -9,6 +9,7 @@ import {
   DEFAULT_ILLUSTRATION,
   DEFAULT_RENDER_SETTINGS,
   IDLE_ASSEMBLY_STATE,
+  IDLE_MODEL_ANIMATION_STATE,
   type AssemblyInsertMode,
   type AssemblyRotationAxis,
   type AssemblyState,
@@ -21,6 +22,7 @@ import {
   type DisplayMode,
   type DrawingBackground,
   type IllustrationSettings,
+  type ModelAnimationState,
   type StandardView,
   type ExplodeMode,
   type MaterialDef,
@@ -286,7 +288,7 @@ export interface AppState {
   /** 平铺时显示编号和尺寸标注 */
   tileLabels: boolean;
 
-  // 装配动画
+  // 装配动画 & 模型自带动画
   assemblySettings: AssemblyUiSettings;
   assemblyPresets: Record<string, SavedAssemblyPreset>;
   assemblySteps: AssemblyStepItem[];
@@ -294,6 +296,14 @@ export interface AppState {
   assemblyAnchor: ScreenAnchor | null;
   /** 正在导出动画（0..1） */
   assemblyExporting: number | null;
+  /** 模型自带动画状态（glTF / FBX / Collada） */
+  modelAnim: ModelAnimationState;
+  /** 动画标签页当前视图：模型自带动画 / 装配动画 */
+  animSubTab: 'model' | 'assembly';
+  /** glTF KHR_materials_variants 当前材质变体下标（null = 默认） */
+  materialVariant: number | null;
+  /** 点云点大小（像素） */
+  pointSize: number;
 
   // 测量
   measureTool: MeasureTool;
@@ -344,6 +354,7 @@ export interface AppState {
   settingsTab: SettingsTab;
   shareOpen: boolean;
   exportPageOpen: boolean;
+  export3dOpen: boolean;
   exportStudioOpen: boolean;
   /** PDF 预览导出工作室模式：null = 关闭，'view' = 视图/线稿 PDF，'bom' = 零件清单 PDF */
   exportPdfMode: null | 'view' | 'bom';
@@ -517,6 +528,10 @@ export const useStore = create<AppState>()(() => ({
   assemblyState: { ...IDLE_ASSEMBLY_STATE },
   assemblyAnchor: null,
   assemblyExporting: null,
+  modelAnim: { ...IDLE_MODEL_ANIMATION_STATE },
+  animSubTab: 'assembly',
+  materialVariant: null,
+  pointSize: 2.5,
 
   measureTool: 'distance',
   measurements: [],
@@ -553,6 +568,7 @@ export const useStore = create<AppState>()(() => ({
   settingsTab: 'general',
   shareOpen: false,
   exportPageOpen: false,
+  export3dOpen: false,
   exportStudioOpen: false,
   exportPdfMode: null,
   pdfPrefs: { ...DEFAULT_PDF_PREFS, ...readJson<Partial<PdfExportPrefs>>(KEYS.pdfPrefs, {}) },

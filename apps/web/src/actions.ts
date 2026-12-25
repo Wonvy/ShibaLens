@@ -2,14 +2,14 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, optimizeLineArt, serializeShibaLensCadPayload, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type ProjectedTileAnchor, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, IDLE_MODEL_ANIMATION_STATE, optimizeLineArt, serializeShibaLensCadPayload, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type Export3dOptions, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type ProjectedTileAnchor, type SceneCamera, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPagesToPdf, renderBomPages, type BomPdfOptions, type RenderedBomPages } from './export/bom';
 import { cadPayloadToDxf, lineArtToDxf } from './export/dxf';
-import { imageToPdf, lineArtToPdf, type ImagePdfOptions, type LineArtPdfOptions, type PdfPageMode } from './export/pdf';
-import type { PdfExportPrefs, PdfLineConfig } from './export/pdfTemplate';
+import { imageToPdf, lineArtToPdf, type ImagePdfOptions, type LineArtPdfOptions, type PdfPageMode, type PdfPartLabelItem } from './export/pdf';
+import type { BomOverviewLabelMode, PdfExportPrefs, PdfLineConfig } from './export/pdfTemplate';
 import {
   canvasToBlob,
   composeExportSheetCanvas,
@@ -218,6 +218,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         clip: { ...DEFAULT_CLIP },
         drawingSearchOpen: false,
         leftTab: !info || info.flat ? 'tree' : st.leftTab,
+        animSubTab: info?.animations?.length ? 'model' : 'assembly',
         dimensionsVisible: keepDimVisible,
         dimensionAuto: freshAuto,
         dimensionTool: null,
@@ -225,6 +226,7 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         dimensionSelected: null,
         dimensions: v.getDimensions(),
         exportStudioOpen: info ? st.exportStudioOpen : false,
+        export3dOpen: info ? st.export3dOpen : false,
         exportPdfMode: info ? st.exportPdfMode : null,
         panels:
           st.panels.parts || st.panels.clip || (!info && st.panels.dimension)
@@ -233,6 +235,8 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
       }));
       initAssemblyForModel(info);
       updateFormatter();
+      // 点云模型默认切到着色背景（避免白纸模式看不清浅色扫描点）
+      if (info?.pointCloud && getState().displayMode === 'illustration') setDisplayMode('shaded');
       // 平面图纸默认正交俯视
       if (info?.flat && getState().projection !== 'orthographic') setProjection('orthographic');
       // 图纸默认用快速测量；三维模型没有快速测量
@@ -266,6 +270,8 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
           : null;
       setState({ assemblyState: state, assemblyAnchor: anchor });
     }),
+    v.events.on('modelAnimation', (state) => setState({ modelAnim: state })),
+    v.events.on('materialVariant', (idx) => setState({ materialVariant: idx })),
     v.events.on('camera', () => syncAssemblyAnchor()),
     // 改了材质，相同零件的分组可能变了：重新取清单，已经平铺的话按新清单重新摆
     v.events.on('parts', () => {
@@ -314,6 +320,7 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
     const result = await load({
       signal: controller.signal,
       quality: getState().quality,
+      renderer: viewer?.getRenderer(),
       onProgress: (p) => {
         if (p.stage !== lastStage) {
           lastStage = p.stage;
@@ -324,7 +331,23 @@ async function runLoad(fileName: string, load: (opts: LoadOptions) => Promise<Lo
     });
     if (controller.signal.aborted || !viewer) return;
     if (getState().cadEditMode) await exitCadEditMode(false);
-    viewer.setModel(result.root, { name: result.name, format: result.formatLabel, unit: result.unit, upAxis: result.upAxis, solid: result.solid, drawing: result.drawing });
+    viewer.setModel(
+      result.root,
+      {
+        name: result.name,
+        format: result.formatLabel,
+        unit: result.unit,
+        upAxis: result.upAxis,
+        solid: result.solid,
+        drawing: result.drawing,
+        pointCloud: result.pointCloud,
+      },
+      {
+        animations: result.animations,
+        cameras: result.cameras,
+        materialVariants: result.materialVariants,
+      },
+    );
     const elapsedMs = Math.round(performance.now() - started);
     const seconds = (elapsedMs / 1000).toFixed(1);
     loadLog.info(`Loaded: ${result.name}`, {
@@ -432,7 +455,17 @@ export function closeModel(): void {
   cancelAssemblyExport();
   if (getState().cadEditMode) void exitCadEditMode(false);
   viewer?.clearModel();
-  setState({ stats: null, explode: 0, drawingSearchOpen: false, leftTab: 'tree', assemblySteps: [], assemblyAnchor: null });
+  setState({
+    stats: null,
+    explode: 0,
+    drawingSearchOpen: false,
+    leftTab: 'tree',
+    assemblySteps: [],
+    assemblyAnchor: null,
+    modelAnim: { ...IDLE_MODEL_ANIMATION_STATE },
+    materialVariant: null,
+    export3dOpen: false,
+  });
   document.title = 'ShibaLens';
 }
 
@@ -1192,11 +1225,32 @@ export async function printExportSheet(req: ExportSheetRequest): Promise<void> {
   }
 }
 
-/** 打开 PDF 实时预览与配置工作室（支持视图/线稿 PDF 与零件清单 PDF） */
+/** 打开 PDF 实时预览与配置工作室（支持视图/线稿 PDF 与零件清单 PDF，可在窗口内随时切换） */
 export function openExportPdf(mode: 'view' | 'bom'): void {
-  if (!viewer || !getState().model) return;
-  if (mode === 'bom' && !getState().partsReport) return;
+  const s = getState();
+  if (!viewer || !s.model) return;
+  if (mode === 'bom' && s.model.flat) return;
   setState({ exportPdfMode: mode });
+  if (mode === 'bom' && !s.partsReport) {
+    void ensurePartsReportForPdf();
+  }
+}
+
+/** 在 PDF 预览窗口内切换到零件清单时按需分析零件（无需先退出去点左侧零件清单） */
+export async function ensurePartsReportForPdf(): Promise<PartsReport | null> {
+  const s = getState();
+  if (!viewer || !s.model || s.model.flat) return null;
+  if (s.partsReport) return s.partsReport;
+  setState({ partsAnalyzing: 0 });
+  try {
+    const report = await viewer.getPartsReport((ratio) => setState({ partsAnalyzing: ratio }));
+    setState({ partsReport: report, partsAnalyzing: null });
+    return report;
+  } catch (err) {
+    setState({ partsAnalyzing: null });
+    toast('error', 'parts.failed', { detail: errorDetail(err) });
+    return null;
+  }
 }
 
 export function closeExportPdf(): void {
@@ -1212,10 +1266,34 @@ export function exportPdf(): void {
   openExportPdf('view');
 }
 
-/** 提取原始三维矢量线稿（一次性提取并包含相切边，后续预览调线宽/去重/换纸张零延迟） */
-export function extractRawLineArtForPdf(): LineArt | null {
+/** 提取原始三维矢量线稿（传入目标纸张内容区宽高比，彻底消除视口比例不一致导致的画面裁切） */
+export function extractRawLineArtForPdf(aspect?: number): LineArt | null {
   if (!viewer || !getState().model) return null;
-  return viewer.exportLineArt({ tangentEdges: true });
+  return viewer.exportLineArt({ tangentEdges: true, aspect });
+}
+
+/** 生成平铺视图下叠加在 PDF 矢量/图像页上的零件标注（编号 / 名称 / 尺寸 / 数量） */
+export function getViewPartLabelsForPdf(labelMode: BomOverviewLabelMode, aspect?: number): PdfPartLabelItem[] {
+  const s = getState();
+  if (labelMode === 'none' || !viewer || !s.model || s.model.flat || s.tile <= 0.5 || !s.partsReport) return [];
+  const anchors = viewer.getTileOverviewAnchors(aspect);
+  if (!anchors.length) return [];
+  const t = getT();
+  const report = s.partsReport;
+  const partById = new Map(report.parts.map((p) => [p.id, p]));
+  const items: PdfPartLabelItem[] = [];
+  for (const a of anchors) {
+    const g = report.groups[a.group];
+    if (!g) continue;
+    const part = partById.get(a.id);
+    const code = a.stacked ? g.code : (part?.code ?? g.code);
+    const rawName = a.stacked ? groupLabel(g, t) : (part?.name || groupLabel(g, t));
+    const countSuffix = a.stacked && g.ids.length > 1 ? ` ×${g.ids.length}` : '';
+    const title = labelMode === 'code' ? `${code}${countSuffix}` : `${code} ${rawName}${countSuffix}`;
+    const detail = labelMode === 'codeNameSize' ? formatSize(g.size, s.model.unit, s.lang) : undefined;
+    items.push({ x: a.x, y: a.y, title, detail });
+  }
+  return items;
 }
 
 /** 按 PDF 预览设置优化线稿：精准模式零误吞，统一线宽模式自动拼接轮廓与折边为连续路径 */
@@ -1238,10 +1316,10 @@ export function optimizeLineArtForPdf(raw: LineArt, lineCfg: PdfLineConfig): Lin
   });
 }
 
-/** 截取当前视口白底高清图，供栅格 PDF 预览与导出 */
-export async function captureRasterForPdf(): Promise<{ blob: Blob; width: number; height: number } | null> {
+/** 截取当前视口白底高清图，供栅格 PDF 预览与导出（传入目标纸张宽高比防止裁切） */
+export async function captureRasterForPdf(aspect?: number): Promise<{ blob: Blob; width: number; height: number } | null> {
   if (!viewer || !getState().model) return null;
-  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
+  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg', aspect });
   const bmp = await createImageBitmap(blob);
   const width = bmp.width;
   const height = bmp.height;
@@ -1250,11 +1328,11 @@ export async function captureRasterForPdf(): Promise<{ blob: Blob; width: number
 }
 
 /** 截取零件平铺总览图及每个零件/分组的屏幕锚点，供 BOM PDF 叠加可选零件名称与编号 */
-export async function captureBomOverviewForPdf(): Promise<{ blob: Blob | null; anchors: ProjectedTileAnchor[] }> {
+export async function captureBomOverviewForPdf(aspect?: number): Promise<{ blob: Blob | null; anchors: ProjectedTileAnchor[] }> {
   if (!viewer || !getState().model) return { blob: null, anchors: [] };
   if (getState().tile <= 0.5) return { blob: null, anchors: [] };
-  const anchors = viewer.getTileOverviewAnchors();
-  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg' });
+  const anchors = viewer.getTileOverviewAnchors(aspect);
+  const blob = await viewer.captureImage({ scale: 2, background: '#ffffff', type: 'image/jpeg', aspect });
   return { blob, anchors };
 }
 
@@ -1328,10 +1406,10 @@ export function adjustPdfCamera(op: { rotate?: [number, number]; truck?: [number
   viewer?.adjustCamera(op);
 }
 
-/** PDF 预览里切换到标准视图（无动画，立即生效） */
-export function setPdfStandardView(view: StandardView): void {
+/** PDF 预览里切换到标准视图（无动画，立即按纸张比例居中适应，零裁切） */
+export function setPdfStandardView(view: StandardView, aspect?: number): void {
   if (!viewer) return;
-  viewer.setView(view, false);
+  viewer.setView(view, false, aspect);
   viewer.settleCamera();
 }
 
@@ -1342,10 +1420,10 @@ export function setPdfProjection(p: Projection): void {
   viewer.settleCamera();
 }
 
-/** PDF 预览里让模型居中适应 */
-export function fitPdfView(): void {
+/** PDF 预览里让模型按纸张比例精确居中适应 */
+export function fitPdfView(aspect?: number): void {
   if (!viewer) return;
-  viewer.fitAll(false);
+  viewer.fitForAspect(aspect, false);
   viewer.settleCamera();
 }
 
@@ -1368,9 +1446,9 @@ export function getPdfViewportSize(): { width: number; height: number } {
 }
 
 /** 调视角时的低清实时快照（拖动过程中先显示，松开后再生成精确矢量预览） */
-export async function captureLivePdfPreview(): Promise<{ blob: Blob; width: number; height: number } | null> {
+export async function captureLivePdfPreview(aspect?: number): Promise<{ blob: Blob; width: number; height: number } | null> {
   if (!viewer || !getState().model) return null;
-  const blob = await viewer.captureImage({ scale: 0.75, background: '#ffffff', type: 'image/jpeg' });
+  const blob = await viewer.captureImage({ scale: 0.75, background: '#ffffff', type: 'image/jpeg', aspect });
   const bmp = await createImageBitmap(blob);
   const res = { blob, width: bmp.width, height: bmp.height };
   bmp.close();
@@ -3051,5 +3129,69 @@ export async function exportAssemblyAnimation(): Promise<void> {
       assemblyExportAbort = null;
       setState({ assemblyExporting: null });
     }
+  }
+}
+
+// ───────────────────────── 模型自带动画 / 场景视角 / 变体 / 点云 / 3D 转换导出 ─────────────────────────
+
+export function applySceneCamera(cam: SceneCamera): void {
+  viewer?.applySceneCamera(cam, true);
+}
+
+export function setMaterialVariant(index: number | null): void {
+  viewer?.setMaterialVariant(index);
+}
+
+export function setPointSize(size: number): void {
+  viewer?.setPointSize(size);
+  setState({ pointSize: viewer?.getPointSize() ?? size });
+}
+
+export function selectModelAnimation(index: number, autoPlay = false): void {
+  viewer?.selectModelAnimation(index, autoPlay);
+}
+
+export function playModelAnimation(): void {
+  viewer?.playModelAnimation();
+}
+
+export function pauseModelAnimation(): void {
+  viewer?.pauseModelAnimation();
+}
+
+export function stopModelAnimation(): void {
+  viewer?.stopModelAnimation();
+}
+
+export function toggleModelAnimationPlay(): void {
+  if (getState().modelAnim.playing) viewer?.pauseModelAnimation();
+  else viewer?.playModelAnimation();
+}
+
+export function seekModelAnimation(value: number, normalized = true): void {
+  viewer?.seekModelAnimation(value, normalized);
+}
+
+export function setModelAnimationLoop(loop: boolean): void {
+  viewer?.setModelAnimationLoop(loop);
+}
+
+export function setModelAnimationSpeed(speed: number): void {
+  viewer?.setModelAnimationSpeed(speed);
+}
+
+export async function export3dModel(options: Export3dOptions): Promise<boolean> {
+  if (!viewer || !getState().model) return false;
+  try {
+    const res = await viewer.export3d(options);
+    const suffix = options.scope === 'selected' ? '-selected' : '';
+    const fileName = `${exportName()}${suffix}.${res.ext}`;
+    await getPlatform().saveFile(fileName, res.blob);
+    toast('success', 'export.saved', { name: fileName });
+    return true;
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+    console.error(err);
+    return false;
   }
 }

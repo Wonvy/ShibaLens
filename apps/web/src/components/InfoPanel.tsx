@@ -1,11 +1,11 @@
 import { Crosshair, EyeOff, Focus, X } from 'lucide-react';
 import { useMemo, type ReactNode } from 'react';
-import { focusObject, getViewer, hideSelected, isolate, select } from '../actions';
+import { focusObject, getViewer, hideSelected, isolate, select, setPointSize } from '../actions';
 import { formatArea, formatSize, formatVolume } from '../format';
 import type { TFunction } from '../i18n';
 import { useStore, useT } from '../store';
 import { nodeLabel } from './ModelTree';
-import { IconButton } from './ui';
+import { IconButton, SliderField } from './ui';
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -30,6 +30,7 @@ export function InfoContent() {
   const stats = useStore((s) => s.stats);
   const selection = useStore((s) => s.selection);
   const materialVersion = useStore((s) => s.materialVersion);
+  const pointSize = useStore((s) => s.pointSize);
   const nf = useMemo(() => new Intl.NumberFormat(lang), [lang]);
 
   const info = useMemo(
@@ -66,6 +67,7 @@ export function InfoContent() {
               {info.kind === 'assembly' && <Field label={t('info.parts')}>{nf.format(info.parts)}</Field>}
               {info.triangles > 0 && <Field label={t('info.triangles')}>{nf.format(info.triangles)}</Field>}
               {info.segments > 0 && <Field label={t('info.segments')}>{nf.format(info.segments)}</Field>}
+              {info.points > 0 && <Field label={t('info.points')}>{nf.format(info.points)}</Field>}
               <Field label={t('info.size')}>{formatSize(info.size, model.unit, lang)}</Field>
               {info.area !== undefined && <Field label={t('info.area')}>{formatArea(info.area, model.unit, lang)}</Field>}
               {info.volume !== undefined && <Field label={t('info.volume')}>{formatVolume(info.volume, model.unit, lang)}</Field>}
@@ -99,12 +101,26 @@ export function InfoContent() {
                 <Field label={model.flat ? t('tree.layers') : t('info.parts')}>{nf.format(stats.parts)}</Field>
                 {stats.triangles > 0 && <Field label={t('info.triangles')}>{nf.format(stats.triangles)}</Field>}
                 {stats.segments > 0 && <Field label={t('info.segments')}>{nf.format(stats.segments)}</Field>}
+                {stats.points > 0 && <Field label={t('info.points')}>{nf.format(stats.points)}</Field>}
                 <Field label={t('info.size')}>{formatSize(stats.size, model.unit, lang)}</Field>
               </>
             )}
             <Field label={t('info.unit')}>{t(`unit.${model.unit}`)}</Field>
             <Field label={t('view.upAxis')}>{model.upAxis === 'Z' ? t('view.upZ') : t('view.upY')}</Field>
           </dl>
+          {stats && stats.points > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <SliderField
+                label={t('info.pointSize')}
+                value={pointSize}
+                min={1}
+                max={12}
+                step={0.5}
+                format={(v) => `${v.toFixed(1)}px`}
+                onChange={setPointSize}
+              />
+            </div>
+          )}
         </section>
       </div>
   );

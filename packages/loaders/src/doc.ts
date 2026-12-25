@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { DrawingData } from './dxf/ir';
 import { TextAtlasBuilder } from './textAtlas';
-import type { LengthUnit } from './types';
+import type { LengthUnit, SceneCamera, UpAxis } from './types';
 
 /**
  * Worker 和主线程之间传递的中间格式（只含普通对象和 TypedArray，可零拷贝转移）。
@@ -18,6 +18,8 @@ export interface DocMaterial {
   texture?: number;
   /** 使用网格的顶点颜色（DXF 的三维面、实心填充等） */
   vertexColors?: boolean;
+  roughness?: number;
+  metalness?: number;
 }
 
 export interface DocTexture {
@@ -46,7 +48,7 @@ export interface DocMesh {
   sharpEdges?: Float32Array;
 }
 
-/** 线段集合（每两个点一段），用于 DXF / DWG 图纸 */
+/** 线段集合（每两个点一段），用于 DXF / DWG 图纸或 3D 曲线 */
 export interface DocLines {
   positions: Float32Array;
   /** 顶点颜色，sRGB 0..1；为空时使用跟随主题的颜色 */
@@ -55,6 +57,17 @@ export interface DocLines {
   auto?: boolean;
   /** 标记是否为 HATCH 剖面填充线（不参与快速测量） */
   hatch?: boolean;
+}
+
+/** 点云集合（PCD / XYZ / 纯点云 PLY / Rhino PointCloud） */
+export interface DocPoints {
+  positions: Float32Array;
+  /** 顶点颜色，sRGB 0..1 */
+  colors?: Float32Array;
+  /** 无顶点颜色时的默认 sRGB 颜色 */
+  color?: [number, number, number];
+  /** 点像素尺寸（默认 2.5） */
+  size?: number;
 }
 
 export interface DocText {
@@ -87,6 +100,7 @@ export interface DocNode {
   matrix?: number[];
   meshes: number[];
   lines?: number[];
+  points?: number[];
   texts?: number[];
   children: DocNode[];
   part?: boolean;
@@ -103,6 +117,7 @@ export interface DocLayout {
   materials: DocMaterial[];
   textures: DocTexture[];
   lines?: DocLines[];
+  points?: DocPoints[];
   texts?: DocText[];
   circles?: DocCircle[];
   originOffset?: [number, number, number];
@@ -114,6 +129,7 @@ export interface ModelDoc {
   materials: DocMaterial[];
   textures: DocTexture[];
   lines?: DocLines[];
+  points?: DocPoints[];
   texts?: DocText[];
   circles?: DocCircle[];
   /** 大坐标中心化偏移量（加回后等于原始 CAD 坐标） */
@@ -123,6 +139,12 @@ export interface ModelDoc {
   layouts?: DocLayout[];
   /** 文件里声明的单位（覆盖格式默认值） */
   unit?: LengthUnit;
+  /** 文件里声明的上方向（覆盖格式默认值） */
+  upAxis?: UpAxis;
+  /** 预设相机 / 场景页 */
+  cameras?: SceneCamera[];
+  /** 是否以点云为主 */
+  pointCloud?: boolean;
   /** 原始图纸中间表示（供编辑模式无损读写） */
   drawingData?: DrawingData;
   warnings: { key: string; params?: Record<string, string | number> }[];
@@ -177,6 +199,28 @@ function buildLines(l: DocLines): THREE.LineSegments {
   return lines;
 }
 
+function buildPoints(p: DocPoints): THREE.Points {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(p.positions, 3));
+  if (p.colors && p.colors.length === p.positions.length) {
+    g.setAttribute('color', new THREE.BufferAttribute(srgbToLinearArray(p.colors), 3));
+    g.userData.slSrgbColors = p.colors;
+  }
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  const hasColors = !!p.colors && p.colors.length === p.positions.length;
+  const col = p.color
+    ? new THREE.Color().setRGB(p.color[0], p.color[1], p.color[2], THREE.SRGBColorSpace)
+    : new THREE.Color(hasColors ? 0xffffff : 0x8ea4c8);
+  const material = new THREE.PointsMaterial({
+    color: col,
+    vertexColors: hasColors,
+    size: p.size ?? 2.5,
+    sizeAttenuation: false,
+  });
+  return new THREE.Points(g, material);
+}
+
 async function buildSingleDoc(doc: Omit<ModelDoc, 'warnings' | 'layouts' | 'activeLayout'>, atlas: TextAtlasBuilder): Promise<THREE.Object3D> {
   const textures = await Promise.all(doc.textures.map(buildTexture));
 
@@ -191,8 +235,8 @@ async function buildSingleDoc(doc: Omit<ModelDoc, 'warnings' | 'layouts' | 'acti
       transparent: m.opacity < 0.999,
       depthWrite: m.opacity >= 0.6,
       side: m.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
-      roughness: 0.55,
-      metalness: 0.05,
+      roughness: m.roughness ?? 0.55,
+      metalness: m.metalness ?? 0.05,
     });
     return mat;
   });
@@ -235,12 +279,21 @@ async function buildSingleDoc(doc: Omit<ModelDoc, 'warnings' | 'layouts' | 'acti
 
   const build = (n: DocNode): THREE.Object3D => {
     const lineIdx = n.lines ?? [];
+    const pointIdx = n.points ?? [];
     const textIdx = n.texts ?? [];
     // 只有一个网格的叶子节点直接用网格对象，少一层
-    if (n.meshes.length === 1 && n.children.length === 0 && !lineIdx.length && !textIdx.length) {
+    if (n.meshes.length === 1 && n.children.length === 0 && !lineIdx.length && !pointIdx.length && !textIdx.length) {
       const mesh = makeMesh(n.meshes[0]);
       applyNode(mesh, n);
       return mesh;
+    }
+    if (pointIdx.length === 1 && n.meshes.length === 0 && n.children.length === 0 && !lineIdx.length && !textIdx.length) {
+      const p = doc.points?.[pointIdx[0]];
+      if (p) {
+        const pts = buildPoints(p);
+        applyNode(pts, n);
+        return pts;
+      }
     }
     const group = new THREE.Group();
     applyNode(group, n);
@@ -248,6 +301,10 @@ async function buildSingleDoc(doc: Omit<ModelDoc, 'warnings' | 'layouts' | 'acti
     for (const li of lineIdx) {
       const l = doc.lines?.[li];
       if (l) group.add(buildLines(l));
+    }
+    for (const pi of pointIdx) {
+      const p = doc.points?.[pi];
+      if (p) group.add(buildPoints(p));
     }
     if (textIdx.length && doc.texts?.length && textBudget > 0) {
       const slice = textIdx.slice(0, textBudget);

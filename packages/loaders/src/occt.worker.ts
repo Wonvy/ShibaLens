@@ -154,7 +154,32 @@ function findBrepEdges(positions: Float32Array, indices: Uint32Array, normals: F
   };
 }
 
-function convert(res: OcctResult, fileName: string): ModelDoc {
+/** 从 STEP HEADER 段提取作者、单位、来源软件等元数据，写入根节点属性 */
+function extractStepHeaderProps(data: Uint8Array): Record<string, string> {
+  const props: Record<string, string> = {};
+  try {
+    const head = new TextDecoder('utf-8', { fatal: false }).decode(data.subarray(0, Math.min(data.length, 8192)));
+    const fileNameMatch = /FILE_NAME\s*\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*\(([^)]*)\)\s*,\s*\(([^)]*)\)\s*,\s*'([^']*)'\s*,\s*'([^']*)'/i.exec(head);
+    if (fileNameMatch) {
+      const stripQ = (s: string) => s.replace(/'/g, '').trim();
+      const author = stripQ(fileNameMatch[3]);
+      const org = stripQ(fileNameMatch[4]);
+      const origSystem = fileNameMatch[6].trim();
+      const timestamp = fileNameMatch[2].trim();
+      if (origSystem) props['Originating System'] = origSystem;
+      if (author) props['Author'] = author;
+      if (org) props['Organization'] = org;
+      if (timestamp) props['Timestamp'] = timestamp;
+    }
+    const schemaMatch = /FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'/i.exec(head);
+    if (schemaMatch?.[1]) props['Schema'] = schemaMatch[1].trim();
+  } catch {
+    /* 非标准头忽略 */
+  }
+  return props;
+}
+
+function convert(res: OcctResult, fileName: string, headerProps?: Record<string, string>): ModelDoc {
   const materials: DocMaterial[] = [];
   const materialIndex = new Map<string, number>();
   const materialFor = (c?: [number, number, number] | null): number => {
@@ -220,6 +245,9 @@ function convert(res: OcctResult, fileName: string): ModelDoc {
     root.name = fileName;
     root.nameKey = undefined;
   }
+  if (headerProps && Object.keys(headerProps).length) {
+    root.props = { ...headerProps, ...root.props };
+  }
 
   return { root, meshes, materials, textures: [], warnings: [] };
 }
@@ -233,6 +261,7 @@ self.onmessage = async (e: MessageEvent<Request>) => {
     post({ type: 'progress', progress: { stage: 'parsing' } });
     const params = { linearUnit: 'millimeter' as const, linearDeflectionType: 'bounding_box_ratio' as const, ...QUALITY[quality] };
     const data = new Uint8Array(buffer);
+    const headerProps = format === 'step' ? extractStepHeaderProps(data) : undefined;
     const res =
       format === 'step'
         ? occt.ReadStepFile(data, params)
@@ -240,10 +269,10 @@ self.onmessage = async (e: MessageEvent<Request>) => {
           ? occt.ReadIgesFile(data, params)
           : occt.ReadBrepFile(data, params);
     if (!res.success) throw new Error('OpenCASCADE could not read this file');
-    if (!res.meshes.length) throw new Error('The file contains no solid geometry');
+    if (!res.meshes.length) throw new Error('The file contains no solid or surface geometry (wireframe-only CAD files are not supported by OpenCASCADE triangulator)');
 
     post({ type: 'progress', progress: { stage: 'building' } });
-    const doc = convert(res, fileName);
+    const doc = convert(res, fileName, headerProps);
     post({ type: 'result', doc }, transferables(doc));
   } catch (err) {
     post({ type: 'error', message: err instanceof Error ? err.message : String(err) });

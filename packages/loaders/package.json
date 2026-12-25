@@ -12,8 +12,11 @@
   },
   "dependencies": {
     "@linkiez/dxf-renew": "^9.3.0",
+    "fflate": "^0.8.4",
     "occt-import-js": "^0.0.23",
     "openskp": "^1.7.0",
-    "three": "^0.187.0"
+    "rhino3dm": "^9.2.0",
+    "three": "^0.187.0",
+    "web-ifc": "^0.0.81"
   }
 }

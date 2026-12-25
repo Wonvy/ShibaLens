@@ -31,9 +31,14 @@ export function isLineObject(o: THREE.Object3D): o is THREE.LineSegments {
   return (o as THREE.Line).isLine === true && !isInternal(o);
 }
 
-/** 所有会画出来的内容：网格、注释、线条 */
-export function isRenderable(o: THREE.Object3D): o is THREE.Mesh | THREE.LineSegments {
-  return !isInternal(o) && ((o as THREE.Mesh).isMesh === true || (o as THREE.Line).isLine === true);
+/** 点云对象（PCD / XYZ / 纯点云 PLY / Rhino PointCloud） */
+export function isPointsObject(o: THREE.Object3D): o is THREE.Points {
+  return (o as THREE.Points).isPoints === true && !isInternal(o);
+}
+
+/** 所有会画出来的内容：网格、注释、线条、点云 */
+export function isRenderable(o: THREE.Object3D): o is THREE.Mesh | THREE.LineSegments | THREE.Points {
+  return !isInternal(o) && ((o as THREE.Mesh).isMesh === true || (o as THREE.Line).isLine === true || (o as THREE.Points).isPoints === true);
 }
 
 export function contentChildren(o: THREE.Object3D): THREE.Object3D[] {
@@ -57,7 +62,7 @@ export function forEachMesh(
 
 export function forEachRenderable(
   root: THREE.Object3D,
-  fn: (o: THREE.Mesh | THREE.LineSegments) => void,
+  fn: (o: THREE.Mesh | THREE.LineSegments | THREE.Points) => void,
   visibleOnly = false,
 ): void {
   const visit = (o: THREE.Object3D) => {
@@ -72,6 +77,12 @@ export function forEachRenderable(
 export function forEachLine(root: THREE.Object3D, fn: (line: THREE.LineSegments) => void): void {
   forEachRenderable(root, (o) => {
     if (isLineObject(o)) fn(o);
+  });
+}
+
+export function forEachPoints(root: THREE.Object3D, fn: (pts: THREE.Points) => void): void {
+  forEachRenderable(root, (o) => {
+    if (isPointsObject(o)) fn(o);
   });
 }
 
@@ -131,6 +142,11 @@ export function boxOf(
 export function segmentCount(geometry: THREE.BufferGeometry): number {
   const pos = geometry.getAttribute('position');
   return pos ? Math.floor(pos.count / 2) : 0;
+}
+
+export function pointCount(geometry: THREE.BufferGeometry): number {
+  const pos = geometry.getAttribute('position');
+  return pos ? pos.count : 0;
 }
 
 const _a = new THREE.Vector3();
@@ -222,63 +238,66 @@ function toStandard(m: THREE.Material, cache: Map<THREE.Material, THREE.Material
 
 /**
  * 把任意解析器产出的对象树整理成符合约定的结构：
- * 1. 带子节点的网格拆成「组 + 网格」，保证零件永远是叶子；
- * 2. 解析器没有标记零件时，把每个网格标为零件；
+ * 1. 带子节点的网格拆成「组 + 网格」，保证零件永远是叶子（若含原生骨骼/关键帧动画则保留节点层级以免破坏轨道绑定）；
+ * 2. 解析器没有标记零件时，把每个网格/线段/点云标为零件；
  * 3. 统一材质，并记录原始材质；
  * 4. 去掉没有名字（或名字就是文件名）的单子节点空壳。
  */
-export function normalizeModel(input: THREE.Object3D, fileName = ''): THREE.Object3D {
+export function normalizeModel(input: THREE.Object3D, fileName = '', options: { preserveHierarchy?: boolean } = {}): THREE.Object3D {
   let root = input;
+  const preserve = options.preserveHierarchy === true;
 
-  if (isRenderableMesh(root) && contentChildren(root).length > 0) {
-    const wrapper = new THREE.Group();
-    wrapper.name = root.name;
-    wrapper.add(root);
-    root = wrapper;
-  }
-
-  const meshesWithChildren: THREE.Mesh[] = [];
-  root.traverse((o) => {
-    if (isRenderableMesh(o) && contentChildren(o).length > 0) meshesWithChildren.push(o);
-  });
-  for (const mesh of meshesWithChildren) {
-    const parent = mesh.parent;
-    if (!parent) continue;
-    const group = new THREE.Group();
-    group.name = mesh.name;
-    group.visible = mesh.visible;
-    group.position.copy(mesh.position);
-    group.quaternion.copy(mesh.quaternion);
-    group.scale.copy(mesh.scale);
-    const idx = parent.children.indexOf(mesh);
-    parent.children.splice(idx, 1, group);
-    group.parent = parent;
-    mesh.parent = null;
-    const children = contentChildren(mesh);
-    mesh.position.set(0, 0, 0);
-    mesh.quaternion.identity();
-    mesh.scale.set(1, 1, 1);
-    mesh.visible = true;
-    // 自身几何体排在前面，子组件在后
-    group.add(mesh);
-    for (const child of children) group.add(child);
-  }
-
-  // 去掉只包着一个子组件、且没有自己名字的空壳（例如 glTF 的 scene → 唯一根节点）
-  for (;;) {
-    const kids = contentChildren(root);
-    const anonymous = !root.name || root.name === fileName;
-    if (!anonymous || isRenderableMesh(root) || kids.length !== 1 || isRenderableMesh(kids[0]) || isPart(root)) break;
-    const child = kids[0];
-    root.updateMatrix();
-    child.applyMatrix4(root.matrix);
-    if (!root.visible) child.visible = false;
-    for (const k of ['slOriginOffset', 'slCircles', 'slTexts', 'slLayouts', 'slActiveLayout', 'slDrawingData'] as const) {
-      if (root.userData[k] !== undefined && child.userData[k] === undefined) child.userData[k] = root.userData[k];
+  if (!preserve) {
+    if (isRenderableMesh(root) && contentChildren(root).length > 0 && !(root as THREE.SkinnedMesh).isSkinnedMesh) {
+      const wrapper = new THREE.Group();
+      wrapper.name = root.name;
+      wrapper.add(root);
+      root = wrapper;
     }
-    root.remove(child);
-    if (!child.name) child.name = root.name;
-    root = child;
+
+    const meshesWithChildren: THREE.Mesh[] = [];
+    root.traverse((o) => {
+      if (isRenderableMesh(o) && contentChildren(o).length > 0 && !(o as THREE.SkinnedMesh).isSkinnedMesh) meshesWithChildren.push(o);
+    });
+    for (const mesh of meshesWithChildren) {
+      const parent = mesh.parent;
+      if (!parent) continue;
+      const group = new THREE.Group();
+      group.name = mesh.name;
+      group.visible = mesh.visible;
+      group.position.copy(mesh.position);
+      group.quaternion.copy(mesh.quaternion);
+      group.scale.copy(mesh.scale);
+      const idx = parent.children.indexOf(mesh);
+      parent.children.splice(idx, 1, group);
+      group.parent = parent;
+      mesh.parent = null;
+      const children = contentChildren(mesh);
+      mesh.position.set(0, 0, 0);
+      mesh.quaternion.identity();
+      mesh.scale.set(1, 1, 1);
+      mesh.visible = true;
+      // 自身几何体排在前面，子组件在后
+      group.add(mesh);
+      for (const child of children) group.add(child);
+    }
+
+    // 去掉只包着一个子组件、且没有自己名字的空壳（例如 glTF 的 scene → 唯一根节点）
+    for (;;) {
+      const kids = contentChildren(root);
+      const anonymous = !root.name || root.name === fileName;
+      if (!anonymous || isRenderableMesh(root) || kids.length !== 1 || isRenderableMesh(kids[0]) || isPointsObject(kids[0]) || isPart(root)) break;
+      const child = kids[0];
+      root.updateMatrix();
+      child.applyMatrix4(root.matrix);
+      if (!root.visible) child.visible = false;
+      for (const k of ['slOriginOffset', 'slCircles', 'slTexts', 'slLayouts', 'slActiveLayout', 'slDrawingData'] as const) {
+        if (root.userData[k] !== undefined && child.userData[k] === undefined) child.userData[k] = root.userData[k];
+      }
+      root.remove(child);
+      if (!child.name) child.name = root.name;
+      root = child;
+    }
   }
 
   let hasParts = false;
@@ -287,13 +306,13 @@ export function normalizeModel(input: THREE.Object3D, fileName = ''): THREE.Obje
   });
   if (!hasParts) {
     root.traverse((o) => {
-      if (isRenderableMesh(o) || isLineObject(o)) o.userData.slPart = true;
+      if (isRenderableMesh(o) || isLineObject(o) || isPointsObject(o)) o.userData.slPart = true;
     });
   }
 
   const cache = new Map<THREE.Material, THREE.Material>();
   root.traverse((o) => {
-    if (isLineObject(o)) {
+    if (isLineObject(o) || isPointsObject(o)) {
       o.userData.slOrig = o.material;
       return;
     }
@@ -301,6 +320,9 @@ export function normalizeModel(input: THREE.Object3D, fileName = ''): THREE.Obje
     const mat = o.material;
     o.material = Array.isArray(mat) ? mat.map((m) => toStandard(m, cache)) : toStandard(mat, cache);
     o.userData.slOrig = o.material;
+    if (o.userData.slDefaultVariantMaterial) {
+      o.userData.slDefaultVariantMaterial = o.material;
+    }
   });
 
   root.updateMatrixWorld(true);
@@ -316,10 +338,14 @@ export function disposeObject(root: THREE.Object3D): void {
     if (mesh.geometry) geometries.add(mesh.geometry);
     // 内部对象（边线）和显示模式材质是 Viewer 共享的，不能在这里释放
     if (isInternal(o)) return;
-    // 当前材质，以及被材质库替换掉的文件原始材质
-    for (const key of ['slOrig', 'slImported'] as const) {
+    // 当前材质，以及被材质库或变体替换掉的原始材质
+    for (const key of ['slOrig', 'slImported', 'slDefaultVariantMaterial'] as const) {
       const mat = (o.userData[key] ?? (key === 'slOrig' ? mesh.material : undefined)) as THREE.Material | THREE.Material[] | undefined;
       if (mat) (Array.isArray(mat) ? mat : [mat]).forEach((m) => materials.add(m));
+    }
+    const variants = o.userData.slVariantMaterials as Record<number, THREE.Material> | undefined;
+    if (variants) {
+      for (const m of Object.values(variants)) materials.add(m);
     }
   });
   for (const g of geometries) {
@@ -630,6 +656,7 @@ export function cloneForExport(o: THREE.Object3D, options?: CloneForExportOption
   let out: THREE.Object3D;
   const mesh = o as THREE.Mesh;
   const line = o as THREE.LineSegments;
+  const pts = o as THREE.Points;
   if (mesh.isMesh) {
     const material = (o.userData.slOrig ?? mesh.material) as THREE.Material | THREE.Material[];
     let geometry = mesh.geometry;
@@ -649,6 +676,9 @@ export function cloneForExport(o: THREE.Object3D, options?: CloneForExportOption
   } else if (line.isLine) {
     const material = (o.userData.slOrig ?? line.material) as THREE.Material | THREE.Material[];
     out = line.isLineSegments ? new THREE.LineSegments(line.geometry, material) : new THREE.Line(line.geometry, material);
+  } else if (pts.isPoints) {
+    const material = (o.userData.slOrig ?? pts.material) as THREE.Material | THREE.Material[];
+    out = new THREE.Points(pts.geometry, material);
   } else {
     out = new THREE.Group();
   }

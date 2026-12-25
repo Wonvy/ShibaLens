@@ -1,5 +1,6 @@
 import { House } from 'lucide-react';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { collectDroppedFiles } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
@@ -40,11 +41,13 @@ import { DimensionPanel } from './components/DimensionPanel';
 import { DrawingSearch } from './components/DrawingSearch';
 import { EmptyState } from './components/EmptyState';
 import { ExplodePanel } from './components/ExplodePanel';
+import { Export3dDialog } from './components/Export3dDialog';
 import { ExportCropStudio } from './components/ExportCropStudio';
 import { ExportPageDialog } from './components/ExportPageDialog';
 import { ExportPdfDialog } from './components/ExportPdfDialog';
 import { LayoutTabs } from './components/LayoutTabs';
 import { MeasurePanel } from './components/MeasurePanel';
+import { ModelAnimBar } from './components/ModelAnimBar';
 import { ModelTree } from './components/ModelTree';
 import { PartsPanel } from './components/PartsPanel';
 import { TilePanel } from './components/TilePanel';
@@ -229,8 +232,9 @@ function useFileDrop(): boolean {
       e.preventDefault();
       depth = 0;
       setDragging(false);
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (files.length) void openFiles(files);
+      void collectDroppedFiles(e.dataTransfer).then((files) => {
+        if (files.length) void openFiles(files);
+      });
     };
     window.addEventListener('dragenter', onEnter);
     window.addEventListener('dragover', onOver);
@@ -254,18 +258,23 @@ export function App() {
   const cadEditMode = useStore((s) => s.cadEditMode);
   const cadSessionMode = useStore((s) => s.cadSessionMode);
   const drawing2dLock = useStore((s) => s.drawing2dLock);
+  const displayMode = useStore((s) => s.displayMode);
   const renderMode = useStore((s) => s.renderMode);
   const layout = useStore((s) => s.layout);
   const quad = layout === 'quad' && !!model && !model.flat;
+  const paperBg = !!model && !model.flat && displayMode === 'illustration' && renderMode === 'raster';
   const loading = useStore((s) => s.loading);
   const panels = useStore((s) => s.panels);
   const leftTab = useStore((s) => s.leftTab);
   const assemblyActive = useStore((s) => s.assemblyState.active);
   const assemblyExporting = useStore((s) => s.assemblyExporting);
+  const modelAnim = useStore((s) => s.modelAnim);
+  const animSubTab = useStore((s) => s.animSubTab);
   const exportStudioOpen = useStore((s) => s.exportStudioOpen);
   const panelWidths = useStore((s) => s.panelWidths);
   const shareAuth = useStore((s) => s.shareAuth);
-  const showAssemblyDock =
+  const hasModelClips = modelAnim.clips.length > 0;
+  const dockFree =
     !!model &&
     !model.flat &&
     !cadEditMode &&
@@ -274,8 +283,17 @@ export function App() {
     !panels.explode &&
     !panels.clip &&
     !panels.measure &&
-    !panels.dimension &&
-    ((panels.tree && leftTab === 'animation') || assemblyActive || assemblyExporting !== null);
+    !panels.dimension;
+  const showModelAnimDock =
+    dockFree &&
+    hasModelClips &&
+    !assemblyActive &&
+    assemblyExporting === null &&
+    (modelAnim.playing || (panels.tree && leftTab === 'animation' && animSubTab === 'model') || (!panels.tree && hasModelClips));
+  const showAssemblyDock =
+    dockFree &&
+    !showModelAnimDock &&
+    ((panels.tree && leftTab === 'animation' && (!hasModelClips || animSubTab === 'assembly')) || assemblyActive || assemblyExporting !== null);
   const topbarBottom = useTopbarBottom(!!model);
   const quadInsets = useQuadInsets(quad, (panels.parts || panels.tree) && panelWidths.left, panels.info && panelWidths.right);
   const appStyle: CSSProperties = {
@@ -307,7 +325,7 @@ export function App() {
   }, []);
 
   return (
-    <div className={cls('app', quad && 'quad')} style={appStyle}>
+    <div className={cls('app', quad && 'quad', paperBg && 'paper-bg')} style={appStyle}>
       <div
         className="viewport"
         ref={viewportRef}
@@ -350,6 +368,7 @@ export function App() {
       {model && panels.dimension && !cadEditMode && <DimensionPanel />}
       {model && exportStudioOpen && !cadEditMode && <ExportCropStudio />}
       {model && panels.parts && !panels.measure && !panels.dimension && !exportStudioOpen && !model.flat && <TilePanel />}
+      {showModelAnimDock && <ModelAnimBar />}
       {showAssemblyDock && <AssemblyPlaybackBar />}
       {model && !cadEditMode && !model.flat && <AssemblyOverlay dockVisible={showAssemblyDock} />}
       {!model && !loading && <EmptyState />}
@@ -360,6 +379,7 @@ export function App() {
       {dragging && <DropOverlay />}
       <SettingsDialog />
       <ShareDialog />
+      <Export3dDialog />
       <ExportPageDialog />
       <ExportPdfDialog />
       {shareAuth === 'required' && <AccessGate />}

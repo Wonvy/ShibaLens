@@ -51,7 +51,9 @@
           "stp",
           "iges",
           "igs",
-          "brep"
+          "brep",
+          "3dm",
+          "ifc"
         ],
         "name": "CAD Model",
         "description": "CAD model",
@@ -78,12 +80,19 @@
         "ext": [
           "glb",
           "gltf",
+          "usdz",
+          "usd",
+          "usda",
+          "usdc",
           "obj",
           "fbx",
           "dae",
           "3mf",
           "stl",
           "ply",
+          "pcd",
+          "xyz",
+          "pts",
           "3ds",
           "amf",
           "wrl"

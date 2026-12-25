@@ -97,6 +97,12 @@ export function StatusBar() {
           <span className="dot" />
         </>
       )}
+      {stats.points > 0 && (
+        <>
+          <span>{t('status.points', { count: nf.format(stats.points) })}</span>
+          <span className="dot" />
+        </>
+      )}
       <span>{formatSize(stats.size, model.unit, lang)}</span>
       <span className="dot" />
       <button type="button" className="status-toggle" onClick={toggleProjection} title={`${t('view.projection')} (P)`}>

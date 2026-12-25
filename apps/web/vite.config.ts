@@ -33,8 +33,8 @@ export default defineConfig({
     // Worker 里的依赖不会被启动扫描发现，显式预构建，避免开发时第一次打开文件触发整页刷新。
     // occt-import-js 是 CommonJS/UMD，dxf-renew 依赖 lodash 等 CommonJS 包，都需要转成 ES 模块。
     include: ['occt-import-js', 'openskp', '@linkiez/dxf-renew'],
-    // LibreDWG 的胶水代码用 new URL('libredwg-web.wasm', import.meta.url) 定位 WASM，预构建会打乱路径
-    exclude: ['@mlightcad/libredwg-web'],
+    // LibreDWG / rhino3dm / web-ifc 胶水代码自行定位 WASM，预构建会打乱路径
+    exclude: ['@mlightcad/libredwg-web', 'rhino3dm', 'web-ifc'],
   },
   build: { target: 'es2022', chunkSizeWarningLimit: 3000 },
   server: {

@@ -17,6 +17,7 @@ import {
   type ShareTransport,
   type ThumbnailInspection,
 } from '@shibalens/platform';
+import { AUXILIARY_EXTENSIONS, extensionOf, type RelativeFile } from '@shibalens/loaders';
 import { documentDir, homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -200,18 +201,99 @@ async function detectMaterialFolders(): Promise<DetectedFolder[]> {
   return found;
 }
 
+/** 会引用外部材质/贴图/缓冲文件的格式，桌面端双击单文件时自动扫描同目录及贴图子目录 */
+const MULTI_FILE_EXTS = new Set(['obj', 'gltf', 'dae', 'fbx', '3ds', 'wrl', 'usd', 'usda', 'usdc']);
+const AUX_EXT_SET = new Set(AUXILIARY_EXTENSIONS);
+const TEXTURE_SUBDIRS = new Set(['textures', 'texture', 'maps', 'map', 'images', 'image', 'materials', 'material', 'tex', 'assets']);
+const MAX_SIBLING_FILES = 80;
+const MAX_SIBLING_TOTAL_BYTES = 150 * 1024 * 1024;
+const MAX_SINGLE_SIBLING_BYTES = 50 * 1024 * 1024;
+
+function parentDirOf(filePath: string): { dir: string; sep: string } | null {
+  const sep = filePath.includes('\\') ? '\\' : '/';
+  const idx = Math.max(filePath.lastIndexOf('\\'), filePath.lastIndexOf('/'));
+  if (idx <= 0) return null;
+  return { dir: filePath.slice(0, idx), sep };
+}
+
+/** 扫描主模型同目录及常见贴图子目录中的附属文件（.mtl / .bin / 贴图等） */
+async function collectSiblingAuxFiles(mainPath: string, alreadyLoaded: Set<string>): Promise<File[]> {
+  const parent = parentDirOf(mainPath);
+  if (!parent) return [];
+  const mainStem = baseName(mainPath).replace(/\.[^.]+$/, '').toLowerCase();
+  const out: File[] = [];
+  let totalBytes = 0;
+
+  const scanDir = async (dir: string, relPrefix: string, depth: number) => {
+    if (out.length >= MAX_SIBLING_FILES || totalBytes >= MAX_SIBLING_TOTAL_BYTES) return;
+    let entries: Awaited<ReturnType<typeof readDir>>;
+    try {
+      entries = await readDir(dir);
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (out.length >= MAX_SIBLING_FILES || totalBytes >= MAX_SIBLING_TOTAL_BYTES) break;
+      if (!e.name || e.name.startsWith('.')) continue;
+      const fullPath = `${dir}${parent.sep}${e.name}`;
+      const relPath = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+      if (e.isDirectory) {
+        if (depth === 0) {
+          const low = e.name.toLowerCase();
+          if (TEXTURE_SUBDIRS.has(low) || low === mainStem || low === `${mainStem}_textures`) {
+            await scanDir(fullPath, relPath, 1);
+          }
+        }
+        continue;
+      }
+      if (!e.isFile) continue;
+      const key = fullPath.toLowerCase();
+      if (alreadyLoaded.has(key)) continue;
+      const ext = extensionOf(e.name);
+      if (!AUX_EXT_SET.has(ext) && ext !== 'usd' && ext !== 'usda' && ext !== 'usdc') continue;
+      try {
+        const bytes = await readFile(fullPath);
+        if (bytes.byteLength > MAX_SINGLE_SIBLING_BYTES) continue;
+        if (totalBytes + bytes.byteLength > MAX_SIBLING_TOTAL_BYTES) continue;
+        totalBytes += bytes.byteLength;
+        alreadyLoaded.add(key);
+        const f = new File([bytes], e.name) as RelativeFile;
+        f.slRelativePath = relPath;
+        out.push(f);
+      } catch {
+        /* 单个附属文件不可读时跳过 */
+      }
+    }
+  };
+
+  await scanDir(parent.dir, '', 0);
+  return out;
+}
+
 export function createTauriPlatform(): Platform {
   /** 从磁盘读进来的文件记住路径，「最近打开」只存路径不存内容 */
   const paths = new WeakMap<File, string>();
 
-  const readPaths = (list: string[]) =>
-    Promise.all(
+  const readPaths = async (list: string[]) => {
+    const primary = await Promise.all(
       list.map(async (p) => {
         const file = new File([await readFile(p)], baseName(p));
         paths.set(file, p);
         return file;
       }),
     );
+    // 桌面端双击或单选打开 OBJ / glTF / FBX / DAE 等多文件格式时，自动附带同目录下的 MTL / bin / 贴图
+    const loadedKeys = new Set(list.map((p) => p.toLowerCase()));
+    const hasAuxAlready = list.some((p) => AUX_EXT_SET.has(extensionOf(p)));
+    if (!hasAuxAlready) {
+      const multiPath = list.find((p) => MULTI_FILE_EXTS.has(extensionOf(p)));
+      if (multiPath) {
+        const siblings = await collectSiblingAuxFiles(multiPath, loadedKeys);
+        if (siblings.length) return [...primary, ...siblings];
+      }
+    }
+    return primary;
+  };
 
   let pending: Update | null = null;
   let downloaded = false;

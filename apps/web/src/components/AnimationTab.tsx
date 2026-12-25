@@ -5,11 +5,14 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Film,
   LayoutGrid,
   LayoutList,
   List,
   ListOrdered,
+  Pause,
   Pencil,
+  Play,
   Ungroup,
   X,
 } from 'lucide-react';
@@ -23,6 +26,7 @@ import {
   mergeIntoAssemblyStep,
   movePartFromAssemblyGroup,
   objectThumbnail,
+  pauseModelAnimation,
   removePartFromAssemblyGroup,
   reorderAssemblySteps,
   reorderAssemblyStepsByPickOrder,
@@ -30,6 +34,7 @@ import {
   resolveAssemblyStepDefaultName,
   resolveAssemblyStepName,
   select,
+  selectModelAnimation,
   setAllAssemblyStepsEnabled,
   setAssemblySettings,
   sortAssemblySteps,
@@ -37,7 +42,7 @@ import {
   ungroupAssemblyStep,
   updateAssemblyStep,
 } from '../actions';
-import { useStore, useT, type AssemblyListView } from '../store';
+import { setState, useStore, useT, type AssemblyListView } from '../store';
 import { cls, IconButton, Menu, MenuItem, MenuSeparator } from './ui';
 
 const STEP_MIME = 'application/x-shibalens-anim-step';
@@ -137,6 +142,10 @@ export function AnimationTab() {
   const steps = useStore((s) => s.assemblySteps);
   const state = useStore((s) => s.assemblyState);
   const settings = useStore((s) => s.assemblySettings);
+  const modelAnim = useStore((s) => s.modelAnim);
+  const animSubTab = useStore((s) => s.animSubTab);
+  const hasModelClips = modelAnim.clips.length > 0;
+  const activeSubTab = hasModelClips ? animSubTab : 'assembly';
   const selection = useStore((s) => s.selection);
   const exporting = useStore((s) => s.assemblyExporting);
   const materialVersion = useStore((s) => s.materialVersion);
@@ -218,8 +227,70 @@ export function AnimationTab() {
     });
   }, [steps, editingStepId]);
 
+  if (activeSubTab === 'model' && hasModelClips) {
+    return (
+      <div className="anim-panel">
+        <div className="anim-subtabs">
+          <button type="button" className="anim-subtab active" onClick={() => setState({ animSubTab: 'model' })}>
+            <Film size={13} />
+            <span>{t('modelAnim.tabModel')}</span>
+            <span className="tab-count">{modelAnim.clips.length}</span>
+          </button>
+          <button type="button" className="anim-subtab" onClick={() => setState({ animSubTab: 'assembly' })}>
+            <Boxes size={13} />
+            <span>{t('modelAnim.tabAssembly')}</span>
+          </button>
+        </div>
+        <div className="anim-list-head">
+          <span>{t('modelAnim.clipsTitle')}</span>
+          <span className="muted">{modelAnim.clips.length}</span>
+        </div>
+        <div className="model-anim-list">
+          {modelAnim.clips.map((clip) => {
+            const isCurrent = modelAnim.clipIndex === clip.index;
+            const isPlaying = isCurrent && modelAnim.playing;
+            return (
+              <button
+                key={clip.index}
+                type="button"
+                className={cls('model-anim-row', isCurrent && 'active')}
+                onClick={() => {
+                  if (isPlaying) pauseModelAnimation();
+                  else selectModelAnimation(clip.index, true);
+                }}
+              >
+                <span className="model-anim-play-icon">{isPlaying ? <Pause size={13} /> : <Play size={13} />}</span>
+                <span className="model-anim-clip-name" title={clip.name}>
+                  {clip.name}
+                </span>
+                <span className="model-anim-clip-dur">{clip.duration.toFixed(1)}s</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
   if (steps.length === 0) {
-    return <div className="empty-hint anim-empty">{t('anim.empty')}</div>;
+    return (
+      <div className="anim-panel">
+        {hasModelClips && (
+          <div className="anim-subtabs">
+            <button type="button" className="anim-subtab" onClick={() => setState({ animSubTab: 'model' })}>
+              <Film size={13} />
+              <span>{t('modelAnim.tabModel')}</span>
+              <span className="tab-count">{modelAnim.clips.length}</span>
+            </button>
+            <button type="button" className="anim-subtab active" onClick={() => setState({ animSubTab: 'assembly' })}>
+              <Boxes size={13} />
+              <span>{t('modelAnim.tabAssembly')}</span>
+            </button>
+          </div>
+        )}
+        <div className="empty-hint anim-empty">{t('anim.empty')}</div>
+      </div>
+    );
   }
 
   const resolveDropPos = (
@@ -317,6 +388,19 @@ export function AnimationTab() {
 
   return (
     <div className="anim-panel">
+      {hasModelClips && (
+        <div className="anim-subtabs">
+          <button type="button" className="anim-subtab" onClick={() => setState({ animSubTab: 'model' })}>
+            <Film size={13} />
+            <span>{t('modelAnim.tabModel')}</span>
+            <span className="tab-count">{modelAnim.clips.length}</span>
+          </button>
+          <button type="button" className="anim-subtab active" onClick={() => setState({ animSubTab: 'assembly' })}>
+            <Boxes size={13} />
+            <span>{t('modelAnim.tabAssembly')}</span>
+          </button>
+        </div>
+      )}
       {/* 零件排序、视图切换与点选排序/分组工具栏 */}
       <div className="anim-list-head">
         <span>{t('anim.partsTitle')}</span>

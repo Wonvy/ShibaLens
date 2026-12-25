@@ -7,11 +7,13 @@ import {
   FileText,
   Frame,
   Grid2x2,
+  ListChecks,
   Maximize2,
   Move,
   Rotate3d,
   Scan,
   SlidersHorizontal,
+  Tag,
   X,
   ZoomIn,
   ZoomOut,
@@ -30,6 +32,8 @@ import {
   fitPdfView,
   getCurrentViewKindForPdf,
   getPdfViewportSize,
+  getViewPartLabelsForPdf,
+  openExportPdf,
   setPdfLayout,
   setPdfProjection,
   setPdfStandardView,
@@ -40,7 +44,7 @@ import {
   setPdfPrefs,
 } from '../actions';
 import type { RenderedBomPages } from '../export/bom';
-import { lineArtToPreviewSvg } from '../export/pdf';
+import { lineArtToPreviewSvg, renderPartLabelsSvg } from '../export/pdf';
 import {
   buildPdfFrameLayout,
   PDF_LINE_COLORS,
@@ -130,6 +134,7 @@ export function ExportPdfDialog() {
   const lang = useStore((s) => s.lang);
   const tile = useStore((s) => s.tile);
   const partsReport = useStore((s) => s.partsReport);
+  const partsAnalyzing = useStore((s) => s.partsAnalyzing);
   const pdfPrefs = useStore((s) => s.pdfPrefs);
   const bookmarksMap = useStore((s) => s.bookmarks);
   const modelBookmarks = model ? (bookmarksMap[model.name] ?? []) : [];
@@ -288,147 +293,7 @@ export function ExportPdfDialog() {
     setPan({ x: 0, y: 0 });
   }, [open, mode, model?.name]);
 
-  // ── 视图模式：按需提取原始矢量线稿或截取高清图（提取一次，调参零延迟）
-  useEffect(() => {
-    if (!open || isBom) return;
-    let cancelled = false;
-    if (contentMode === 'vector') {
-      if (rawArt) return;
-      setLoadingPreview(true);
-      const id = requestAnimationFrame(() => {
-        if (cancelled) return;
-        try {
-          const art = extractRawLineArtForPdf();
-          if (!cancelled) setRawArt(art);
-        } finally {
-          if (!cancelled) setLoadingPreview(false);
-        }
-      });
-      return () => {
-        cancelled = true;
-        cancelAnimationFrame(id);
-      };
-    } else {
-      if (raster) return;
-      setLoadingPreview(true);
-      void captureRasterForPdf()
-        .then((res) => {
-          if (cancelled || !res) return;
-          const url = URL.createObjectURL(res.blob);
-          setRaster({ ...res, url });
-        })
-        .finally(() => {
-          if (!cancelled) setLoadingPreview(false);
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [open, isBom, contentMode, rawArt, raster]);
-
-  // ── BOM 模式：打开时一次性截取平铺总览图与零件锚点
-  useEffect(() => {
-    if (!open || !isBom) return;
-    let cancelled = false;
-    setLoadingPreview(true);
-    void captureBomOverviewForPdf()
-      .then((res) => {
-        if (!cancelled) setBomOverview(res);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPreview(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, isBom]);
-
-  // ── 监听预览舞台尺寸变化
-  useEffect(() => {
-    if (!open) return;
-    const el = stageRef.current;
-    if (!el) return;
-    const update = () => setStageSize({ w: Math.max(200, el.clientWidth), h: Math.max(200, el.clientHeight) });
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [open]);
-
-  /** 立即刷新矢量/高清预览（供点击标准视图、投影、四视图、书签等离散操作 0ms 响应） */
-  const refreshPreviewNow = useCallback((waitLayoutFrames = false) => {
-    window.clearTimeout(settleTimerRef.current);
-    setCamAdjusting(false);
-    const trigger = () => {
-      setCamVersion((v) => v + 1);
-      setRawArt(null);
-      setRaster((prev) => {
-        if (prev) URL.revokeObjectURL(prev.url);
-        return null;
-      });
-    };
-    if (waitLayoutFrames) {
-      requestAnimationFrame(() => requestAnimationFrame(trigger));
-    } else {
-      trigger();
-    }
-  }, []);
-
-  /** 快速切换到指定标准视图（四视图模式下自动切回单视图，立即刷新预览） */
-  const switchStandardView = useCallback(
-    (v: StandardView) => {
-      const wasQuad = layout === 'quad';
-      if (wasQuad) setPdfLayout('single');
-      setPdfStandardView(v);
-      refreshPreviewNow(wasQuad);
-    },
-    [layout, refreshPreviewNow],
-  );
-
-  const togglePdfQuad = useCallback(() => {
-    if (!model || model.flat) return;
-    setPdfLayout(layout === 'quad' ? 'single' : 'quad');
-    refreshPreviewNow(true);
-  }, [model, layout, refreshPreviewNow]);
-
-  // ── 快捷键：Esc 关闭；视图 PDF 下支持 1~7 切标准视图、P 切投影、Q 切四视图、F 居中适应
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeExportPdf();
-        return;
-      }
-      if (isBom || !model || model.flat) return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const idx = Number(e.key) - 1;
-      if (e.key >= '1' && e.key <= '7' && STD_VIEWS[idx]) {
-        e.preventDefault();
-        switchStandardView(STD_VIEWS[idx]);
-        return;
-      }
-      const k = e.key.toLowerCase();
-      if (k === 'p') {
-        e.preventDefault();
-        setPdfProjection(projection === 'perspective' ? 'orthographic' : 'perspective');
-        refreshPreviewNow();
-      } else if (k === 'q') {
-        e.preventDefault();
-        togglePdfQuad();
-      } else if (k === 'f') {
-        e.preventDefault();
-        fitPdfView();
-        refreshPreviewNow();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, isBom, model, projection, switchStandardView, refreshPreviewNow, togglePdfQuad]);
-
-  // ── 组合配置对象
+  // ── 组合配置对象（先于预览提取 effect 计算目标纸张宽高比）
   const pageSpec: PdfPageSpec = useMemo(
     () => ({
       paperSize,
@@ -502,15 +367,183 @@ export function ExportPdfDialog() {
     [includeOverview, bomOverview.blob, overviewLabelMode, showPartName, showMaterial, showThumbnails],
   );
 
-  // ── 内容宽高比与最终页面物理尺寸
-  const contentAspect = useMemo(() => {
+  // ── 纸张物理尺寸与内容区目标宽高比（与 rawArt 解耦，避免循环更新）
+  const basePaperAspect = useMemo(() => {
     if (isBom) return 0.707;
-    if (contentMode === 'vector' && rawArt) return rawArt.width / Math.max(1, rawArt.height);
-    if (contentMode === 'raster' && raster) return raster.width / Math.max(1, raster.height);
-    return 1.414;
-  }, [isBom, contentMode, rawArt, raster]);
+    const vp = open ? getPdfViewportSize() : { width: 1414, height: 1000 };
+    return vp.width / Math.max(1, vp.height);
+  }, [isBom, open]);
 
-  const resolvedPage = useMemo(() => resolvePaperSize(pageSpec, contentAspect), [pageSpec, contentAspect]);
+  const resolvedPage = useMemo(() => resolvePaperSize(pageSpec, basePaperAspect), [pageSpec, basePaperAspect]);
+
+  const pdfContentAspect = useMemo(() => {
+    const fl = buildPdfFrameLayout(resolvedPage.pw, resolvedPage.ph, resolvedPage.marginPt, frameConfig, frameLabels, '1 / 1');
+    return Math.round((fl.contentRect.w / Math.max(1, fl.contentRect.h)) * 1000) / 1000;
+  }, [resolvedPage, frameConfig, frameLabels]);
+
+  // ── 视图模式：按需提取原始矢量线稿或截取高清图（按纸张内容区宽高比提取，绝不裁切视口边缘）
+  const activeAspect = quad ? undefined : pdfContentAspect;
+  useEffect(() => {
+    if (!open || isBom) return;
+    let cancelled = false;
+    if (contentMode === 'vector') {
+      if (rawArt) return;
+      setLoadingPreview(true);
+      const id = requestAnimationFrame(() => {
+        if (cancelled) return;
+        try {
+          const art = extractRawLineArtForPdf(activeAspect);
+          if (!cancelled) setRawArt(art);
+        } finally {
+          if (!cancelled) setLoadingPreview(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(id);
+      };
+    } else {
+      if (raster) return;
+      setLoadingPreview(true);
+      void captureRasterForPdf(activeAspect)
+        .then((res) => {
+          if (cancelled || !res) return;
+          const url = URL.createObjectURL(res.blob);
+          setRaster({ ...res, url });
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingPreview(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [open, isBom, contentMode, rawArt, raster, activeAspect]);
+
+  // 纸张尺寸/方向/图框变化引起内容区宽高比变化时，按新比例重提取，避免画面被裁切或留白不均
+  const prevAspectRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!open || isBom) {
+      prevAspectRef.current = undefined;
+      return;
+    }
+    if (prevAspectRef.current !== undefined && Math.abs((prevAspectRef.current ?? 0) - (activeAspect ?? 0)) > 0.015) {
+      setRawArt(null);
+      setRaster((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    }
+    prevAspectRef.current = activeAspect;
+  }, [open, isBom, activeAspect]);
+
+  // ── BOM 模式：打开时一次性截取平铺总览图与零件锚点
+  useEffect(() => {
+    if (!open || !isBom) return;
+    let cancelled = false;
+    setLoadingPreview(true);
+    void captureBomOverviewForPdf(pdfContentAspect)
+      .then((res) => {
+        if (!cancelled) setBomOverview(res);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreview(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isBom, pdfContentAspect]);
+
+  // ── 监听预览舞台尺寸变化
+  useEffect(() => {
+    if (!open) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => setStageSize({ w: Math.max(200, el.clientWidth), h: Math.max(200, el.clientHeight) });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open]);
+
+  /** 立即刷新矢量/高清预览（供点击标准视图、投影、四视图、书签等离散操作 0ms 响应） */
+  const refreshPreviewNow = useCallback((waitLayoutFrames = false) => {
+    window.clearTimeout(settleTimerRef.current);
+    setCamAdjusting(false);
+    const trigger = () => {
+      setCamVersion((v) => v + 1);
+      setRawArt(null);
+      setRaster((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+    if (waitLayoutFrames) {
+      requestAnimationFrame(() => requestAnimationFrame(trigger));
+    } else {
+      trigger();
+    }
+  }, []);
+
+  /** 快速切换到指定标准视图（四视图模式下自动切回单视图，按纸张比例居中适应并立即刷新预览） */
+  const switchStandardView = useCallback(
+    (v: StandardView) => {
+      const wasQuad = layout === 'quad';
+      if (wasQuad) setPdfLayout('single');
+      setPdfStandardView(v, pdfContentAspect);
+      refreshPreviewNow(wasQuad);
+    },
+    [layout, pdfContentAspect, refreshPreviewNow],
+  );
+
+  const togglePdfQuad = useCallback(() => {
+    if (!model || model.flat) return;
+    setPdfLayout(layout === 'quad' ? 'single' : 'quad');
+    refreshPreviewNow(true);
+  }, [model, layout, refreshPreviewNow]);
+
+  // ── 快捷键：Esc 关闭；视图 PDF 下支持 1~7 切标准视图、P 切投影、Q 切四视图、F 居中适应
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeExportPdf();
+        return;
+      }
+      if (isBom || !model || model.flat) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const idx = Number(e.key) - 1;
+      if (e.key >= '1' && e.key <= '7' && STD_VIEWS[idx]) {
+        e.preventDefault();
+        switchStandardView(STD_VIEWS[idx]);
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'p') {
+        e.preventDefault();
+        setPdfProjection(projection === 'perspective' ? 'orthographic' : 'perspective');
+        refreshPreviewNow();
+      } else if (k === 'q') {
+        e.preventDefault();
+        togglePdfQuad();
+      } else if (k === 'f') {
+        e.preventDefault();
+        fitPdfView(activeAspect);
+        refreshPreviewNow();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, isBom, model, projection, activeAspect, switchStandardView, refreshPreviewNow, togglePdfQuad]);
+
+  // ── 平铺视图下叠加在视图 PDF 里的零件标注（编号 / 名称 / 尺寸 / 数量）
+  const viewPartLabels = useMemo(() => {
+    if (!open || isBom || !model || model.flat || tile <= 0.5 || !partsReport) return [];
+    return getViewPartLabelsForPdf(overviewLabelMode, quad ? undefined : pdfContentAspect);
+  }, [open, isBom, model, tile, partsReport, overviewLabelMode, quad, pdfContentAspect, camVersion, rawArt, raster]);
 
   // ── 矢量线稿优化（仅当原始线稿、线宽或清理模式变动时重新计算）
   const optimizedArt = useMemo(() => {
@@ -527,12 +560,13 @@ export function ExportPdfDialog() {
       frame: frameConfig,
       frameLabels,
       showDimensions: lineConfig.showDimensions,
+      partLabels: viewPartLabels,
     });
-  }, [isBom, contentMode, optimizedArt, lineConfig, pageSpec, frameConfig, frameLabels]);
+  }, [isBom, contentMode, optimizedArt, lineConfig, pageSpec, frameConfig, frameLabels, viewPartLabels]);
 
-  // ── 栅格视图实时 SVG 预览（白纸 + 图片 + 1:1 矢量图框）
+  // ── 栅格视图实时 SVG 预览（白纸 + 图片 + 1:1 矢量图框 + 可选零件标注）
   const buildImageSheetSvg = useCallback(
-    (url: string, imgW: number, imgH: number) => {
+    (url: string, imgW: number, imgH: number, withPartLabels = true) => {
       const { pw, ph, marginPt } = resolvedPage;
       const frameLayout = buildPdfFrameLayout(pw, ph, marginPt, frameConfig, frameLabels, '1 / 1');
       const rect = frameLayout.contentRect;
@@ -542,23 +576,25 @@ export function ExportPdfDialog() {
       const ox = rect.x + (rect.w - w) * 0.5;
       const oy = rect.y + (rect.h - h) * 0.5;
       const frameSvg = renderPdfFrameSvg(frameLayout);
+      const labelSvg = withPartLabels && viewPartLabels.length ? renderPartLabelsSvg(viewPartLabels, ox, oy, w, h, rect) : '';
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw.toFixed(2)} ${ph.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}">
   <rect x="0" y="0" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" fill="#ffffff"/>
   <image href="${url}" x="${ox.toFixed(2)}" y="${oy.toFixed(2)}" width="${w.toFixed(2)}" height="${h.toFixed(2)}" preserveAspectRatio="none"/>
   ${frameSvg}
+  ${labelSvg}
 </svg>`;
     },
-    [resolvedPage, frameConfig, frameLabels],
+    [resolvedPage, frameConfig, frameLabels, viewPartLabels],
   );
 
   const rasterPreviewSvg = useMemo(() => {
     if (isBom || contentMode !== 'raster' || !raster) return null;
-    return buildImageSheetSvg(raster.url, raster.width, raster.height);
+    return buildImageSheetSvg(raster.url, raster.width, raster.height, true);
   }, [isBom, contentMode, raster, buildImageSheetSvg]);
 
   const liveSheetSvg = useMemo(() => {
     if (isBom || !liveShot) return null;
-    return buildImageSheetSvg(liveShot.url, liveShot.width, liveShot.height);
+    return buildImageSheetSvg(liveShot.url, liveShot.width, liveShot.height, false);
   }, [isBom, liveShot, buildImageSheetSvg]);
 
   // ── 调视角：拍低清快照（节流，同一时间只有一张在生成）
@@ -568,7 +604,7 @@ export function ExportPdfDialog() {
       return;
     }
     liveBusyRef.current = true;
-    void captureLivePdfPreview()
+    void captureLivePdfPreview(activeAspect)
       .then((res) => {
         if (!res) return;
         const url = URL.createObjectURL(res.blob);
@@ -584,7 +620,7 @@ export function ExportPdfDialog() {
           requestAnimationFrame(() => requestLiveShot());
         }
       });
-  }, []);
+  }, [activeAspect]);
 
   /** 相机变了：立刻显示快照，停手 320ms 后重新提取矢量线稿 / 高清图 */
   const onCameraChanged = useCallback(() => {
@@ -667,14 +703,14 @@ export function ExportPdfDialog() {
     host.appendChild(page.canvas);
   }, [isBom, bomRendered, bomPageIndex]);
 
-  // ── 自动适应页面缩放计算
+  // ── 自动适应页面缩放计算（给顶部视角条与底部提示栏留足空间，保证整张纸完全可见不被遮挡）
   const fitZoom = useMemo(() => {
     const pageCssW = resolvedPage.pw * PT_TO_PX;
     const pageCssH = resolvedPage.ph * PT_TO_PX;
     const availW = Math.max(120, stageSize.w - 64);
-    const availH = Math.max(120, stageSize.h - 76);
+    const availH = Math.max(120, stageSize.h - (isBom ? 96 : 144));
     return Math.max(MIN_ZOOM, Math.min(1.5, Math.min(availW / pageCssW, availH / pageCssH)));
-  }, [resolvedPage.pw, resolvedPage.ph, stageSize.w, stageSize.h]);
+  }, [resolvedPage.pw, resolvedPage.ph, stageSize.w, stageSize.h, isBom]);
 
   const resetToFit = useCallback(() => {
     setZoom(fitZoom);
@@ -875,6 +911,7 @@ export function ExportPdfDialog() {
           frame: frameConfig,
           frameLabels,
           showDimensions: lineConfig.showDimensions,
+          partLabels: viewPartLabels,
         });
       } else {
         if (!raster) return;
@@ -882,6 +919,7 @@ export function ExportPdfDialog() {
           page: pageSpec,
           frame: frameConfig,
           frameLabels,
+          partLabels: viewPartLabels,
         });
       }
       closeExportPdf();
@@ -908,7 +946,18 @@ export function ExportPdfDialog() {
           </IconButton>
           <FileText size={16} className="pdf-bar-icon" />
           <b>{t(isBom ? 'pdf.titleBom' : 'pdf.titleView')}</b>
-          <span className="badge">{badgeLabel}</span>
+          {!model.flat && (
+            <Segmented<'view' | 'bom'>
+              size="sm"
+              value={isBom ? 'bom' : 'view'}
+              onChange={(m) => openExportPdf(m)}
+              options={[
+                { value: 'view', label: t('pdf.tabView'), text: t('pdf.tabView') },
+                { value: 'bom', label: t('pdf.tabBom'), text: t('pdf.tabBom') },
+              ]}
+            />
+          )}
+          <span className="badge hide-narrow">{badgeLabel}</span>
           <span className="badge subtle hide-narrow">{paperSummary}</span>
         </div>
 
@@ -967,7 +1016,7 @@ export function ExportPdfDialog() {
           <button
             type="button"
             className="btn primary sm"
-            disabled={exporting || loadingPreview || camAdjusting || (!isBom && contentMode === 'vector' && !optimizedArt) || (!isBom && contentMode === 'raster' && !raster)}
+            disabled={exporting || loadingPreview || camAdjusting || (isBom && !partsReport) || (!isBom && contentMode === 'vector' && !optimizedArt) || (!isBom && contentMode === 'raster' && !raster)}
             onClick={() => void handleExport()}
           >
             <FileDown size={14} />
@@ -986,15 +1035,15 @@ export function ExportPdfDialog() {
           onDoubleClick={(e) => {
             if ((e.target as HTMLElement).closest('.pdf-view-toolbar')) return;
             if (cameraActive) {
-              fitPdfView();
+              fitPdfView(activeAspect);
               refreshPreviewNow();
             } else resetToFit();
           }}
         >
-          {loadingPreview && !liveSheetSvg ? (
+          {(loadingPreview && !liveSheetSvg) || (isBom && !partsReport) ? (
             <div className="pdf-stage-loading">
               <div className="spinner" />
-              <span>{t('pdf.preparing')}</span>
+              <span>{isBom && partsAnalyzing !== null ? t('parts.analyzing') : t('pdf.preparing')}</span>
             </div>
           ) : (
             <div
@@ -1114,7 +1163,7 @@ export function ExportPdfDialog() {
                 className="dim-mini-btn"
                 title={`${t('pdf.viewFit')} (F)`}
                 onClick={() => {
-                  fitPdfView();
+                  fitPdfView(activeAspect);
                   refreshPreviewNow();
                 }}
               >
@@ -1153,6 +1202,7 @@ export function ExportPdfDialog() {
         <aside className="pdf-studio-sidebar">
           {/* ─── 区块 1：线条控制（视图模式）或 清单与名称选项（BOM 模式）─── */}
           {!isBom ? (
+            <>
             <section className="pdf-sec">
               <div className="pdf-sec-head">
                 <SlidersHorizontal size={14} />
@@ -1352,6 +1402,59 @@ export function ExportPdfDialog() {
                 </>
               )}
             </section>
+
+            {/* ─── 零件信息与图面标注（三维模型：平铺时可叠加编号/名称/尺寸，一键切到完整零件清单）─── */}
+            {!model.flat && (
+              <section className="pdf-sec">
+                <div className="pdf-sec-head">
+                  <Tag size={14} />
+                  <b>{t('pdf.sectionParts')}</b>
+                  <div className="spacer" />
+                  {partsReport && (
+                    <span className="muted">
+                      {t('pdf.partsSummary', { kinds: partsReport.groups.length, pieces: partsReport.parts.length })}
+                    </span>
+                  )}
+                </div>
+
+                {tile > 0.5 && partsReport ? (
+                  <div className="pdf-stack-field">
+                    <span className="pdf-label">{t('pdf.viewPartLabels')}</span>
+                    <div className="pdf-chip-grid cols-2">
+                      {(
+                        [
+                          ['none', 'pdf.bomLabelNone'],
+                          ['code', 'pdf.bomLabelCode'],
+                          ['codeName', 'pdf.bomLabelCodeName'],
+                          ['codeNameSize', 'pdf.bomLabelCodeNameSize'],
+                        ] as const
+                      ).map(([val, key]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={cls('dim-mini-btn', overviewLabelMode === val && 'on')}
+                          onClick={() => updateBomLabelMode(val)}
+                        >
+                          {t(key)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="pdf-hint-text">{t('pdf.viewPartLabelsNoTile')}</div>
+                )}
+
+                <button
+                  type="button"
+                  className="btn ghost sm pdf-bom-jump-btn"
+                  onClick={() => openExportPdf('bom')}
+                >
+                  <ListChecks size={14} />
+                  <span>{t('pdf.openBomTab')}</span>
+                </button>
+              </section>
+            )}
+            </>
           ) : (
             <section className="pdf-sec">
               <div className="pdf-sec-head">

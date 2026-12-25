@@ -1,16 +1,22 @@
+import { expandInputFiles } from './archive';
 import { buildObject, type ModelDoc } from './doc';
-import { baseName, detectFormat, FORMATS } from './formats';
-import { loadWithThree } from './threeLoaders';
+import { baseName, detectFormat, extensionOf, FORMATS } from './formats';
+import { decodeTextBytes, loadWithThree } from './threeLoaders';
 import { LoadError, type FormatDescriptor, type FormatId, type LoadOptions, type LoadResult } from './types';
 import { runWorker } from './workerClient';
 
 export * from './types';
 export { buildObject, type ModelDoc } from './doc';
-export { FORMATS, acceptExtensions, detectFormat, extensionOf, baseName } from './formats';
+export { FORMATS, AUXILIARY_EXTENSIONS, ARCHIVE_EXTENSIONS, acceptExtensions, detectFormat, extensionOf, baseName } from './formats';
+export { expandInputFiles, collectDroppedFiles } from './archive';
+export { relativePathOf, type RelativeFile } from './threeLoaders';
 
 const createOcctWorker = () => new Worker(new URL('./occt.worker.ts', import.meta.url), { type: 'module' });
 const createSkpWorker = () => new Worker(new URL('./skp.worker.ts', import.meta.url), { type: 'module' });
 const createDxfWorker = () => new Worker(new URL('./dxf.worker.ts', import.meta.url), { type: 'module' });
+const createMeshWorker = () => new Worker(new URL('./mesh.worker.ts', import.meta.url), { type: 'module' });
+const createRhinoWorker = () => new Worker(new URL('./rhino.worker.ts', import.meta.url), { type: 'module' });
+const createIfcWorker = () => new Worker(new URL('./ifc.worker.ts', import.meta.url), { type: 'module' });
 
 /**
  * 外部格式（例如 GPL 协议的 DWG 加载器）通过注册接入，
@@ -38,14 +44,23 @@ export function pickMainFile(files: File[]): { file: File; format: FormatDescrip
 }
 
 const SOLID_FORMATS: FormatId[] = ['stl', '3mf', 'amf'];
+const HAS_WORKER = typeof Worker !== 'undefined';
 
-export async function loadFiles(files: File[], options: LoadOptions = {}): Promise<LoadResult> {
+/** 检测 OBJ 的 MTL 是否包含贴图指令（含贴图时走主线程 LoadingManager 以支持 TGA/TIFF/DDS/PNG 解码） */
+function mtlHasTextures(mtlText: string): boolean {
+  return /^\s*(map_|bump|disp|decal|refl|norm)\b/im.test(mtlText);
+}
+
+export async function loadFiles(rawFiles: File[], options: LoadOptions = {}): Promise<LoadResult> {
+  options.onProgress?.({ stage: 'reading' });
+  const files = await expandInputFiles(rawFiles, options.signal);
+  if (options.signal?.aborted) throw new LoadError('aborted');
+
   const picked = pickMainFile(files);
-  if (!picked) throw new LoadError('unsupported', files.map((f) => f.name).join(', '));
+  if (!picked) throw new LoadError('unsupported', rawFiles.map((f) => f.name).join(', '));
   const { file, format } = picked;
   if (file.size === 0) throw new LoadError('empty', file.name);
 
-  options.onProgress?.({ stage: 'reading' });
   const name = baseName(file.name);
   const common = {
     name,
@@ -59,7 +74,16 @@ export async function loadFiles(files: File[], options: LoadOptions = {}): Promi
 
   const fromDoc = async (doc: ModelDoc): Promise<LoadResult> => {
     options.onProgress?.({ stage: 'building' });
-    return { ...common, unit: doc.unit ?? common.unit, root: await buildObject(doc), warnings: doc.warnings };
+    return {
+      ...common,
+      unit: doc.unit ?? common.unit,
+      upAxis: doc.upAxis ?? common.upAxis,
+      solid: doc.pointCloud ? false : common.solid,
+      pointCloud: doc.pointCloud,
+      cameras: doc.cameras,
+      root: await buildObject(doc),
+      warnings: doc.warnings,
+    };
   };
 
   const external = externalLoaders.get(format.id);
@@ -79,6 +103,16 @@ export async function loadFiles(files: File[], options: LoadOptions = {}): Promi
     );
   }
 
+  if (format.id === '3dm') {
+    const buffer = await file.arrayBuffer();
+    return fromDoc(await runWorker(createRhinoWorker, { buffer, fileName: name }, [buffer], options));
+  }
+
+  if (format.id === 'ifc') {
+    const buffer = await file.arrayBuffer();
+    return fromDoc(await runWorker(createIfcWorker, { buffer, fileName: name }, [buffer], options));
+  }
+
   if (format.id === 'skp') {
     const buffer = await file.arrayBuffer();
     return fromDoc(await runWorker(createSkpWorker, { buffer, fileName: name }, [buffer], options));
@@ -89,11 +123,47 @@ export async function loadFiles(files: File[], options: LoadOptions = {}): Promi
     return fromDoc(await runWorker(createDxfWorker, { buffer, fileName: name }, [buffer], options));
   }
 
+  // STL / PLY / PCD / XYZ 在 Web Worker 中解析（大文件不卡界面且可随时取消）
+  if (HAS_WORKER && (format.id === 'stl' || format.id === 'ply' || format.id === 'pcd' || format.id === 'xyz')) {
+    const buffer = await file.arrayBuffer();
+    return fromDoc(await runWorker(createMeshWorker, { format: format.id, buffer, fileName: name }, [buffer], options));
+  }
+
+  // OBJ：无远程 basePath 且无外部贴图时也在 Worker 中解析，避免百兆 OBJ 卡顿主线程
+  if (HAS_WORKER && format.id === 'obj' && !options.basePath) {
+    const buffer = await file.arrayBuffer();
+    const headText = decodeTextBytes(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 16384)));
+    const mtlName = /^mtllib\s+(.+?)\s*$/m.exec(headText)?.[1]?.toLowerCase();
+    const mtlLeaf = mtlName?.split(/[\\/]/).pop();
+    const mtlFile =
+      files.find((f) => mtlLeaf && f.name.toLowerCase() === mtlLeaf) ??
+      files.find((f) => extensionOf(f.name) === 'mtl');
+    if (!mtlFile) {
+      return fromDoc(await runWorker(createMeshWorker, { format: 'obj', buffer, fileName: name }, [buffer], options));
+    }
+    const mtlBuffer = await mtlFile.arrayBuffer();
+    const mtlText = decodeTextBytes(new Uint8Array(mtlBuffer));
+    if (!mtlHasTextures(mtlText)) {
+      return fromDoc(
+        await runWorker(createMeshWorker, { format: 'obj', buffer, mtlBuffer, fileName: name }, [buffer, mtlBuffer], options),
+      );
+    }
+  }
+
   options.onProgress?.({ stage: 'parsing' });
   try {
-    const root = await loadWithThree(format.id, file, files, options.basePath);
+    const loaded = await loadWithThree(format.id, file, files, options.basePath, options.renderer);
     if (options.signal?.aborted) throw new LoadError('aborted');
-    return { ...common, root, warnings: [] };
+    return {
+      ...common,
+      solid: loaded.pointCloud ? false : common.solid,
+      root: loaded.root,
+      animations: loaded.animations,
+      cameras: loaded.cameras,
+      materialVariants: loaded.materialVariants,
+      pointCloud: loaded.pointCloud,
+      warnings: [],
+    };
   } catch (err) {
     if (err instanceof LoadError) throw err;
     throw new LoadError('parse', err instanceof Error ? err.message : String(err));

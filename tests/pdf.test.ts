@@ -196,4 +196,56 @@ describe('PDF paper sizes, line styles & drawing frame templates', () => {
     expect(minimal.code + minimal.size + minimal.qty).toBe(520);
     expect(DEFAULT_PDF_PREFS.weightMode).toBe('uniform');
   });
+
+  it('renders optional part labels onto vector PDF preview SVG and exported PDF', async () => {
+    const partLabels = [
+      { x: 0.25, y: 0.4, title: 'A Panel-1 x2', detail: '1657.4 x 801.7 x 15' },
+      { x: 0.75, y: 0.7, title: 'B Panel-2', detail: '1591.3 x 726.7 x 15' },
+    ];
+    const preview = lineArtToPreviewSvg(SAMPLE_ART, 0.65, { partLabels });
+    expect(preview.svg).toContain('data-layer="part-labels"');
+    expect(preview.svg).toContain('A Panel-1 x2');
+    expect(preview.svg).toContain('1657.4 x 801.7 x 15');
+    expect(preview.svg).toContain('B Panel-2');
+
+    const pdfBlob = lineArtToPdf(SAMPLE_ART, 0.65, 'Parts View', { partLabels });
+    const text = new TextDecoder('latin1').decode(new Uint8Array(await pdfBlob.arrayBuffer()));
+    expect(text.startsWith('%PDF-1.4')).toBe(true);
+    expect(text).toContain('/BaseFont /Helvetica-Bold');
+    expect(text).not.toContain('/Subtype /Image');
+    expect(text).toContain('%%EOF');
+  });
+
+  it('outputs Chinese part labels and title block as true native Type0 CJK vector text with zero raster images', async () => {
+    const partLabels = [
+      { x: 0.3, y: 0.45, title: 'A 图形267 ×3', detail: '1,657.4 × 801.7 × 15' },
+      { x: 0.7, y: 0.65, title: 'B 图形266', detail: '1,591.3 × 726.7 × 15' },
+    ];
+    const frame: PdfFrameConfig = {
+      enabled: true,
+      style: 'engineering',
+      company: '小柴工业设计',
+      productName: '贝塞尔改尺寸',
+      productInfo: '15mm 多层板',
+      version: 'V1.0',
+      drawingNo: 'SL-001',
+      author: '设计师',
+      date: '2026-12-25',
+      viewInfo: '俯视 · 正交投影',
+      dimensions: '1657 × 802 × 15 mm',
+      notes: '导入 Illustrator 排版',
+    };
+
+    const pdfBlob = lineArtToPdf(SAMPLE_ART, 0.65, '贝塞尔改尺寸', { frame, frameLabels: LABELS, partLabels });
+    const text = new TextDecoder('latin1').decode(new Uint8Array(await pdfBlob.arrayBuffer()));
+    expect(text.startsWith('%PDF-1.4')).toBe(true);
+    expect(text).toContain('/Subtype /Type0');
+    expect(text).toContain('/Encoding /UniGB-UTF16-H');
+    expect(text).toContain('/Subtype /CIDFontType2');
+    expect(text).toContain('/Ordering (GB1)');
+    // 全程零图片 XObject，Illustrator 导入后全部为可编辑矢量文字与路径
+    expect(text).not.toContain('/Subtype /Image');
+    expect(text).not.toContain('/DCTDecode');
+    expect(text).toContain('%%EOF');
+  });
 });

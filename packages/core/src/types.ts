@@ -48,6 +48,59 @@ export type ClipAxis = 'x' | 'y' | 'z';
 /** 导出 HTML/GLB 时的模型压缩质量档位 */
 export type ExportQuality = 'compact' | 'balanced' | 'high';
 
+/** 导出 3D 格式转换支持的目标格式 */
+export type Export3dFormat = 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | '3mf' | 'usdz';
+
+/** 导出 3D 格式转换时的压缩/精度档位（original 为原始无损几何） */
+export type Export3dQuality = 'original' | ExportQuality;
+
+export interface Export3dOptions {
+  format: Export3dFormat;
+  /** 导出范围：全部可见零件 / 仅当前选中零件 */
+  scope: 'all' | 'selected';
+  /** GLB / glTF 几何量化与贴图压缩档位 */
+  quality?: Export3dQuality;
+  /** STL / PLY 是否二进制编码（默认 true） */
+  binary?: boolean;
+  /** 是否还原爆炸/平铺姿态再导出（默认 true） */
+  resetExplode?: boolean;
+  /** 导出文件的上方向（默认按格式惯例：STL/3MF 为 Z，GLB/USDZ 为 Y） */
+  upAxis?: UpAxis;
+  /** OBJ 导出时一并生成 MTL 材质（zip 打包） */
+  includeMtl?: boolean;
+}
+
+/** 模型自带的预设相机 / 场景页（glTF Cameras、SketchUp Scenes、Rhino Named Views） */
+export interface SceneCamera {
+  name: string;
+  position: [number, number, number];
+  target: [number, number, number];
+  up?: [number, number, number];
+  projection: Projection;
+  fov?: number;
+  orthoHeight?: number;
+  hiddenLayers?: string[];
+}
+
+/** 模型原生自带动画片段信息 */
+export interface ModelAnimationClipInfo {
+  index: number;
+  name: string;
+  duration: number;
+}
+
+/** 模型原生自带动画播放状态 */
+export interface ModelAnimationState {
+  clips: ModelAnimationClipInfo[];
+  clipIndex: number;
+  playing: boolean;
+  loop: boolean;
+  speed: number;
+  time: number;
+  duration: number;
+  progress: number;
+}
+
 /** 剖切面状态 */
 export interface ClipState {
   enabled: boolean;
@@ -85,12 +138,20 @@ export interface ModelInfo {
   solid?: boolean;
   /** 图纸格式（DXF / DWG） */
   drawing?: boolean;
+  /** 点云模型 */
+  pointCloud?: boolean;
   /** 平面图纸（由 Viewer 检测）：默认俯视 + 正交 */
   flat?: boolean;
   /** 多布局名称列表 */
   layouts?: string[];
   /** 当前激活的布局名 */
   activeLayout?: string;
+  /** 模型自带的预设相机 / 场景页 */
+  cameras?: SceneCamera[];
+  /** glTF KHR_materials_variants 材质变体名称列表 */
+  materialVariants?: string[];
+  /** 模型自带的骨骼 / 关键帧动画列表 */
+  animations?: ModelAnimationClipInfo[];
 }
 
 export type DrawingBackground = 'theme' | 'dark' | 'light';
@@ -119,8 +180,10 @@ export interface ModelStats {
   parts: number;
   meshes: number;
   triangles: number;
-  /** 线段数（图纸） */
+  /** 线段数（图纸 / 曲线） */
   segments: number;
+  /** 点云点数 */
+  points: number;
   /** 模型坐标系下的包围盒尺寸 */
   size: [number, number, number];
 }
@@ -135,6 +198,7 @@ export interface ObjectInfo {
   parts: number;
   triangles: number;
   segments: number;
+  points: number;
   size: [number, number, number];
   /** 表面积（模型单位²），仅封闭实体格式 */
   area?: number;
@@ -417,6 +481,10 @@ export interface ViewerEventMap {
   drawing2dLock: boolean;
   /** 装配动画状态变化 */
   assembly: AssemblyState;
+  /** 模型自带动画状态变化 */
+  modelAnimation: ModelAnimationState;
+  /** 激活的 glTF 材质变体下标（null = 默认材质） */
+  materialVariant: number | null;
 }
 
 /** 相机状态（画面同步用）：世界坐标下的相机位置和观察目标 */

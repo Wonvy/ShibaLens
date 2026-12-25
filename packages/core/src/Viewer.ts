@@ -10,6 +10,8 @@ import {
   computeAssemblyDuration,
   IDLE_ASSEMBLY_STATE,
 } from './assembly';
+import { IDLE_MODEL_ANIMATION_STATE, ModelAnimationController } from './clipAnimation';
+import { exportObject3D, type Export3dResult } from './exporters';
 import { ExplodeController } from './explode';
 import { analyzeParts, type PartFrame } from './parts';
 import {
@@ -39,13 +41,16 @@ import {
   disposeObject,
   forEachLine,
   forEachMesh,
+  forEachPoints,
   forEachRenderable,
   isAncestorOrSelf,
   isInternal,
   isLineObject,
   isPart,
+  isPointsObject,
   isRenderableMesh,
   normalizeModel,
+  pointCount,
   segmentCount,
   triangleCount,
 } from './model';
@@ -59,15 +64,19 @@ import type {
   DrawingBackground,
   DrawingTextHit,
   ExplodeMode,
+  Export3dOptions,
   ExportQuality,
   IllustrationSettings,
   MaterialDef,
+  ModelAnimationClipInfo,
+  ModelAnimationState,
   NavBinding,
   NavModifier,
   PartsReport,
   RenderImageOptions,
   RenderMode,
   RenderSettings,
+  SceneCamera,
   ScreenAnchor,
   TextureResolver,
   MeasureFormatter,
@@ -296,6 +305,10 @@ export class Viewer {
   private assemblyLoop = true;
   private assemblySpeed = 1;
   private assemblyCapturing = false;
+  private readonly clipAnim = new ModelAnimationController();
+  private lastModelAnimEmit = 0;
+  private activeMaterialVariant: number | null = null;
+  private pointSize = 2.5;
   private envTexture: THREE.Texture;
   private customEnvironment: THREE.Texture | null = null;
   private renderSettings: RenderSettings = { ...DEFAULT_RENDER_SETTINGS };
@@ -463,12 +476,25 @@ export class Viewer {
 
   // ───────────────────────── 模型 ─────────────────────────
 
-  setModel(root: THREE.Object3D, info: ModelInfo): void {
+  getRenderer(): THREE.WebGLRenderer {
+    return this.renderer;
+  }
+
+  setModel(
+    root: THREE.Object3D,
+    info: ModelInfo,
+    extras?: {
+      animations?: THREE.AnimationClip[];
+      cameras?: SceneCamera[];
+      materialVariants?: string[];
+    },
+  ): void {
     this.clearModel();
     const rawLayouts = root.userData.slLayouts as { name: string; root: THREE.Object3D }[] | undefined;
     const activeLayout = (root.userData.slActiveLayout as string | undefined) ?? rawLayouts?.[0]?.name;
     this.drawingLayouts = rawLayouts ? rawLayouts.map((l) => ({ name: l.name, root: l.root, normalized: l.root === root })) : [];
-    const model = normalizeModel(root, info.name);
+    const hasAnims = Boolean(extras?.animations?.length);
+    const model = normalizeModel(root, info.name, { preserveHierarchy: hasAnims });
     if (!model.name) model.name = info.name;
     if (this.drawingLayouts.length) {
       const first = this.drawingLayouts.find((l) => l.root === root);
@@ -477,11 +503,18 @@ export class Viewer {
         first.normalized = true;
       }
     }
+    const animState = this.clipAnim.setClips(model, extras?.animations ?? []);
+    this.activeMaterialVariant = null;
     this.activateModelRoot(model, {
       ...info,
       layouts: this.drawingLayouts.length > 1 ? this.drawingLayouts.map((l) => l.name) : undefined,
       activeLayout: this.drawingLayouts.length > 1 ? activeLayout : undefined,
+      cameras: extras?.cameras?.length ? extras.cameras : info.cameras,
+      materialVariants: extras?.materialVariants?.length ? extras.materialVariants : info.materialVariants,
+      animations: animState.clips.length ? animState.clips : undefined,
     });
+    this.events.emit('modelAnimation', animState);
+    this.events.emit('materialVariant', null);
   }
 
   private activateModelRoot(model: THREE.Object3D, info: ModelInfo): void {
@@ -500,6 +533,13 @@ export class Viewer {
     forEachMesh(model, (mesh) => {
       mesh.layers.enable(OUTLINE_LAYER);
       this.applyMaterials(mesh, false);
+    });
+    forEachPoints(model, (pts) => {
+      const mat = pts.material as THREE.PointsMaterial;
+      if (mat?.isPointsMaterial) {
+        mat.size = this.pointSize;
+        mat.sizeAttenuation = false;
+      }
     });
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
 
@@ -572,6 +612,8 @@ export class Viewer {
   clearModel(): void {
     if (!this.model) return;
     this.clearDrawingHighlight();
+    this.clipAnim.dispose();
+    this.activeMaterialVariant = null;
     this.assembly.reset();
     this.assemblyConfig = null;
     this.assemblyState = { ...IDLE_ASSEMBLY_STATE, loop: this.assemblyLoop, speed: this.assemblySpeed };
@@ -631,6 +673,8 @@ export class Viewer {
     this.events.emit('model', null);
     this.events.emit('tree', null);
     this.events.emit('assembly', { ...this.assemblyState });
+    this.events.emit('modelAnimation', { ...IDLE_MODEL_ANIMATION_STATE });
+    this.events.emit('materialVariant', null);
     this.needsRender = true;
   }
 
@@ -822,6 +866,12 @@ export class Viewer {
     forEachMesh(this.model, (mesh) => this.applyMaterials(mesh, isSel(mesh)));
     forEachLine(this.model, (line) => {
       line.material = isSel(line) ? this.mats.lineSelected : (line.userData.slOrig as THREE.Material);
+    });
+    forEachPoints(this.model, (pts) => {
+      const mat = pts.material as THREE.PointsMaterial;
+      if (mat?.isPointsMaterial) {
+        mat.size = isSel(pts) ? this.pointSize + 1 : this.pointSize;
+      }
     });
     this.ptMaterialsDirty = true;
     this.needsRender = true;
@@ -1040,9 +1090,10 @@ export class Viewer {
     return this.projection;
   }
 
-  setView(view: StandardView, animate = true): void {
+  setView(view: StandardView, animate = true, aspect?: number): void {
     this.lookFrom(new THREE.Vector3(...VIEW_DIRECTIONS[view]), animate);
-    this.fitAll(animate);
+    if (aspect) this.fitForAspect(aspect, animate);
+    else this.fitAll(animate);
   }
 
   /** 从某个方向（世界坐标，指向相机）看向当前目标，不改变缩放 */
@@ -1052,6 +1103,79 @@ export class Viewer {
     const azimuth = Math.hypot(d.x, d.z) < 1e-6 ? 0 : Math.atan2(d.x, d.z);
     const polar = Math.acos(THREE.MathUtils.clamp(d.y, -1, 1));
     void this.controls.rotateTo(nearestAngle(this.controls.azimuthAngle, azimuth), polar, animate);
+  }
+
+  /** 切换到模型自带的预设相机 / 场景页（SketchUp Scenes、glTF Cameras、Rhino Named Views） */
+  applySceneCamera(cam: SceneCamera, animate = true): void {
+    if (!this.model) return;
+    this.wrapper.updateMatrixWorld(true);
+    const pos = new THREE.Vector3(...cam.position).applyMatrix4(this.wrapper.matrixWorld);
+    const target = new THREE.Vector3(...cam.target).applyMatrix4(this.wrapper.matrixWorld);
+    if (cam.projection !== this.projection) this.setProjection(cam.projection);
+    if (cam.projection === 'perspective' && cam.fov && Number.isFinite(cam.fov) && cam.fov >= 5 && cam.fov <= 120) {
+      this.perspCam.fov = cam.fov;
+      this.perspCam.updateProjectionMatrix();
+    } else if (cam.projection === 'orthographic' && cam.orthoHeight && Number.isFinite(cam.orthoHeight) && cam.orthoHeight > 1e-6) {
+      this.orthoHeight = cam.orthoHeight;
+      this.orthoCam.zoom = 1;
+      this.updateOrthoFrustum();
+    }
+    if (cam.hiddenLayers) {
+      const hiddenSet = new Set(cam.hiddenLayers);
+      this.model.traverse((o) => {
+        if (isInternal(o)) return;
+        const layer = (o.userData.slProps as Record<string, string> | undefined)?.['@layer'];
+        if (layer !== undefined) o.visible = !hiddenSet.has(layer);
+      });
+      this.markSceneDirty();
+      this.events.emit('tree', null);
+    }
+    void this.controls.setLookAt(pos.x, pos.y, pos.z, target.x, target.y, target.z, animate);
+    this.updateClipping();
+    this.needsRender = true;
+  }
+
+  /** 点云点径控制（像素） */
+  getPointSize(): number {
+    return this.pointSize;
+  }
+
+  setPointSize(size: number): void {
+    this.pointSize = THREE.MathUtils.clamp(size, 1, 12);
+    if (!this.model) return;
+    forEachPoints(this.model, (pts) => {
+      const mat = pts.material as THREE.PointsMaterial;
+      if (mat?.isPointsMaterial) {
+        mat.size = this.pointSize;
+        mat.needsUpdate = true;
+      }
+    });
+    this.needsRender = true;
+  }
+
+  /** glTF KHR_materials_variants 材质变体列表与切换 */
+  getMaterialVariants(): string[] {
+    return this.info?.materialVariants ?? [];
+  }
+
+  getActiveMaterialVariant(): number | null {
+    return this.activeMaterialVariant;
+  }
+
+  setMaterialVariant(index: number | null): void {
+    if (!this.model || !this.info?.materialVariants?.length) return;
+    const next = index !== null && index >= 0 && index < this.info.materialVariants.length ? index : null;
+    if (next === this.activeMaterialVariant) return;
+    this.activeMaterialVariant = next;
+    forEachMesh(this.model, (mesh) => {
+      const variants = mesh.userData.slVariantMaterials as Record<number, THREE.Material> | undefined;
+      const defMat = mesh.userData.slDefaultVariantMaterial as THREE.Material | THREE.Material[] | undefined;
+      if (!variants || !defMat) return;
+      mesh.userData.slOrig = next !== null && variants[next] ? variants[next] : defMat;
+    });
+    this.refreshMaterials();
+    this.events.emit('materialVariant', next);
+    this.events.emit('material', this.selectedId ?? 0);
   }
 
   /** 当前相机状态（画面同步用） */
@@ -1114,11 +1238,117 @@ export class Viewer {
   settleCamera(): void {
     this.controls.update(10);
     this.controls.update(10);
+    this.updateClipping();
     this.camera.updateMatrixWorld();
     for (const v of this.auxViews) v.camera.updateMatrixWorld();
     this.auxFitDirty = true;
     this.needsRender = true;
     this.events.emit('camera', null);
+  }
+
+  /**
+   * 构造与目标纸张内容区宽高比一致的虚拟投影相机（单视图 PDF 预览/导出专用）。
+   * 始终扩展较短一侧的视锥，绝不裁切视口内可见的几何体，彻底消除宽屏视口与 A4/竖版纸张比例不一致导致的上下/左右裁切。
+   */
+  private cameraForAspect(aspect?: number): {
+    camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+    width: number;
+    height: number;
+    custom: boolean;
+  } {
+    const vp = this.size();
+    if (!aspect || !Number.isFinite(aspect) || aspect <= 0 || this.auxViews.length > 0) {
+      return { camera: this.camera, width: vp.width, height: vp.height, custom: false };
+    }
+    const vpAspect = vp.width / Math.max(1, vp.height);
+    const base = Math.max(800, Math.min(1800, Math.max(vp.width, vp.height)));
+    const width = aspect >= 1 ? Math.round(base) : Math.max(320, Math.round(base * aspect));
+    const height = aspect >= 1 ? Math.max(320, Math.round(base / aspect)) : Math.round(base);
+    this.camera.updateMatrixWorld();
+
+    if (this.camera instanceof THREE.OrthographicCamera) {
+      const cam = this.camera.clone();
+      const halfH = (this.camera.top - this.camera.bottom) * 0.5;
+      const halfW = halfH * vpAspect;
+      let newHalfW = halfW;
+      let newHalfH = halfH;
+      if (aspect < vpAspect) newHalfH = halfW / aspect;
+      else newHalfW = halfH * aspect;
+      cam.left = -newHalfW;
+      cam.right = newHalfW;
+      cam.top = newHalfH;
+      cam.bottom = -newHalfH;
+      cam.zoom = this.camera.zoom;
+      cam.updateProjectionMatrix();
+      cam.updateMatrixWorld();
+      return { camera: cam, width, height, custom: true };
+    }
+
+    const cam = this.camera.clone();
+    cam.aspect = aspect;
+    if (aspect < vpAspect) {
+      const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)) * (vpAspect / aspect);
+      cam.fov = Math.min(120, THREE.MathUtils.radToDeg(2 * Math.atan(tanHalf)));
+    }
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    return { camera: cam, width, height, custom: true };
+  }
+
+  /** 按目标纸张内容区宽高比精确居中适应所有可见几何体（投影包围盒 8 个角点，保证四周零裁切） */
+  fitForAspect(aspect?: number, animate = false): void {
+    if (!this.model) return;
+    if (!animate) this.settleCamera();
+    const box = boxOf(this.model, true);
+    if (box.isEmpty()) return;
+
+    const center = box.getCenter(new THREE.Vector3());
+    const right = new THREE.Vector3();
+    const up = new THREE.Vector3();
+    const forward = new THREE.Vector3();
+    this.camera.updateMatrixWorld();
+    this.camera.matrixWorld.extractBasis(right, up, forward);
+
+    let halfX = 0;
+    let halfY = 0;
+    let halfZ = 0;
+    const corner = new THREE.Vector3();
+    for (let i = 0; i < 8; i++) {
+      corner
+        .set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z)
+        .sub(center);
+      halfX = Math.max(halfX, Math.abs(corner.dot(right)));
+      halfY = Math.max(halfY, Math.abs(corner.dot(up)));
+      halfZ = Math.max(halfZ, Math.abs(corner.dot(forward)));
+    }
+
+    const margin = this.dimensions.visible ? 1.24 : this.tileFactor > 0.5 ? 1.14 : 1.08;
+    const targetHalfX = Math.max(halfX * margin, this.radius * 1e-3);
+    const targetHalfY = Math.max(halfY * margin, this.radius * 1e-3);
+
+    const vp = this.size();
+    const vpAspect = vp.width / Math.max(1, vp.height);
+    const a = aspect && Number.isFinite(aspect) && aspect > 0 && this.auxViews.length === 0 ? aspect : vpAspect;
+
+    if (this.projection === 'orthographic') {
+      const halfH = (this.orthoCam.top - this.orthoCam.bottom) * 0.5;
+      const halfW = halfH * vpAspect;
+      const effHalfW = a < vpAspect ? halfW : halfH * a;
+      const effHalfH = a < vpAspect ? halfW / a : halfH;
+      const nextZoom = Math.min(effHalfW / targetHalfX, effHalfH / targetHalfY);
+      const safeDist = Math.max(this.controls.distance, halfZ * 2 + this.radius * 2);
+      const p = center.clone().addScaledVector(forward, safeDist);
+      void this.controls.setLookAt(p.x, p.y, p.z, center.x, center.y, center.z, animate);
+      void this.controls.zoomTo(Math.max(1e-4, nextZoom), animate);
+    } else {
+      const baseTanV = Math.tan(THREE.MathUtils.degToRad(this.perspCam.fov * 0.5));
+      const effTanV = a < vpAspect ? baseTanV * (vpAspect / a) : baseTanV;
+      const effTanH = effTanV * a;
+      const dist = Math.max(targetHalfY / effTanV, targetHalfX / effTanH) + halfZ;
+      const p = center.clone().addScaledVector(forward, Math.max(dist, this.radius * 0.05));
+      void this.controls.setLookAt(p.x, p.y, p.z, center.x, center.y, center.z, animate);
+    }
+    if (!animate) this.settleCamera();
   }
 
   /** 主视口 CSS 尺寸 */
@@ -1443,10 +1673,11 @@ export class Viewer {
     this.needsRender = true;
   }
 
-  /** 返回当前主视口下平铺零件的标注锚点（归一化坐标 0..1），供 BOM PDF 总览图叠加零件编号与名称 */
-  getTileOverviewAnchors() {
+  /** 返回当前主视口（或指定纸张宽高比虚拟相机）下平铺零件的标注锚点（归一化坐标 0..1），供 PDF 叠加零件编号与名称 */
+  getTileOverviewAnchors(aspect?: number) {
     if (!this.tile.active || this.tileFactor < 0.5) return [];
-    return this.tile.getProjectedAnchors(this.camera);
+    const { camera } = this.cameraForAspect(aspect);
+    return this.tile.getProjectedAnchors(camera);
   }
 
   /**
@@ -1732,6 +1963,7 @@ export class Viewer {
   }
 
   playAssembly(options: { restart?: boolean; loop?: boolean; speed?: number } = {}): void {
+    if (this.clipAnim.isPlaying) this.pauseModelAnimation();
     if (options.loop !== undefined) this.assemblyLoop = options.loop;
     if (options.speed !== undefined) this.assemblySpeed = clampAssemblySpeed(options.speed);
     if (!this.ensureAssemblyReady()) return;
@@ -1947,6 +2179,66 @@ export class Viewer {
         this.events.emit('assembly', { ...this.assemblyState });
       },
     };
+  }
+
+  // ───────────────────────── 模型自带动画（骨骼 / 关键帧 / Morph） ─────────────────────────
+
+  getModelAnimations(): ModelAnimationClipInfo[] {
+    return this.clipAnim.getClips();
+  }
+
+  getModelAnimationState(): ModelAnimationState {
+    return this.clipAnim.getState();
+  }
+
+  selectModelAnimation(index: number, autoPlay = false): void {
+    if (!this.clipAnim.hasClips) return;
+    if (autoPlay && this.assembly.active) this.stopAssembly();
+    const state = this.clipAnim.select(index, autoPlay);
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('modelAnimation', state);
+  }
+
+  playModelAnimation(): void {
+    if (!this.clipAnim.hasClips) return;
+    if (this.assembly.active) this.stopAssembly();
+    const state = this.clipAnim.play();
+    this.needsRender = true;
+    this.events.emit('modelAnimation', state);
+  }
+
+  pauseModelAnimation(): void {
+    if (!this.clipAnim.hasClips) return;
+    const state = this.clipAnim.pause();
+    this.events.emit('modelAnimation', state);
+  }
+
+  stopModelAnimation(): void {
+    if (!this.clipAnim.hasClips) return;
+    const state = this.clipAnim.stop();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('modelAnimation', state);
+  }
+
+  seekModelAnimation(value: number, normalized = true): void {
+    if (!this.clipAnim.hasClips) return;
+    if (this.assembly.active) this.stopAssembly();
+    const state = this.clipAnim.seek(value, normalized);
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('modelAnimation', state);
+  }
+
+  setModelAnimationLoop(loop: boolean): void {
+    const state = this.clipAnim.setLoop(loop);
+    this.events.emit('modelAnimation', state);
+  }
+
+  setModelAnimationSpeed(speed: number): void {
+    const state = this.clipAnim.setSpeed(speed);
+    this.events.emit('modelAnimation', state);
   }
 
   // ───────────────────────── 测量 ─────────────────────────
@@ -3068,6 +3360,13 @@ export class Viewer {
       mesh.layers.enable(OUTLINE_LAYER);
       this.applyMaterials(mesh, false);
     });
+    forEachPoints(model, (pts) => {
+      const mat = pts.material as THREE.PointsMaterial;
+      if (mat?.isPointsMaterial) {
+        mat.size = this.pointSize;
+        mat.sizeAttenuation = false;
+      }
+    });
     this.applyAutoColors();
     this.applyDrawingColorContrast();
 
@@ -3129,7 +3428,7 @@ export class Viewer {
         kind: part ? 'part' : 'assembly',
         visible: o.visible,
         color: o.userData.slColor as string | undefined,
-        children: part ? [] : contentChildren(o).filter((c) => c.children.length > 0 || isRenderableMesh(c) || isLineObject(c)).map(build),
+        children: part ? [] : contentChildren(o).filter((c) => c.children.length > 0 || isRenderableMesh(c) || isLineObject(c) || isPointsObject(c)).map(build),
       };
     };
     return build(this.model);
@@ -3146,6 +3445,7 @@ export class Viewer {
     let meshes = 0;
     let triangles = 0;
     let segments = 0;
+    let points = 0;
     forEachMesh(this.model, (m) => {
       meshes++;
       triangles += triangleCount(m.geometry);
@@ -3153,8 +3453,11 @@ export class Viewer {
     forEachLine(this.model, (l) => {
       segments += segmentCount(l.geometry);
     });
+    forEachPoints(this.model, (p) => {
+      points += pointCount(p.geometry);
+    });
     const size = this.modelBox(this.model).getSize(new THREE.Vector3());
-    return { parts: collectParts(this.model).length, meshes, triangles, segments, size: [size.x, size.y, size.z] };
+    return { parts: collectParts(this.model).length, meshes, triangles, segments, points, size: [size.x, size.y, size.z] };
   }
 
   getObjectInfo(id: number): ObjectInfo | null {
@@ -3164,6 +3467,7 @@ export class Viewer {
     for (let p = o.parent; p && p !== this.wrapper; p = p.parent) path.unshift(p.name);
     let triangles = 0;
     let segments = 0;
+    let points = 0;
     let area = 0;
     let volume = 0;
     const solid = this.info?.solid === true;
@@ -3181,6 +3485,9 @@ export class Viewer {
     forEachLine(o, (l) => {
       segments += segmentCount(l.geometry);
     });
+    forEachPoints(o, (p) => {
+      points += pointCount(p.geometry);
+    });
     const size = this.modelBox(o).getSize(new THREE.Vector3());
     return {
       id,
@@ -3191,6 +3498,7 @@ export class Viewer {
       parts: collectParts(o).length,
       triangles,
       segments,
+      points,
       size: [size.x, size.y, size.z],
       area: solid && triangles ? area : undefined,
       volume: solid && triangles ? Math.abs(volume) : undefined,
@@ -3238,8 +3546,10 @@ export class Viewer {
    * - transparent：透明背景（说明书视图的白纸、环境背景都去掉）
    * - background：给透明的地方铺底色
    */
-  captureImage(options: { scale?: number; transparent?: boolean; background?: string; type?: 'image/png' | 'image/jpeg' } = {}): Promise<Blob> {
+  captureImage(options: { scale?: number; transparent?: boolean; background?: string; type?: 'image/png' | 'image/jpeg'; aspect?: number } = {}): Promise<Blob> {
     const transparent = options.transparent === true;
+    const customCam = this.renderMode === 'raster' ? this.cameraForAspect(options.aspect) : null;
+    const useCustom = !!customCam?.custom;
     const views: {
       element: HTMLElement;
       renderer: THREE.WebGLRenderer;
@@ -3247,16 +3557,18 @@ export class Viewer {
       draw: () => void;
       resizable: boolean;
       size: () => { width: number; height: number };
+      customSize?: { width: number; height: number };
     }[] = [
       {
         element: this.container,
         renderer: this.renderer,
-        camera: this.camera,
-        size: () => this.size(),
+        camera: useCustom ? customCam!.camera : this.camera,
+        size: () => (useCustom ? { width: customCam!.width, height: customCam!.height } : this.size()),
+        customSize: useCustom ? { width: customCam!.width, height: customCam!.height } : undefined,
         resizable: this.renderMode === 'raster',
         draw: () => {
           if (this.renderMode === 'pathtrace' && this.pathTracer) this.pathTracer.renderSample();
-          else this.renderFrame();
+          else this.renderFrame(useCustom ? customCam!.camera : this.camera);
         },
       },
       ...this.auxViews.map((v) => ({
@@ -3268,7 +3580,11 @@ export class Viewer {
         draw: () => this.renderAuxView(v, transparent),
       })),
     ];
-    const rects = views.map((v) => v.element.getBoundingClientRect());
+    const rects = views.map((v) =>
+      v.customSize
+        ? ({ left: 0, top: 0, right: v.customSize.width, bottom: v.customSize.height, width: v.customSize.width, height: v.customSize.height } as DOMRect)
+        : v.element.getBoundingClientRect(),
+    );
     const left = Math.min(...rects.map((r) => r.left));
     const top = Math.min(...rects.map((r) => r.top));
     const right = Math.max(...rects.map((r) => r.right));
@@ -3298,8 +3614,10 @@ export class Viewer {
       views.forEach((v, i) => {
         const r = v.renderer;
         const pr = r.getPixelRatio();
+        const origSize = i === 0 ? this.size() : v.size();
         const { width, height } = v.size();
-        if (v.resizable && s !== 1) {
+        const needResize = v.resizable && (s !== 1 || !!v.customSize);
+        if (needResize) {
           r.setPixelRatio(pr * s);
           r.setSize(width, height, false);
         }
@@ -3322,9 +3640,9 @@ export class Viewer {
           });
           drawDimensionsToCanvas(ctx, dims, drawX, drawY, ratio * s);
         }
-        if (v.resizable && s !== 1) {
+        if (needResize) {
           r.setPixelRatio(pr);
-          r.setSize(width, height, false);
+          r.setSize(origSize.width, origSize.height, false);
         }
       });
     } finally {
@@ -3685,10 +4003,98 @@ export class Viewer {
   }
 
   /**
-   * 矢量线稿（只有看得见的线），用来导出 SVG / PDF。四视图时每个视图一组，按屏幕上的位置排好。
+   * 多格式 3D 模型导出转换（GLB / glTF / STL / OBJ+MTL / PLY / 3MF / USDZ）。
+   * 支持导出全部可见零件或仅当前选中零件、压缩质量档位、还原爆炸态及目标上方向转换。
    */
-  exportLineArt(options: Omit<LineArtOptions, 'autoLineColor'> = {}): LineArt | null {
+  async export3d(options: Export3dOptions): Promise<Export3dResult> {
+    if (!this.model || !this.info) throw new Error('no model');
+    const sourceObj =
+      options.scope === 'selected' && this.selectedId !== null ? this.getObject(this.selectedId) ?? this.model : this.model;
+    const restoreExplode = options.resetExplode !== false && this.explodeFactor > 0 ? this.explodeFactor : null;
+    if (restoreExplode !== null) {
+      this.explode.apply(this.model, this.explodeMode, 0, this.wrapper.quaternion);
+    }
+    const owned: THREE.BufferGeometry[] = [];
+    const cache = new Map<string, THREE.BufferGeometry>();
+    const quantQuality =
+      (options.format === 'glb' || options.format === 'gltf') && options.quality && options.quality !== 'original'
+        ? options.quality
+        : undefined;
+
+    const exportRoot = new THREE.Group();
+    try {
+      exportRoot.name = this.info.name;
+      // 保留模型到世界的变换（仅选中子对象时补上父链变换，使导出的零件姿态与视口一致）
+      this.wrapper.updateMatrixWorld(true);
+      if (sourceObj === this.model) {
+        exportRoot.quaternion.copy(this.wrapper.quaternion);
+      } else if (sourceObj.parent) {
+        const parentWorld = sourceObj.parent.matrixWorld.clone();
+        parentWorld.decompose(exportRoot.position, exportRoot.quaternion, exportRoot.scale);
+      }
+      const cloned = cloneForExport(sourceObj, quantQuality ? { quality: quantQuality, cache, owned } : undefined);
+      cloned.visible = true;
+      exportRoot.add(cloned);
+
+      // 根据目标格式上方向：世界空间当前为 Y-up；若目标要 Z-up（例如 STL / 3MF 给切片软件），绕 X 轴旋转 +90°
+      const targetUp = options.upAxis ?? (options.format === 'stl' || options.format === '3mf' ? 'Z' : 'Y');
+      const wrapped = new THREE.Group();
+      wrapped.name = this.info.name;
+      wrapped.add(exportRoot);
+      if (targetUp === 'Z') {
+        wrapped.rotation.x = Math.PI / 2;
+      }
+      wrapped.updateMatrixWorld(true);
+
+      const baseName =
+        options.scope === 'selected' && sourceObj !== this.model && sourceObj.name
+          ? `${this.info.name}-${sourceObj.name}`
+          : this.info.name;
+      return await exportObject3D(wrapped, baseName, this.info.unit, options);
+    } finally {
+      if (restoreExplode !== null) {
+        this.explode.apply(this.model, this.explodeMode, restoreExplode, this.wrapper.quaternion);
+      }
+      for (const g of owned) g.dispose();
+    }
+  }
+
+  /**
+   * 矢量线稿（只有看得见的线），用来导出 SVG / PDF。四视图时每个视图一组，按屏幕上的位置排好。
+   * 传入 aspect（单视图 PDF 内容区宽高比）时，自动按纸张比例扩展视锥，彻底避免宽屏视口裁切纸张内的图形。
+   */
+  exportLineArt(options: Omit<LineArtOptions, 'autoLineColor'> & { aspect?: number } = {}): LineArt | null {
     if (!this.model) return null;
+    const { aspect, ...lineOpts } = options;
+    const main = this.cameraForAspect(aspect);
+    if (main.custom && this.auxViews.length === 0) {
+      return {
+        width: main.width,
+        height: main.height,
+        views: [
+          {
+            x: 0,
+            y: 0,
+            width: main.width,
+            height: main.height,
+            paths: extractLineArt(this.renderer, this.scene, this.model, main.camera, main.width, main.height, { ...lineOpts, autoLineColor: INK }),
+            dimensions:
+              this.dimensions.visible && !this.editMode
+                ? this.dimensions.projectForCamera({
+                    box: this.dimensionTargetBox(),
+                    camera: main.camera,
+                    width: main.width,
+                    height: main.height,
+                    colorCtx: this.dimensionColorContext(true),
+                    includePending: false,
+                    interactive: false,
+                  })
+                : undefined,
+          },
+        ],
+      };
+    }
+
     const views: { element: HTMLElement; camera: THREE.PerspectiveCamera | THREE.OrthographicCamera; size: { width: number; height: number } }[] = [
       { element: this.container, camera: this.camera, size: this.size() },
       ...this.auxViews.map((v) => ({ element: v.host, camera: v.camera, size: v.size() })),
@@ -3707,7 +4113,7 @@ export class Viewer {
         y: rects[i].top - top,
         width: v.size.width,
         height: v.size.height,
-        paths: extractLineArt(this.renderer, this.scene, this.model!, v.camera, v.size.width, v.size.height, { ...options, autoLineColor: INK }),
+        paths: extractLineArt(this.renderer, this.scene, this.model!, v.camera, v.size.width, v.size.height, { ...lineOpts, autoLineColor: INK }),
         dimensions:
           this.dimensions.visible && !this.editMode
             ? this.dimensions.projectForCamera({
@@ -3784,12 +4190,12 @@ export class Viewer {
     this.mats.tangentInk.opacity = s.tangentOpacity;
   }
 
-  private renderFrame(): void {
+  private renderFrame(cam: THREE.PerspectiveCamera | THREE.OrthographicCamera = this.camera): void {
     const dpr = this.renderer.getPixelRatio();
     this.syncIllustrationInk(dpr);
-    this.renderer.render(this.scene, this.camera);
+    this.renderer.render(this.scene, cam);
     const options = this.outlineOptions(dpr);
-    if (options) (this.outline ??= new OutlinePass()).render(this.renderer, this.scene, this.camera, options);
+    if (options) (this.outline ??= new OutlinePass()).render(this.renderer, this.scene, cam, options);
   }
 
   private size(): { width: number; height: number } {
@@ -3821,10 +4227,11 @@ export class Viewer {
     this.orthoCam.updateProjectionMatrix();
   }
 
-  /** 根据相机距离动态调整近/远裁剪面，放大到细节时也不会被切掉 */
+  /** 根据相机距离动态调整近/远裁剪面，放大到细节或平铺放大范围时也不会被切掉 */
   private updateClipping(): void {
     const dist = this.controls.distance;
-    const r = this.radius;
+    const tileRadius = this.tile.active && !this.tile.target.isEmpty() ? this.tile.target.getBoundingSphere(new THREE.Sphere()).radius : 0;
+    const r = Math.max(this.radius, tileRadius);
     if (this.projection === 'perspective') {
       const near = Math.max(dist * 0.002, r * 1e-5);
       const far = dist + r * 30;
@@ -3849,6 +4256,17 @@ export class Viewer {
     if (this.assemblyCapturing) return;
     const moved = this.controls.update(delta);
     this.viewCube?.update();
+
+    if (this.clipAnim.isPlaying) {
+      if (this.clipAnim.tick(delta)) {
+        if (this.clip.enabled) this.updateClipPlane();
+        this.needsRender = true;
+        if (now - this.lastModelAnimEmit >= 33 || !this.clipAnim.isPlaying) {
+          this.lastModelAnimEmit = now;
+          this.events.emit('modelAnimation', this.clipAnim.getState());
+        }
+      }
+    }
 
     if (this.assembly.active && this.assemblyState.playing) {
       const dur = this.assembly.duration;
@@ -4391,7 +4809,9 @@ export class Viewer {
     this.raycaster.setFromCamera(ndc, camera);
     this.raycaster.firstHitOnly = true;
     const target = this.controls.getTarget(new THREE.Vector3());
-    this.raycaster.params.Line = { threshold: this.worldPerPixel(target) * 5 * pxScale };
+    const pxWorld = this.worldPerPixel(target);
+    this.raycaster.params.Line = { threshold: pxWorld * 5 * pxScale };
+    this.raycaster.params.Points = { threshold: pxWorld * Math.max(5, this.pointSize * 2) * pxScale };
     const candidates: THREE.Object3D[] = [];
     const ray = this.raycaster.ray;
     const worldSphere = new THREE.Sphere();

@@ -21,6 +21,7 @@ import {
   rescanLibrary,
   resetSelectedMaterial,
   saveCustomMaterial,
+  setMaterialVariant,
   updateSelectedMaterial,
 } from '../actions';
 import { nextPaint, renderThumbnailQueued } from '../materials/thumbQueue';
@@ -501,6 +502,8 @@ function DetectedLibraries({ detected, t, onAdded }: { detected: DetectedFolder[
 /** 右侧面板「材质」标签页 */
 export function MaterialContent() {
   const t = useT();
+  const model = useStore((s) => s.model);
+  const activeVariant = useStore((s) => s.materialVariant);
   const selection = useStore((s) => s.selection);
   const tree = useStore((s) => s.tree);
   const materialVersion = useStore((s) => s.materialVersion);
@@ -540,6 +543,30 @@ export function MaterialContent() {
 
   return (
     <div className="info-body material-body">
+      {model?.materialVariants && model.materialVariants.length > 0 && (
+        <section>
+          <div className="section-head">{t('material.variants')}</div>
+          <div className="chip-tabs variant-chips">
+            <button
+              type="button"
+              className={cls('chip-tab', activeVariant === null && 'active')}
+              onClick={() => setMaterialVariant(null)}
+            >
+              {t('material.variantDefault')}
+            </button>
+            {model.materialVariants.map((name, idx) => (
+              <button
+                key={`${name}-${idx}`}
+                type="button"
+                className={cls('chip-tab', activeVariant === idx && 'active')}
+                onClick={() => setMaterialVariant(idx)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       <section>
         {target ? (
           <>

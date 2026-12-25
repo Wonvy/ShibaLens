@@ -6,16 +6,14 @@
  * - 其他显示模式：高清图像嵌入（同样支持纸张尺寸与工程图框模板）
  */
 import { zlibSync } from 'fflate';
-import { DIM_FONT_FAMILY, terminatorGeometry, type LineArt, type ProjectedDimension2D } from '@shibalens/core';
+import { DIM_FONT_FAMILY, terminatorGeometry, type LineArt } from '@shibalens/core';
 import { DRAW_ORDER, effectiveLineWidth, INK, strokeStyle } from './lineStyle';
 import {
   buildPdfFrameLayout,
-  fitCanvasText,
   PDF_FONT_FAMILY,
   renderPdfFrameSvg,
   resolvePaperSize,
   resolvePdfStroke,
-  type FrameText,
   type PdfFrameConfig,
   type PdfFrameLabels,
   type PdfFrameLayout,
@@ -52,6 +50,14 @@ interface PdfImageResource {
   height: number;
 }
 
+export interface PdfPartLabelItem {
+  /** 归一化视口坐标（0..1，左上角原点） */
+  x: number;
+  y: number;
+  title: string;
+  detail?: string;
+}
+
 export interface LineArtPdfOptions {
   page?: PdfPageSpec;
   line?: PdfLineConfig;
@@ -59,6 +65,8 @@ export interface LineArtPdfOptions {
   frameLabels?: PdfFrameLabels;
   pageText?: string;
   showDimensions?: boolean;
+  /** 可选零件标注（平铺模式下在每个零件下方叠加编号 / 名称 / 尺寸 / 数量） */
+  partLabels?: PdfPartLabelItem[];
 }
 
 /** 文档标题可能有中文：PDF 文本字符串用 UTF-16BE + BOM 的十六进制写法 */
@@ -86,91 +94,102 @@ function encodeWinAnsiHex(text: string): string | null {
   return `<${hex}>`;
 }
 
-/** 将含中文的标注标签在白底上以 4 倍超采样栅格化为高清 JPEG XObject，保证全平台 PDF 阅读器零缺字 */
-function rasterizeLabelToJpeg(d: ProjectedDimension2D): { data: Uint8Array; width: number; height: number; cssW: number; cssH: number } | null {
-  if (typeof document === 'undefined') return null;
-  const l = d.label;
-  const dpi = 4;
-  const measureCanvas = document.createElement('canvas');
-  const mctx = measureCanvas.getContext('2d');
-  if (!mctx) return null;
-  mctx.font = `600 ${l.fontSize}px ${DIM_FONT_FAMILY}`;
-  const measuredW = Math.ceil(mctx.measureText(l.text).width + (l.placement === 'badge' ? 14 : 6));
-  const cssW = Math.max(l.boxW, measuredW);
-  const cssH = l.boxH;
-  const cw = Math.max(4, Math.ceil(cssW * dpi));
-  const ch = Math.max(4, Math.ceil(cssH * dpi));
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, cw, ch);
-  ctx.scale(dpi, dpi);
-  if (l.placement === 'badge') {
-    ctx.beginPath();
-    ctx.roundRect(0.5, 0.5, cssW - 1, cssH - 1, 5);
-    ctx.fillStyle = d.badgeFill;
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = d.badgeBorder;
-    ctx.stroke();
-    ctx.fillStyle = d.badgeText;
-  } else {
-    ctx.fillStyle = d.color;
+/** 转为 UniGB-UTF16-H 预定义 CMap 使用的原始 UTF-16BE 十六进制字符串（无 BOM） */
+function encodeUtf16BeHex(text: string): string {
+  let hex = '';
+  for (let i = 0; i < text.length; i++) {
+    hex += text.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
   }
-  ctx.font = `600 ${l.fontSize}px ${DIM_FONT_FAMILY}`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(l.text, cssW * 0.5, cssH * 0.5 + 0.5);
-
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
-  const idx = dataUrl.indexOf(',');
-  if (idx < 0) return null;
-  const bin = atob(dataUrl.slice(idx + 1));
-  const data = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
-  return { data, width: cw, height: ch, cssW, cssH };
+  return `<${hex}>`;
 }
 
-/** 将图框内含中文的文本单元以 4 倍超采样栅格化为与单元格底色一致的高清 JPEG XObject */
-function rasterizeFrameTextToJpeg(
-  t: FrameText,
-): { data: Uint8Array; width: number; height: number; ptW: number; ptH: number; leftPt: number; topPt: number } | null {
-  if (typeof document === 'undefined') return null;
-  const dpi = 4;
-  const ptW = Math.max(8, t.maxW);
-  const ptH = Math.max(t.size * 1.45, Math.min(t.boxH, t.size * 1.75));
-  const cw = Math.max(4, Math.ceil(ptW * dpi));
-  const ch = Math.max(4, Math.ceil(ptH * dpi));
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+/** Adobe-GB1 CID 1..95（对应 ASCII 0x20..0x7E）的真实微软雅黑字宽（千分 em），用于精确排版与 Illustrator 矢量导入 */
+const CJK_ASCII_WIDTHS_REG = [
+  296, 313, 436, 638, 586, 890, 870, 256, 334, 334, 455, 742, 241, 433, 241, 427,
+  586, 586, 586, 586, 586, 586, 586, 586, 586, 586, 241, 241, 742, 742, 742, 483,
+  1031, 704, 627, 669, 762, 550, 531, 744, 773, 294, 396, 635, 513, 977, 813, 815,
+  612, 815, 653, 577, 573, 747, 676, 1018, 645, 604, 620, 334, 416, 334, 742, 448,
+  295, 553, 639, 501, 640, 567, 347, 640, 616, 266, 267, 544, 266, 937, 616, 636,
+  639, 640, 382, 463, 373, 616, 525, 790, 507, 529, 492, 334, 269, 334, 742,
+];
 
-  ctx.fillStyle = t.bgColor ?? '#ffffff';
-  ctx.fillRect(0, 0, cw, ch);
-  ctx.scale(dpi, dpi);
-  ctx.font = `${t.weight} ${t.size}px ${PDF_FONT_FAMILY}`;
-  ctx.fillStyle = t.color;
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = t.align;
-  const drawText = fitCanvasText(ctx, t.text, ptW - 1);
-  const drawX = t.align === 'center' ? ptW * 0.5 : t.align === 'right' ? ptW - 0.5 : 0.5;
-  ctx.fillText(drawText, drawX, ptH * 0.5 + 0.25);
+const CJK_ASCII_WIDTHS_BOLD = [
+  298, 349, 521, 640, 617, 931, 911, 308, 390, 390, 487, 761, 286, 437, 286, 473,
+  617, 617, 617, 617, 617, 617, 617, 617, 617, 617, 286, 286, 761, 761, 761, 474,
+  1030, 752, 684, 673, 792, 572, 558, 765, 821, 335, 470, 693, 547, 1028, 848, 818,
+  657, 818, 698, 602, 625, 776, 715, 1076, 700, 648, 650, 390, 464, 390, 761, 448,
+  333, 578, 666, 517, 665, 582, 405, 665, 646, 296, 302, 596, 296, 982, 648, 657,
+  666, 665, 424, 494, 414, 648, 577, 852, 585, 574, 514, 390, 341, 390, 761,
+];
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
-  const idx = dataUrl.indexOf(',');
-  if (idx < 0) return null;
-  const bin = atob(dataUrl.slice(idx + 1));
-  const data = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
-  const leftPt = t.align === 'center' ? t.x - ptW * 0.5 : t.align === 'right' ? t.x - ptW : t.x;
-  const topPt = t.y - ptH * 0.5;
-  return { data, width: cw, height: ch, ptW, ptH, leftPt, topPt };
+interface PdfFontUsage {
+  latin: boolean;
+  cjk: boolean;
+}
+
+function cjkBaseFonts(): { bold: string; regular: string } {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (/Mac/i.test(ua)) return { bold: 'PingFangSC-Semibold', regular: 'PingFangSC-Regular' };
+  return { bold: 'MicrosoftYaHei-Bold', regular: 'MicrosoftYaHei' };
+}
+
+function measurePdfTextWidthPt(text: string, fontSize: number, bold: boolean, useCjk: boolean): number {
+  const table = bold ? CJK_ASCII_WIDTHS_BOLD : CJK_ASCII_WIDTHS_REG;
+  let w = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0x20;
+    if (cp >= 0x20 && cp <= 0x7e) {
+      w += (table[cp - 0x20] / 1000) * fontSize;
+    } else if (useCjk || cp > 0xff) {
+      w += fontSize;
+    } else {
+      w += fontSize * (bold ? 0.58 : 0.54);
+    }
+  }
+  return w;
+}
+
+function clipPdfTextToWidth(text: string, maxW: number, fontSize: number, bold: boolean, useCjk: boolean): string {
+  if (measurePdfTextWidthPt(text, fontSize, bold, useCjk) <= maxW) return text;
+  const ellipsis = '...';
+  const ellW = measurePdfTextWidthPt(ellipsis, fontSize, bold, useCjk);
+  const chars = [...text];
+  let out = '';
+  let acc = 0;
+  for (const ch of chars) {
+    const cw = measurePdfTextWidthPt(ch, fontSize, bold, useCjk);
+    if (acc + cw + ellW > maxW && out.length > 0) break;
+    out += ch;
+    acc += cw;
+  }
+  return `${out}${ellipsis}`;
+}
+
+/** 统一输出纯矢量 PDF 文本（英文/拉丁走 Helvetica，含中文走 Type0 UniGB-UTF16-H 矢量字体，零图片栅格化） */
+function encodePdfVectorRun(
+  text: string,
+  fontSize: number,
+  bold: boolean,
+  usage: PdfFontUsage,
+  preferCjk = false,
+): { font: string; hex: string; width: number } {
+  if (!preferCjk) {
+    const winAnsi = encodeWinAnsiHex(text);
+    if (winAnsi) {
+      usage.latin = true;
+      return {
+        font: bold ? '/F0' : '/F1',
+        hex: winAnsi,
+        width: measurePdfTextWidthPt(text, fontSize, bold, false),
+      };
+    }
+  }
+  usage.cjk = true;
+  return {
+    font: bold ? '/FC0' : '/FC1',
+    hex: encodeUtf16BeHex(text),
+    width: measurePdfTextWidthPt(text, fontSize, bold, true),
+  };
 }
 
 function pageFor(width: number, height: number) {
@@ -215,15 +234,147 @@ function pdfRoundedRectPath(x: number, yBottom: number, w: number, h: number, r:
   ].join(' ');
 }
 
-/** 把工程图框模板（矩形、线、文字）写入 PDF 内容流 */
+interface PlacedPartLabel {
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  title: string;
+  detail?: string;
+  titleSize: number;
+  detailSize: number;
+}
+
+function estimateLabelWidthPt(text: string, fontSize: number, bold: boolean): number {
+  let w = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0x20;
+    w += cp > 0xff ? fontSize * 0.96 : fontSize * (bold ? 0.58 : 0.53);
+  }
+  return w;
+}
+
+function layoutPartLabels(
+  labels: PdfPartLabelItem[],
+  ox: number,
+  oy: number,
+  drawW: number,
+  drawH: number,
+  bounds: { x: number; y: number; w: number; h: number },
+): PlacedPartLabel[] {
+  if (!labels.length) return [];
+  const scaleFactor = Math.max(0.75, Math.min(1.15, Math.min(bounds.w, bounds.h) / 560));
+  const titleSize = 7.2 * scaleFactor;
+  const detailSize = 5.8 * scaleFactor;
+  const padX = 4.5 * scaleFactor;
+  const padY = 2.4 * scaleFactor;
+  const lineGap = 1.8 * scaleFactor;
+  const maxW = Math.min(140 * scaleFactor, bounds.w * 0.28);
+
+  const placed: PlacedPartLabel[] = [];
+  for (const item of labels) {
+    if (!item.title.trim()) continue;
+    const cx = ox + item.x * drawW;
+    const ty = oy + item.y * drawH;
+    if (cx < bounds.x - 10 || cx > bounds.x + bounds.w + 10 || ty < bounds.y - 10 || ty > bounds.y + bounds.h + 10) continue;
+
+    const tw1 = Math.min(maxW, estimateLabelWidthPt(item.title, titleSize, true));
+    const tw2 = item.detail ? Math.min(maxW, estimateLabelWidthPt(item.detail, detailSize, false)) : 0;
+    const boxW = Math.max(tw1, tw2) + padX * 2;
+    const boxH = item.detail ? titleSize + detailSize + lineGap + padY * 2 : titleSize + padY * 2;
+
+    const boxX = Math.max(bounds.x + 2, Math.min(bounds.x + bounds.w - boxW - 2, cx - boxW * 0.5));
+    const boxY = Math.max(bounds.y + 2, Math.min(bounds.y + bounds.h - boxH - 2, ty));
+
+    const overlaps = placed.some(
+      (p) => boxX < p.boxX + p.boxW + 2 && boxX + boxW + 2 > p.boxX && boxY < p.boxY + p.boxH + 1.5 && boxY + boxH + 1.5 > p.boxY,
+    );
+    if (overlaps) continue;
+    placed.push({ boxX, boxY, boxW, boxH, title: item.title, detail: item.detail, titleSize, detailSize });
+  }
+  return placed;
+}
+
+/** 零件标注 SVG 图层（供矢量/栅格 PDF 实时预览与导出保持 1:1 一致） */
+export function renderPartLabelsSvg(
+  labels: PdfPartLabelItem[],
+  ox: number,
+  oy: number,
+  drawW: number,
+  drawH: number,
+  bounds: { x: number; y: number; w: number; h: number },
+): string {
+  const placed = layoutPartLabels(labels, ox, oy, drawW, drawH, bounds);
+  if (!placed.length) return '';
+  const items = placed.map((p) => {
+    const cx = p.boxX + p.boxW * 0.5;
+    const r = 3;
+    const lines: string[] = [
+      `    <g>`,
+      `      <rect x="${n2(p.boxX)}" y="${n2(p.boxY)}" width="${n2(p.boxW)}" height="${n2(p.boxH)}" rx="${r}" fill="#ffffff" fill-opacity="0.86"/>`,
+    ];
+    if (p.detail) {
+      const y1 = p.boxY + p.boxH * 0.34;
+      const y2 = p.boxY + p.boxH * 0.74;
+      lines.push(
+        `      <text x="${n2(cx)}" y="${n2(y1)}" text-anchor="middle" dominant-baseline="central" fill="#0f172a" font-size="${n2(p.titleSize)}" font-weight="600" font-family="${escXml(PDF_FONT_FAMILY)}">${escXml(p.title)}</text>`,
+        `      <text x="${n2(cx)}" y="${n2(y2)}" text-anchor="middle" dominant-baseline="central" fill="#475569" font-size="${n2(p.detailSize)}" font-weight="400" font-family="${escXml(PDF_FONT_FAMILY)}">${escXml(p.detail)}</text>`,
+      );
+    } else {
+      const y1 = p.boxY + p.boxH * 0.52;
+      lines.push(
+        `      <text x="${n2(cx)}" y="${n2(y1)}" text-anchor="middle" dominant-baseline="central" fill="#0f172a" font-size="${n2(p.titleSize)}" font-weight="600" font-family="${escXml(PDF_FONT_FAMILY)}">${escXml(p.title)}</text>`,
+      );
+    }
+    lines.push('    </g>');
+    return lines.join('\n');
+  });
+  return ['  <g data-layer="part-labels">', ...items, '  </g>'].join('\n');
+}
+
+function appendPartLabelsToPdfOps(
+  ops: string[],
+  labels: PdfPartLabelItem[] | undefined,
+  ox: number,
+  oy: number,
+  drawW: number,
+  drawH: number,
+  ph: number,
+  bounds: { x: number; y: number; w: number; h: number },
+  usage: PdfFontUsage,
+): void {
+  if (!labels?.length) return;
+  const placed = layoutPartLabels(labels, ox, oy, drawW, drawH, bounds);
+  if (!placed.length) return;
+  // 若任意标注含中文，则整组标注统一走 CJK 矢量字体，确保名称与尺寸行在 Illustrator 里字体风格一致
+  const anyCjk = placed.some((p) => !encodeWinAnsiHex(p.title) || (p.detail ? !encodeWinAnsiHex(p.detail) : false));
+  for (const p of placed) {
+    const cx = p.boxX + p.boxW * 0.5;
+    const r1 = encodePdfVectorRun(p.title, p.titleSize, true, usage, anyCjk);
+    if (p.detail) {
+      const r2 = encodePdfVectorRun(p.detail, p.detailSize, false, usage, anyCjk);
+      ops.push(
+        `0.06 0.09 0.16 rg BT ${r1.font} ${n2(p.titleSize)} Tf ${n2(cx - r1.width * 0.5)} ${n2(ph - (p.boxY + p.boxH * 0.34) - p.titleSize * 0.34)} Td ${r1.hex} Tj ET`,
+      );
+      ops.push(
+        `0.28 0.33 0.41 rg BT ${r2.font} ${n2(p.detailSize)} Tf ${n2(cx - r2.width * 0.5)} ${n2(ph - (p.boxY + p.boxH * 0.74) - p.detailSize * 0.34)} Td ${r2.hex} Tj ET`,
+      );
+    } else {
+      ops.push(
+        `0.06 0.09 0.16 rg BT ${r1.font} ${n2(p.titleSize)} Tf ${n2(cx - r1.width * 0.5)} ${n2(ph - (p.boxY + p.boxH * 0.52) - p.titleSize * 0.34)} Td ${r1.hex} Tj ET`,
+      );
+    }
+  }
+}
+
+/** 把工程图框模板（矩形、线、纯矢量中英文文字）写入 PDF 内容流 */
 function appendFrameToPdfOps(
   ops: string[],
-  images: PdfImageResource[],
   layout: PdfFrameLayout,
   ph: number,
-): boolean {
-  if (!layout.rects.length && !layout.lines.length && !layout.texts.length) return false;
-  let hasFont = false;
+  usage: PdfFontUsage,
+): void {
+  if (!layout.rects.length && !layout.lines.length && !layout.texts.length) return;
   ops.push('q 0 J 0 j [] 0 d');
   for (const r of layout.rects) {
     const yPdf = ph - r.y - r.h;
@@ -243,31 +394,15 @@ function appendFrameToPdfOps(
     ops.push(`${hexToRgb(l.stroke)} RG ${n2(l.strokeWidth)} w ${n2(l.x1)} ${n2(ph - l.y1)} m ${n2(l.x2)} ${n2(ph - l.y2)} l S`);
   }
   for (const t of layout.texts) {
-    const winAnsi = encodeWinAnsiHex(t.text);
-    if (winAnsi) {
-      hasFont = true;
-      const fontName = t.weight >= 600 ? '/F0' : '/F1';
-      // 粗略估算 WinAnsi 文本宽，保证居中/右对齐在纯矢量模式下准确
-      const avgCharW = t.size * (t.weight >= 600 ? 0.56 : 0.52);
-      const maxChars = Math.max(1, Math.floor(t.maxW / Math.max(1, avgCharW)));
-      const clipped = t.text.length > maxChars ? `${t.text.slice(0, Math.max(1, maxChars - 1))}...` : t.text;
-      const clippedHex = encodeWinAnsiHex(clipped) ?? winAnsi;
-      const estW = Math.min(t.maxW, clipped.length * avgCharW);
-      const tx = t.align === 'center' ? t.x - estW * 0.5 : t.align === 'right' ? t.x - estW : t.x;
-      const ty = ph - t.y - t.size * 0.34;
-      ops.push(`${hexToRgb(t.color)} rg BT ${fontName} ${n2(t.size)} Tf ${n2(tx)} ${n2(ty)} Td ${clippedHex} Tj ET`);
-    } else {
-      const img = rasterizeFrameTextToJpeg(t);
-      if (img) {
-        const name = `ImF${images.length}`;
-        images.push({ name, data: img.data, width: img.width, height: img.height });
-        const yPdf = ph - img.topPt - img.ptH;
-        ops.push(`q ${n2(img.ptW)} 0 0 ${n2(img.ptH)} ${n2(img.leftPt)} ${n2(yPdf)} cm /${name} Do Q`);
-      }
-    }
+    const bold = t.weight >= 600;
+    const useCjk = !encodeWinAnsiHex(t.text);
+    const clipped = clipPdfTextToWidth(t.text, t.maxW, t.size, bold, useCjk);
+    const run = encodePdfVectorRun(clipped, t.size, bold, usage, useCjk);
+    const tx = t.align === 'center' ? t.x - run.width * 0.5 : t.align === 'right' ? t.x - run.width : t.x;
+    const ty = ph - t.y - t.size * 0.34;
+    ops.push(`${hexToRgb(t.color)} rg BT ${run.font} ${n2(t.size)} Tf ${n2(tx)} ${n2(ty)} Td ${run.hex} Tj ET`);
   }
   ops.push('Q');
-  return hasFont;
 }
 
 function writePdf(
@@ -275,7 +410,7 @@ function writePdf(
   ph: number,
   content: string,
   title: string,
-  options: { images?: PdfImageResource[]; hasFont?: boolean } = {},
+  options: { images?: PdfImageResource[]; hasFont?: boolean; hasCjkFont?: boolean } = {},
 ): Blob {
   const chunks: Uint8Array[] = [];
   let offset = 0;
@@ -299,13 +434,21 @@ function writePdf(
   let nextObj = 6;
   const fontBoldObj = options.hasFont ? nextObj++ : null;
   const fontRegObj = options.hasFont ? nextObj++ : null;
+  const cjkBoldObjs = options.hasCjkFont ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
+  const cjkRegObjs = options.hasCjkFont ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
   const images = options.images ?? [];
   const imageObjs = images.map((im) => ({ im, num: nextObj++ }));
 
-  const resParts: string[] = [];
+  const fontEntries: string[] = [];
   if (fontBoldObj !== null && fontRegObj !== null) {
-    resParts.push(`/Font << /F0 ${fontBoldObj} 0 R /F1 ${fontRegObj} 0 R >>`);
+    fontEntries.push(`/F0 ${fontBoldObj} 0 R /F1 ${fontRegObj} 0 R`);
   }
+  if (cjkBoldObjs && cjkRegObjs) {
+    fontEntries.push(`/FC0 ${cjkBoldObjs.type0} 0 R /FC1 ${cjkRegObjs.type0} 0 R`);
+  }
+
+  const resParts: string[] = [];
+  if (fontEntries.length) resParts.push(`/Font << ${fontEntries.join(' ')} >>`);
   if (imageObjs.length) resParts.push(`/XObject << ${imageObjs.map((x) => `/${x.im.name} ${x.num} 0 R`).join(' ')} >>`);
   const resources = resParts.length ? `<< ${resParts.join(' ')} >>` : '<< >>';
 
@@ -317,6 +460,25 @@ function writePdf(
   if (fontBoldObj !== null && fontRegObj !== null) {
     obj(fontBoldObj, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
     obj(fontRegObj, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  }
+  if (cjkBoldObjs && cjkRegObjs) {
+    const names = cjkBaseFonts();
+    const writeCjkFont = (ids: { type0: number; cid: number; desc: number }, baseName: string, widths: number[], stemV: number) => {
+      obj(
+        ids.type0,
+        `<< /Type /Font /Subtype /Type0 /BaseFont /${baseName} /Encoding /UniGB-UTF16-H /DescendantFonts [${ids.cid} 0 R] >>`,
+      );
+      obj(
+        ids.cid,
+        `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${baseName} /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor ${ids.desc} 0 R /DW 1000 /W [1 [${widths.join(' ')}]] >>`,
+      );
+      obj(
+        ids.desc,
+        `<< /Type /FontDescriptor /FontName /${baseName} /Flags 32 /FontBBox [-158 -255 1270 1036] /ItalicAngle 0 /Ascent 1058 /Descent -262 /CapHeight 756 /StemV ${stemV} >>`,
+      );
+    };
+    writeCjkFont(cjkBoldObjs, names.bold, CJK_ASCII_WIDTHS_BOLD, 120);
+    writeCjkFont(cjkRegObjs, names.regular, CJK_ASCII_WIDTHS_REG, 80);
   }
   for (const { im, num: id } of imageObjs) {
     obj(
@@ -376,10 +538,10 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, opt
 
   const ops: string[] = [];
   const images: PdfImageResource[] = [];
-  let hasFont = false;
+  const fontUsage: PdfFontUsage = { latin: false, cjk: false };
 
   // 先画工程图框背景与边框，再画模型矢量线稿，确保图层清晰
-  if (appendFrameToPdfOps(ops, images, frameLayout, ph)) hasFont = true;
+  appendFrameToPdfOps(ops, frameLayout, ph, fontUsage);
 
   ops.push('1 J 1 j');
   const byKind = [...art.views.flatMap((v) => v.paths.map((p) => ({ p, v })))].sort(
@@ -470,40 +632,28 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, opt
         const thetaPdf = -l.angle;
         const cos = Math.cos(thetaPdf);
         const sin = Math.sin(thetaPdf);
-        const winAnsi = encodeWinAnsiHex(l.text);
-
-        if (winAnsi) {
-          hasFont = true;
-          const fs = Math.max(4, l.fontSize * scale);
-          const bw = l.boxW * scale;
-          const bh = l.boxH * scale;
-          ops.push(`q 1 0 0 1 ${n2(cx)} ${n2(cy)} cm ${n4(cos)} ${n4(sin)} ${n4(-sin)} ${n4(cos)} 0 0 cm`);
-          if (l.placement === 'badge') {
-            const fillRgb = dim.badgeFill.startsWith('#') ? hexToRgb(dim.badgeFill) : '1 1 1';
-            const borderRgb = hexToRgb(dim.badgeBorder);
-            ops.push(`${fillRgb} rg ${borderRgb} RG ${n2(Math.max(0.3, scale))} w ${n2(-bw * 0.5)} ${n2(-bh * 0.5)} ${n2(bw)} ${n2(bh)} re B`);
-          }
-          const textRgb = l.placement === 'badge' ? hexToRgb(dim.badgeText) : strokeRgb;
-          const estTextW = Math.max(fs, (l.boxW - (l.placement === 'badge' ? 14 : 10)) * scale);
-          ops.push(`${textRgb} rg BT /F0 ${n2(fs)} Tf ${n2(-estTextW * 0.5)} ${n2(-fs * 0.34)} Td ${winAnsi} Tj ET Q`);
-        } else {
-          const img = rasterizeLabelToJpeg(dim);
-          if (img) {
-            const name = `ImD${images.length}`;
-            images.push({ name, data: img.data, width: img.width, height: img.height });
-            const iw = img.cssW * scale;
-            const ih = img.cssH * scale;
-            ops.push(
-              `q 1 0 0 1 ${n2(cx)} ${n2(cy)} cm ${n4(cos)} ${n4(sin)} ${n4(-sin)} ${n4(cos)} 0 0 cm ${n2(iw)} 0 0 ${n2(ih)} ${n2(-iw * 0.5)} ${n2(-ih * 0.5)} cm /${name} Do Q`,
-            );
-          }
+        const fs = Math.max(4, l.fontSize * scale);
+        const run = encodePdfVectorRun(l.text, fs, true, fontUsage);
+        const bw = Math.max(l.boxW * scale, run.width + (l.placement === 'badge' ? 10 * scale : 4 * scale));
+        const bh = l.boxH * scale;
+        ops.push(`q 1 0 0 1 ${n2(cx)} ${n2(cy)} cm ${n4(cos)} ${n4(sin)} ${n4(-sin)} ${n4(cos)} 0 0 cm`);
+        if (l.placement === 'badge') {
+          const fillRgb = dim.badgeFill.startsWith('#') ? hexToRgb(dim.badgeFill) : '1 1 1';
+          const borderRgb = hexToRgb(dim.badgeBorder);
+          ops.push(`${fillRgb} rg ${borderRgb} RG ${n2(Math.max(0.3, scale))} w ${n2(-bw * 0.5)} ${n2(-bh * 0.5)} ${n2(bw)} ${n2(bh)} re B`);
         }
+        const textRgb = l.placement === 'badge' ? hexToRgb(dim.badgeText) : strokeRgb;
+        ops.push(`${textRgb} rg BT ${run.font} ${n2(fs)} Tf ${n2(-run.width * 0.5)} ${n2(-fs * 0.34)} Td ${run.hex} Tj ET Q`);
         ops.push('Q');
       }
     }
   }
 
-  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont });
+  if (options?.partLabels?.length) {
+    appendPartLabelsToPdfOps(ops, options.partLabels, ox, oy, art.width * scale, art.height * scale, ph, frameLayout.contentRect, fontUsage);
+  }
+
+  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont: fontUsage.latin, hasCjkFont: fontUsage.cjk });
 }
 
 /** 生成与 lineArtToPdf 1:1 完全一致的页面级矢量 SVG（用于 PDF 导出前实时缩放预览） */
@@ -615,6 +765,9 @@ export function lineArtToPreviewSvg(art: LineArt, lineWidth: number, options?: L
 
   const frameSvg = renderPdfFrameSvg(frameLayout);
   const dimLayer = dimItems.length ? ['  <g data-layer="dimensions">', ...dimItems, '  </g>'].join('\n') : '';
+  const partLabelLayer = options?.partLabels?.length
+    ? renderPartLabelsSvg(options.partLabels, ox, oy, art.width * scale, art.height * scale, frameLayout.contentRect)
+    : '';
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n2(pw)} ${n2(ph)}" width="${n2(pw)}" height="${n2(ph)}">`,
     `  <rect x="0" y="0" width="${n2(pw)}" height="${n2(ph)}" fill="#ffffff"/>`,
@@ -623,6 +776,7 @@ export function lineArtToPreviewSvg(art: LineArt, lineWidth: number, options?: L
     pathsBody,
     '  </g>',
     dimLayer,
+    partLabelLayer,
     '</svg>',
   ]
     .filter(Boolean)
@@ -640,6 +794,7 @@ export interface ImagePdfOptions {
   frame?: PdfFrameConfig;
   frameLabels?: PdfFrameLabels;
   pageText?: string;
+  partLabels?: PdfPartLabelItem[];
 }
 
 /** 图片 PDF（着色、渲染或框选排版出图，支持自定义纸张尺寸与工程图框模板） */
@@ -708,11 +863,15 @@ export async function imageToPdf(
   const ops: string[] = [];
   const images: PdfImageResource[] = [{ name: 'Im0', data: new Uint8Array(await jpeg.arrayBuffer()), width, height }];
   ops.push(`q ${n2(w)} 0 0 ${n2(h)} ${n2(ox)} ${n2(ph - oy - h)} cm /Im0 Do Q`);
-  let hasFont = false;
-  if (frameLayout) {
-    if (appendFrameToPdfOps(ops, images, frameLayout, ph)) hasFont = true;
+  const fontUsage: PdfFontUsage = { latin: false, cjk: false };
+  if (options.partLabels?.length) {
+    const bounds = frameLayout ? frameLayout.contentRect : { x: ox, y: oy, w, h };
+    appendPartLabelsToPdfOps(ops, options.partLabels, ox, oy, w, h, ph, bounds, fontUsage);
   }
-  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont });
+  if (frameLayout) {
+    appendFrameToPdfOps(ops, frameLayout, ph, fontUsage);
+  }
+  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont: fontUsage.latin, hasCjkFont: fontUsage.cjk });
 }
 
 /** 多页 PDF：每页一张铺满整页的 JPEG（零件清单这类用画布排好版的页面） */

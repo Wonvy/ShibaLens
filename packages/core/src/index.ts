@@ -20,7 +20,15 @@ export {
   MIN_ASSEMBLY_SPEED,
 } from './assembly';
 export type { ComputedAssemblyFrame } from './assembly';
-export { normalizeModel, isPart, isInternal, optimizeGeometryForExport } from './model';
+export {
+  clampModelAnimSpeed,
+  IDLE_MODEL_ANIMATION_STATE,
+  MAX_MODEL_ANIM_SPEED,
+  MIN_MODEL_ANIM_SPEED,
+  ModelAnimationController,
+} from './clipAnimation';
+export { build3mfArchive, buildObjAndMtl, exportObject3D, type Export3dResult } from './exporters';
+export { normalizeModel, isPart, isInternal, isPointsObject, optimizeGeometryForExport } from './model';
 export { circleFrom3 } from './measure';
 export {
   DEFAULT_DIMENSION_AUTO,
