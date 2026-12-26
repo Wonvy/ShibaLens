@@ -1430,7 +1430,7 @@
     "pdf.bomShowMaterial": "显示材质",
     "pdf.bomShowThumbs": "显示缩略图",
 
-    "warn.rhinoNoRenderMesh": "该 3DM 文件中有 {count} 个 NURBS/Brep 对象未保存渲染网格，已以线框方式显示（在 Rhino 中切到着色模式保存即可嵌入渲染网格）",
+    "warn.rhinoNoRenderMesh": "该 3DM 文件中有 {count} 个 NURBS/Brep 对象未保存渲染网格，已自动近似网格化/线框显示（在 Rhino 中切到着色模式保存可获得精确渲染网格）",
     "info.points": "点数",
     "info.pointSize": "点大小",
     "status.points": "{count} 点",

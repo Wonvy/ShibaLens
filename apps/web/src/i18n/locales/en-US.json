@@ -1430,7 +1430,7 @@
     "pdf.bomShowMaterial": "Show material",
     "pdf.bomShowThumbs": "Show previews",
 
-    "warn.rhinoNoRenderMesh": "{count} NURBS/Brep objects in this 3DM have no saved render meshes and are shown as wireframes (save in Shaded mode in Rhino to embed render meshes)",
+    "warn.rhinoNoRenderMesh": "{count} NURBS/Brep objects in this 3DM have no saved render meshes and are shown with fallback tessellation/wireframes (save in Shaded mode in Rhino for exact render meshes)",
     "info.points": "Points",
     "info.pointSize": "Point size",
     "status.points": "{count} pts",

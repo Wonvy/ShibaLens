@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import * as THREE from 'three';
 import { strToU8, unzipSync, zipSync } from 'fflate';
+import rhino3dm from 'rhino3dm';
 import {
   build3mfArchive,
   buildObjAndMtl,
@@ -11,11 +14,13 @@ import {
 } from '@shibalens/core';
 import {
   acceptExtensions,
+  buildObject,
   detectFormat,
   expandInputFiles,
   loadFiles,
   relativePathOf,
 } from '@shibalens/loaders';
+import { parseRhino3dm, readTransformMatrix } from '../packages/loaders/src/rhinoParser';
 
 function makeBoxScene(): THREE.Group {
   const group = new THREE.Group();
@@ -249,5 +254,175 @@ describe('Multi-format 3D exporters', () => {
     const usdzBytes = new Uint8Array(await usdz.blob.arrayBuffer());
     expect(usdzBytes[0]).toBe(0x50); // 'P'
     expect(usdzBytes[1]).toBe(0x4b); // 'K'
+  });
+});
+
+describe('Rhino 3DM parser (rhino3dm v9)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let rhinoPromise: Promise<any> | null = null;
+  const getRhino = () => {
+    if (!rhinoPromise) {
+      const wasmBinary = readFileSync(resolve(process.cwd(), 'node_modules/rhino3dm/rhino3dm.wasm'));
+      rhinoPromise = rhino3dm({ wasmBinary });
+    }
+    return rhinoPromise;
+  };
+
+  it('parses Mesh, SubD, Surface, Hatch, Brep & Pipe Extrusion without saved render meshes', async () => {
+    const rhino = await getRhino();
+    const doc = new rhino.File3dm();
+
+    const layer = new rhino.Layer();
+    layer.name = 'Geometry';
+    layer.isVisible = true;
+    doc.layers.add(layer);
+
+    // 1. Extrusion (pipe with inner hole, no saved render mesh)
+    const cyl = new rhino.Cylinder(new rhino.Circle(new rhino.Plane({ X: 0, Y: 0, Z: 0 }, { X: 0, Y: 0, Z: 1 }), 10), 20);
+    const pipe = rhino.Extrusion.createPipeExtrusion(cyl, 6, true, true);
+    const pipeAttr = new rhino.ObjectAttributes();
+    pipeAttr.name = 'HollowPipe';
+    doc.objects.addExtrusion(pipe, pipeAttr);
+
+    // 2. SubD
+    const subd = rhino.SubD.createFromCylinder(
+      cyl,
+      8,
+      2,
+      rhino.SubDEndCapStyle.Quads,
+      rhino.SubDEdgeTag.Smooth,
+      rhino.SubDComponentLocation.ControlNet,
+    );
+    const subdAttr = new rhino.ObjectAttributes();
+    subdAttr.name = 'SubDCyl';
+    doc.objects.addSubD(subd, subdAttr);
+
+    // 3. Brep box without render mesh
+    const brep = rhino.Brep.createFromBox(new rhino.BoundingBox({ X: 0, Y: 0, Z: 0 }, { X: 10, Y: 10, Z: 10 }));
+    const brepAttr = new rhino.ObjectAttributes();
+    brepAttr.name = 'NurbsBox';
+    doc.objects.addBrep(brep, brepAttr);
+
+    // 4. Hatch
+    const hatch = rhino.Hatch.createFromBrep(brep, 0, 0, 0, 1, { X: 0, Y: 0, Z: 0 });
+    const hatchAttr = new rhino.ObjectAttributes();
+    hatchAttr.name = 'SectionHatch';
+    doc.objects.addHatch(hatch, hatchAttr);
+
+    // 5. Standalone Surface (RevSurface sphere)
+    const sphereAttr = new rhino.ObjectAttributes();
+    sphereAttr.name = 'RevSphere';
+    doc.objects.addSphere(new rhino.Sphere({ X: 30, Y: 0, Z: 0 }, 4), sphereAttr);
+
+    // 6. Polyline curve, circle curve, single point & point cloud
+    const pl = new rhino.Polyline();
+    pl.add(0, 0, 0);
+    pl.add(5, 0, 0);
+    pl.add(5, 5, 0);
+    doc.objects.addCurve(pl.toPolylineCurve(), null);
+    doc.objects.addCircle(new rhino.Circle(new rhino.Plane({ X: 0, Y: 0, Z: 0 }, { X: 0, Y: 0, Z: 1 }), 3), null);
+    doc.objects.addPoint({ X: 1, Y: 2, Z: 3 }, null);
+    const pc = new rhino.PointCloud();
+    pc.add({ X: 0, Y: 0, Z: 0 });
+    pc.add({ X: 2, Y: 3, Z: 4 });
+    doc.objects.addPointCloud(pc, null);
+
+    const bytes = doc.toByteArray();
+    doc.delete();
+
+    const modelDoc = parseRhino3dm(rhino, bytes, 'all-types.3dm');
+    // Pipe (4 faces) + SubD (1) + Box (6 faces) + Hatch (1 face) + RevSphere (1) = 13 meshes
+    expect(modelDoc.meshes.length).toBeGreaterThanOrEqual(13);
+    expect(modelDoc.lines?.length).toBe(2); // polyline + circle (no redundant lines for fully meshed Brep/Extrusion)
+    expect(modelDoc.points?.length).toBe(2); // single point + point cloud
+    expect(modelDoc.warnings.some((w) => w.key === 'warn.rhinoNoRenderMesh')).toBe(true);
+
+    // Build Three.js scene and confirm every mesh has valid non-empty geometry
+    const obj3d = await buildObject(modelDoc);
+    let meshCount = 0;
+    obj3d.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) {
+        meshCount++;
+        const pos = (o as THREE.Mesh).geometry.getAttribute('position');
+        expect(pos.count).toBeGreaterThanOrEqual(3);
+      }
+    });
+    expect(meshCount).toBeGreaterThanOrEqual(13);
+  });
+
+  it('resolves direct and nested block instances (InstanceReference) with v9 Transform matrices', async () => {
+    const rhino = await getRhino();
+
+    // Verify row-major {M00..M33} -> column-major conversion
+    const xf = rhino.Transform.translation(10, 20, 30);
+    const mat = readTransformMatrix(xf);
+    expect(mat).toHaveLength(16);
+    expect(mat!.slice(12, 15)).toEqual([10, 20, 30]);
+
+    const doc = new rhino.File3dm();
+    const qm = new rhino.Mesh();
+    qm.vertices.add(0, 0, 0);
+    qm.vertices.add(2, 0, 0);
+    qm.vertices.add(2, 2, 0);
+    qm.vertices.add(0, 2, 0);
+    qm.faces.addFace(0, 1, 2, 3);
+
+    const innerAttr = new rhino.ObjectAttributes();
+    innerAttr.name = 'Tile';
+    const childIdx = doc.instanceDefinitions.add('ChildBlock', '', { X: 0, Y: 0, Z: 0 }, [qm], [innerAttr]);
+    doc.objects.addInstanceObject(childIdx, rhino.Transform.translation(50, 0, 0), null);
+
+    const childIdef = doc.instanceDefinitions.get(childIdx);
+    const nestedRef = new rhino.InstanceReferenceGeometry(childIdef.id, rhino.Transform.translation(0, 20, 0));
+    const parentIdx = doc.instanceDefinitions.add('ParentBlock', '', { X: 0, Y: 0, Z: 0 }, [nestedRef], [new rhino.ObjectAttributes()]);
+    doc.objects.addInstanceObject(parentIdx, rhino.Transform.translation(0, 0, 30), null);
+
+    const bytes = doc.toByteArray();
+    doc.delete();
+
+    const modelDoc = parseRhino3dm(rhino, bytes, 'blocks.3dm');
+    expect(modelDoc.meshes).toHaveLength(1);
+    expect(modelDoc.warnings).toHaveLength(0);
+
+    const root = await buildObject(modelDoc);
+    root.updateMatrixWorld(true);
+    const boxes: THREE.Box3[] = [];
+    root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) {
+        boxes.push(new THREE.Box3().setFromObject(o));
+      }
+    });
+    expect(boxes).toHaveLength(2);
+    const mins = boxes.map((b) => [Math.round(b.min.x), Math.round(b.min.y), Math.round(b.min.z)]).sort((a, b) => a[0] - b[0]);
+    // Nested block: (0, 20, 0) + (0, 0, 30) = (0, 20, 30); direct block: (50, 0, 0)
+    expect(mins).toEqual([
+      [0, 20, 30],
+      [50, 0, 0],
+    ]);
+  });
+
+  it('reports clear diagnostic errors for empty, unused-block-only, and corrupted 3DM files', async () => {
+    const rhino = await getRhino();
+
+    // 1. Empty 3DM (0 objects)
+    const emptyDoc = new rhino.File3dm();
+    const emptyBytes = emptyDoc.toByteArray();
+    emptyDoc.delete();
+    expect(() => parseRhino3dm(rhino, emptyBytes, 'empty.3dm')).toThrow(/empty \(0 objects\)/i);
+
+    // 2. Unused block definition only (no placed InstanceReference)
+    const unusedDoc = new rhino.File3dm();
+    const m = new rhino.Mesh();
+    m.vertices.add(0, 0, 0);
+    m.vertices.add(1, 0, 0);
+    m.vertices.add(0, 1, 0);
+    m.faces.addFace(0, 1, 2);
+    unusedDoc.instanceDefinitions.add('Unused', '', { X: 0, Y: 0, Z: 0 }, [m], [new rhino.ObjectAttributes()]);
+    const unusedBytes = unusedDoc.toByteArray();
+    unusedDoc.delete();
+    expect(() => parseRhino3dm(rhino, unusedBytes, 'unused.3dm')).toThrow(/unused block definitions/i);
+
+    // 3. Corrupted bytes
+    expect(() => parseRhino3dm(rhino, new Uint8Array([1, 2, 3, 4, 5]), 'broken.3dm')).toThrow(/invalid or corrupted/i);
   });
 });
