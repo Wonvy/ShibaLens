@@ -28,6 +28,7 @@ import { MeasureController, type SnapPoint } from './measure';
 import { DimensionController, DIM_FONT_FAMILY, drawDimensionsToCanvas, projectWorldPoint, renderDimensionsToSvg, type DimensionColorContext } from './dimensions';
 import { QuickMeasure, type QuickCircleSource, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
+import { createSharpEdgesGeometry } from './edges';
 import { extractLineArt, type LineArt, type LineArtOptions } from './lineart';
 import { OUTLINE_LAYER, OutlinePass, resolveIllustrationPreviewStyle, type OutlineOptions } from './outline';
 import { MaterialPreview } from './preview';
@@ -1017,7 +1018,7 @@ export class Viewer {
         edges = new THREE.BufferGeometry();
         edges.setAttribute('position', new THREE.BufferAttribute(sharp, 3));
       } else {
-        edges = new THREE.EdgesGeometry(geometry, EDGE_THRESHOLD_DEG);
+        edges = createSharpEdgesGeometry(geometry, EDGE_THRESHOLD_DEG);
       }
       this.edgesCache.set(geometry, edges);
     }

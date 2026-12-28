@@ -29,6 +29,7 @@ export {
 } from './clipAnimation';
 export { build3mfArchive, buildObjAndMtl, exportObject3D, type Export3dResult } from './exporters';
 export { normalizeModel, isPart, isInternal, isPointsObject, optimizeGeometryForExport } from './model';
+export { createSharpEdgesGeometry, SLIVER_AREA_RATIO } from './edges';
 export { circleFrom3 } from './measure';
 export {
   DEFAULT_DIMENSION_AUTO,

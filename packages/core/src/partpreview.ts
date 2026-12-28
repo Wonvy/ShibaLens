@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createSharpEdgesGeometry } from './edges';
 import { createEnvironment } from './environments';
 import { forEachMesh, triangleCount } from './model';
 import { alignMatrix, type PartFrame } from './parts';
@@ -42,7 +43,7 @@ export class PartThumbnails {
       if (triangleCount(mesh.geometry) <= MAX_EDGE_TRIS) {
         let eg = this.edges.get(mesh.geometry);
         if (!eg) {
-          eg = new THREE.EdgesGeometry(mesh.geometry, 30);
+          eg = createSharpEdgesGeometry(mesh.geometry, 30);
           this.edges.set(mesh.geometry, eg);
         }
         const line = new THREE.LineSegments(eg, this.edgeMaterial);
@@ -138,7 +139,7 @@ export class PartThumbnails {
       if (triangleCount(mesh.geometry) <= MAX_EDGE_TRIS) {
         let eg = this.edges.get(mesh.geometry);
         if (!eg) {
-          eg = new THREE.EdgesGeometry(mesh.geometry, 30);
+          eg = createSharpEdgesGeometry(mesh.geometry, 30);
           this.edges.set(mesh.geometry, eg);
         }
         const line = new THREE.LineSegments(eg, this.edgeMaterial);

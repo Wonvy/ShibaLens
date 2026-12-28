@@ -10,6 +10,7 @@ export { buildObject, type ModelDoc } from './doc';
 export { FORMATS, AUXILIARY_EXTENSIONS, ARCHIVE_EXTENSIONS, acceptExtensions, detectFormat, extensionOf, baseName } from './formats';
 export { expandInputFiles, collectDroppedFiles } from './archive';
 export { relativePathOf, type RelativeFile } from './threeLoaders';
+export { triangulateObjPolygons } from './objTriangulate';
 
 const createOcctWorker = () => new Worker(new URL('./occt.worker.ts', import.meta.url), { type: 'module' });
 const createSkpWorker = () => new Worker(new URL('./skp.worker.ts', import.meta.url), { type: 'module' });

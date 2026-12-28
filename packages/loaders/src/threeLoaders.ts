@@ -24,6 +24,7 @@ import dracoWasmUrl from 'three/examples/jsm/libs/draco/gltf/draco_decoder.wasm?
 import basisJsUrl from 'three/examples/jsm/libs/basis/basis_transcoder.js?url';
 import basisWasmUrl from 'three/examples/jsm/libs/basis/basis_transcoder.wasm?url';
 import { baseName, extensionOf } from './formats';
+import { triangulateObjPolygons } from './objTriangulate';
 import type { FormatId, SceneCamera } from './types';
 
 const DEFAULT_COLOR = '#b9c0cc';
@@ -434,7 +435,7 @@ export async function loadWithThree(
           /* 没有材质也能显示 */
         }
       }
-      root = loader.parse(text);
+      root = loader.parse(triangulateObjPolygons(text));
       makeDoubleSided(root);
       break;
     }

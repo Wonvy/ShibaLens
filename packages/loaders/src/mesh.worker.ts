@@ -10,6 +10,7 @@ import { PCDLoader } from 'three/examples/jsm/loaders/PCDLoader.js';
 import { XYZLoader } from 'three/examples/jsm/loaders/XYZLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { triangulateObjPolygons } from './objTriangulate';
 import type { DocLines, DocMaterial, DocMesh, DocNode, DocPoints, ModelDoc } from './doc';
 import { transferables } from './transfer';
 import type { WorkerMessage } from './workerClient';
@@ -319,7 +320,7 @@ function parseXyz(buffer: ArrayBuffer, fileName: string): ModelDoc {
 }
 
 function parseObj(buffer: ArrayBuffer, fileName: string, mtlBuffer?: ArrayBuffer): ModelDoc {
-  const text = decodeTextBytes(new Uint8Array(buffer));
+  const text = triangulateObjPolygons(decodeTextBytes(new Uint8Array(buffer)));
   const loader = new OBJLoader();
   if (mtlBuffer) {
     const mtlText = decodeTextBytes(new Uint8Array(mtlBuffer));

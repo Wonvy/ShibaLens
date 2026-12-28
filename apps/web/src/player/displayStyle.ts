@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createSharpEdgesGeometry } from '../../../../packages/core/src/edges';
 import { OUTLINE_LAYER, OutlinePass, resolveIllustrationPreviewStyle, type OutlineOptions } from '../../../../packages/core/src/outline';
 import type { DisplayMode, IllustrationSettings } from '../../../../packages/core/src/types';
 
@@ -246,7 +247,7 @@ export class PlayerDisplayController {
     if (tris > 300_000) return undefined;
     let edgeGeo = this.edgesCache.get(g);
     if (!edgeGeo) {
-      edgeGeo = new THREE.EdgesGeometry(g, EDGE_THRESHOLD_DEG);
+      edgeGeo = createSharpEdgesGeometry(g, EDGE_THRESHOLD_DEG);
       this.edgesCache.set(g, edgeGeo);
     }
     const lines = new THREE.LineSegments(edgeGeo, this.edgeSurface);

@@ -14,6 +14,7 @@
  */
 import * as THREE from 'three';
 import { INTERSECTED, MeshBVH, NOT_INTERSECTED } from 'three-mesh-bvh';
+import { SLIVER_AREA_RATIO } from './edges';
 import { forEachMesh, forEachRenderable, isLineObject } from './model';
 import { OUTLINE_LAYER } from './outline';
 import type { ProjectedDimension2D } from './types';
@@ -219,13 +220,15 @@ function edgeDataOf(geometry: THREE.BufferGeometry): EdgeData | null {
   }
   const n = wx.length;
 
-  // 跳过零面积/退化三角形，避免伪法线破坏相邻边的折角与轮廓判断
+  // 跳过顶点重合的退化三角形；共线 T 型结桥接细片沿最长边继承相邻有效面法线，避免平面出现伪折边或开放边界
   const normals = new Float32Array(triCount * 3);
   const validTri = new Uint8Array(triCount);
+  const sliverLong = new Uint8Array(triCount);
   const areaEps = Math.max(size * size * 1e-14, 1e-18);
   const a = new THREE.Vector3();
   const b = new THREE.Vector3();
   const c = new THREE.Vector3();
+  let sliverCount = 0;
   for (let t = 0; t < triCount; t++) {
     const i0 = vi(t * 3);
     const i1 = vi(t * 3 + 1);
@@ -237,16 +240,83 @@ function edgeDataOf(geometry: THREE.BufferGeometry): EdgeData | null {
     a.fromBufferAttribute(pos, i0);
     b.fromBufferAttribute(pos, i1);
     c.fromBufferAttribute(pos, i2);
+    const e0Sq = a.distanceToSquared(b);
+    const e1Sq = b.distanceToSquared(c);
+    const e2Sq = c.distanceToSquared(a);
+    let maxESq = e0Sq;
+    let maxIdx = 0;
+    if (e1Sq > maxESq) {
+      maxESq = e1Sq;
+      maxIdx = 1;
+    }
+    if (e2Sq > maxESq) {
+      maxESq = e2Sq;
+      maxIdx = 2;
+    }
     c.sub(b);
     a.sub(b);
     c.cross(a);
     const len = c.length();
-    if (!(len > areaEps)) continue;
+    if (!(len > areaEps) || len <= maxESq * SLIVER_AREA_RATIO) {
+      validTri[t] = 2;
+      sliverLong[t] = maxIdx;
+      sliverCount++;
+      continue;
+    }
     c.divideScalar(len);
     normals[t * 3] = c.x;
     normals[t * 3 + 1] = c.y;
     normals[t * 3 + 2] = c.z;
     validTri[t] = 1;
+  }
+
+  if (sliverCount > 0) {
+    const needed = new Set<number>();
+    for (let t = 0; t < triCount; t++) {
+      if (validTri[t] !== 2) continue;
+      for (let k = 0; k < 3; k++) {
+        const wa = weld[vi(t * 3 + k)];
+        const wb = weld[vi(t * 3 + ((k + 1) % 3))];
+        needed.add(wa < wb ? wa * n + wb : wb * n + wa);
+      }
+    }
+    const validEdgeTri = new Map<number, number>();
+    const validEdgeDir = new Map<number, number>();
+    for (let t = 0; t < triCount; t++) {
+      if (validTri[t] !== 1) continue;
+      for (let k = 0; k < 3; k++) {
+        const wa = weld[vi(t * 3 + k)];
+        const wb = weld[vi(t * 3 + ((k + 1) % 3))];
+        const key = wa < wb ? wa * n + wb : wb * n + wa;
+        if (needed.has(key) && !validEdgeTri.has(key)) {
+          validEdgeTri.set(key, t);
+          validEdgeDir.set(key, wa < wb ? 1 : -1);
+        }
+      }
+    }
+    for (let t = 0; t < triCount; t++) {
+      if (validTri[t] !== 2) continue;
+      const base = sliverLong[t];
+      let resolved = false;
+      for (let step = 0; step < 3; step++) {
+        const k = (base + step) % 3;
+        const wa = weld[vi(t * 3 + k)];
+        const wb = weld[vi(t * 3 + ((k + 1) % 3))];
+        const key = wa < wb ? wa * n + wb : wb * n + wa;
+        const sib = validEdgeTri.get(key);
+        if (sib !== undefined) {
+          const dir = wa < wb ? 1 : -1;
+          const sign = dir === validEdgeDir.get(key)! ? -1 : 1;
+          normals[t * 3] = normals[sib * 3] * sign;
+          normals[t * 3 + 1] = normals[sib * 3 + 1] * sign;
+          normals[t * 3 + 2] = normals[sib * 3 + 2] * sign;
+          validTri[t] = 1;
+          resolved = true;
+          break;
+        }
+      }
+      if (!resolved) validTri[t] = 0;
+    }
   }
 
   // 每条边：第一次出现记下三角形、半边方向与端点；第二次出现对齐绕序配对；第 3+ 次记入非流形表

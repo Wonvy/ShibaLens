@@ -3,6 +3,7 @@
  * 同时输出 ShibaLens ⇄ ShibaCAD 剪贴板直传协议（SHIBALENS_CAD_V1）与 DXF 导出所需的标准二维数据。
  */
 import * as THREE from 'three';
+import { createSharpEdgesGeometry } from './edges';
 import { forEachMesh } from './model';
 import { alignMatrix, type PartFrame } from './parts';
 
@@ -788,7 +789,7 @@ function extractProjectedFallbackEdges(
   for (const m of meshes) {
     m.updateWorldMatrix(true, false);
     mat.multiplyMatrices(align, m.matrixWorld);
-    const edges = new THREE.EdgesGeometry(m.geometry, 25);
+    const edges = createSharpEdgesGeometry(m.geometry, 25);
     const pos = edges.getAttribute('position');
     if (pos) {
       for (let i = 0; i + 1 < pos.count; i += 2) {
