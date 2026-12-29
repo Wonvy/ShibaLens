@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import {
   clampAssemblySpeed,
   DEFAULT_ASSEMBLY_CONFIG,
+  DEFAULT_CALLOUT_STYLE,
   DEFAULT_CLIP,
   DEFAULT_DIMENSION_AUTO,
   DEFAULT_DIMENSION_STYLE,
@@ -13,6 +14,8 @@ import {
   type AssemblyInsertMode,
   type AssemblyRotationAxis,
   type AssemblyState,
+  type CalloutItem,
+  type CalloutStyleConfig,
   type CameraState,
   type ClipState,
   type DimensionAutoConfig,
@@ -22,6 +25,7 @@ import {
   type DisplayMode,
   type DrawingBackground,
   type IllustrationSettings,
+  type ManualExplodeState,
   type ModelAnimationState,
   type StandardView,
   type ExplodeMode,
@@ -45,7 +49,32 @@ export interface CameraBookmark {
   id: string;
   name: string;
   camera: CameraState;
+  /** 场景视图页扩展快照（向下兼容旧版仅存相机的书签） */
+  notes?: string;
+  layout?: 'single' | 'quad';
+  quadViews?: StandardView[];
+  displayMode?: DisplayMode;
+  explodeMode?: ExplodeMode;
+  explodeFactor?: number;
+  manualOffsets?: Record<string, [number, number, number]>;
+  hiddenPaths?: string[];
+  clip?: ClipState;
+  dimensionsVisible?: boolean;
+  dimensionAuto?: DimensionAutoConfig;
+  calloutsVisible?: boolean;
+  thumbnail?: string;
 }
+
+export type SceneViewPage = CameraBookmark;
+
+export const IDLE_MANUAL_EXPLODE: ManualExplodeState = {
+  active: false,
+  tool: 'select',
+  trails: true,
+  movedCount: 0,
+  selectedMovedCount: 0,
+  selectionOffset: null,
+};
 
 export interface AssemblyPartItem {
   id: number;
@@ -262,6 +291,7 @@ export interface AppState {
   projection: Projection;
   explodeMode: ExplodeMode;
   explode: number;
+  manualExplode: ManualExplodeState;
   clip: ClipState;
 
   // 渲染
@@ -274,8 +304,14 @@ export interface AppState {
   materialVersion: number;
   canUndo: boolean;
   canRedo: boolean;
-  /** 按模型名称保存的视角书签 */
+  /** 按模型名称保存的场景视图页 / 视角书签 */
   bookmarks: Record<string, CameraBookmark[]>;
+  /** 当前激活的场景视图页 id（新建引线标注时默认归属此页，null 表示全局工作态） */
+  activeBookmarkId: string | null;
+  /** 按模型名称自动持久化的引线标注与零件编号 */
+  savedCallouts: Record<string, CalloutItem[]>;
+  /** 按模型名称自动持久化的最新手动爆炸位移 */
+  savedManualOffsets: Record<string, Record<string, [number, number, number]>>;
 
   // 零件清单 & 平铺
   partsReport: PartsReport | null;
@@ -310,7 +346,8 @@ export interface AppState {
   measurements: Measurement[];
   measurePending: number;
 
-  // 专业尺寸标注
+  // 专业尺寸标注 & 三维引线标注
+  annotationSubTab: 'dimension' | 'callout';
   dimensionsVisible: boolean;
   dimensionStyle: DimensionStyle;
   dimensionAuto: DimensionAutoConfig;
@@ -318,6 +355,13 @@ export interface AppState {
   dimensions: DimensionItem[];
   dimensionPending: number;
   dimensionSelected: string | null;
+  calloutsVisible: boolean;
+  calloutStyle: CalloutStyleConfig;
+  calloutTool: 'point' | 'note' | null;
+  callouts: CalloutItem[];
+  calloutPending: boolean;
+  calloutSelected: string | null;
+  calloutEditingId: string | null;
 
   // 模型
   model: ModelInfo | null;
@@ -326,6 +370,7 @@ export interface AppState {
   /** 模型树内容或可见性变化时递增，供派生数据刷新 */
   treeVersion: number;
   selection: number | null;
+  selections: number[];
   loading: LoadingState | null;
 
   recent: RecentEntry[];
@@ -390,6 +435,9 @@ const KEYS = {
   assembly: 'shibalens.assembly',
   assemblyPresets: 'shibalens.assemblyPresets',
   dimensionStyle: 'shibalens.dimensionStyle',
+  calloutStyle: 'shibalens.calloutStyle',
+  savedCallouts: 'shibalens.savedCallouts',
+  savedManualOffsets: 'shibalens.savedManualOffsets',
   pdfPrefs: 'shibalens.pdfPrefs',
 } as const;
 
@@ -502,11 +550,15 @@ export const useStore = create<AppState>()(() => ({
   canUndo: false,
   canRedo: false,
   bookmarks: readJson<Record<string, CameraBookmark[]>>(KEYS.bookmarks, {}),
+  activeBookmarkId: null,
+  savedCallouts: readJson<Record<string, CalloutItem[]>>(KEYS.savedCallouts, {}),
+  savedManualOffsets: readJson<Record<string, Record<string, [number, number, number]>>>(KEYS.savedManualOffsets, {}),
 
   displayMode: 'illustration',
   projection: 'perspective',
   explodeMode: 'hierarchical',
   explode: 0,
+  manualExplode: { ...IDLE_MANUAL_EXPLODE },
   clip: { ...DEFAULT_CLIP },
 
   partsReport: null,
@@ -537,6 +589,7 @@ export const useStore = create<AppState>()(() => ({
   measurements: [],
   measurePending: 0,
 
+  annotationSubTab: 'dimension',
   dimensionsVisible: false,
   dimensionStyle: { ...DEFAULT_DIMENSION_STYLE, ...readJson<Partial<DimensionStyle>>(KEYS.dimensionStyle, {}) },
   dimensionAuto: { ...DEFAULT_DIMENSION_AUTO, axisOffsets: { ...DEFAULT_DIMENSION_AUTO.axisOffsets } },
@@ -544,12 +597,20 @@ export const useStore = create<AppState>()(() => ({
   dimensions: [],
   dimensionPending: 0,
   dimensionSelected: null,
+  calloutsVisible: true,
+  calloutStyle: { ...DEFAULT_CALLOUT_STYLE, ...readJson<Partial<CalloutStyleConfig>>(KEYS.calloutStyle, {}) },
+  calloutTool: null,
+  callouts: [],
+  calloutPending: false,
+  calloutSelected: null,
+  calloutEditingId: null,
 
   model: null,
   stats: null,
   tree: null,
   treeVersion: 0,
   selection: null,
+  selections: [],
   loading: null,
 
   recent: [],
@@ -603,6 +664,9 @@ useStore.subscribe((s, prev) => {
   if (s.assemblySettings !== prev.assemblySettings) storage.set(KEYS.assembly, JSON.stringify(s.assemblySettings));
   if (s.assemblyPresets !== prev.assemblyPresets) storage.set(KEYS.assemblyPresets, JSON.stringify(s.assemblyPresets));
   if (s.dimensionStyle !== prev.dimensionStyle) storage.set(KEYS.dimensionStyle, JSON.stringify(s.dimensionStyle));
+  if (s.calloutStyle !== prev.calloutStyle) storage.set(KEYS.calloutStyle, JSON.stringify(s.calloutStyle));
+  if (s.savedCallouts !== prev.savedCallouts) storage.set(KEYS.savedCallouts, JSON.stringify(s.savedCallouts));
+  if (s.savedManualOffsets !== prev.savedManualOffsets) storage.set(KEYS.savedManualOffsets, JSON.stringify(s.savedManualOffsets));
   if (s.pdfPrefs !== prev.pdfPrefs) storage.set(KEYS.pdfPrefs, JSON.stringify(s.pdfPrefs));
 });
 

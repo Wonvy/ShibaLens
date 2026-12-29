@@ -26,6 +26,15 @@ import { createEnvironment, loadEnvironmentFile } from './environments';
 import { applyLibraryTextures, clearLibraryTextureCache, createPhysicalMaterial, ensureBoxUVs, hasTextures, updatePhysicalMaterial } from './materials';
 import { MeasureController, type SnapPoint } from './measure';
 import { DimensionController, DIM_FONT_FAMILY, drawDimensionsToCanvas, projectWorldPoint, renderDimensionsToSvg, type DimensionColorContext } from './dimensions';
+import {
+  CalloutController,
+  computePartTopLocalAnchor,
+  drawCalloutsToCanvas,
+  renderCalloutsToSvg,
+  resolvePartDefaultLayerName,
+  resolvePartObjectName,
+} from './callouts';
+import { MoveGizmoController, selectPartsInScreenRect, type GizmoDragSession, type GizmoHandle } from './gizmo';
 import { QuickMeasure, type QuickCircleSource, type QuickHit } from './quickmeasure';
 import { AuxView } from './auxview';
 import { createSharpEdgesGeometry } from './edges';
@@ -59,6 +68,9 @@ import type {
   AssemblyConfig,
   AssemblyPartMeta,
   AssemblyState,
+  CalloutItem,
+  CalloutLabelSource,
+  CalloutStyleConfig,
   CameraState,
   ClipState,
   DisplayMode,
@@ -68,12 +80,15 @@ import type {
   Export3dOptions,
   ExportQuality,
   IllustrationSettings,
+  ManualExplodeState,
+  ManualExplodeTool,
   MaterialDef,
   ModelAnimationClipInfo,
   ModelAnimationState,
   NavBinding,
   NavModifier,
   PartsReport,
+  ProjectedCallout2D,
   RenderImageOptions,
   RenderMode,
   RenderSettings,
@@ -361,6 +376,8 @@ export class Viewer {
   private tileAnim: { from: number; to: number; start: number; duration: number } | null = null;
   private readonly measure: MeasureController;
   private readonly dimensions: DimensionController;
+  private readonly callouts: CalloutController;
+  private readonly gizmo: MoveGizmoController;
   private dimBoxCache: THREE.Box3 | null = null;
   private dimBoxDirty = true;
   private dimDrag: {
@@ -370,6 +387,26 @@ export class Viewer {
     startOffset: number;
     moved: boolean;
   } | null = null;
+  private calloutDrag: {
+    callout: ProjectedCallout2D;
+    startX: number;
+    startY: number;
+    startOffset: [number, number];
+    moved: boolean;
+  } | null = null;
+  private gizmoDrag: {
+    session: GizmoDragSession;
+    leafIds: number[];
+    baseOffsets: Map<number, [number, number, number]>;
+    beforeByPath: Record<string, [number, number, number]>;
+    moved: boolean;
+  } | null = null;
+  private marqueeDrag: {
+    startX: number;
+    startY: number;
+    additive: boolean;
+  } | null = null;
+  private gizmoDeltaFormatter: ((delta: [number, number, number], handle: GizmoHandle) => string) | null = null;
   private clip: ClipState = { ...DEFAULT_CLIP };
   private readonly clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
   private clipHelper: { group: THREE.Group; fill: THREE.Mesh; frame: THREE.LineLoop } | null = null;
@@ -388,6 +425,9 @@ export class Viewer {
   private displayMode: DisplayMode = 'illustration';
   private projection: Projection = 'perspective';
   private selectedId: number | null = null;
+  private selectedIds: number[] = [];
+  private manualExplodeActive = false;
+  private manualExplodeTool: ManualExplodeTool = 'select';
   private explodeMode: ExplodeMode = 'hierarchical';
   private explodeFactor = 0;
   private explodeAnim: { from: number; to: number; start: number; duration: number } | null = null;
@@ -442,8 +482,10 @@ export class Viewer {
     this.scene.add(this.ground);
 
     this.measure = new MeasureController(container);
-    this.scene.add(this.measure.group);
+    this.scene.add(this.measure.group, this.explode.trailGroup);
     this.dimensions = new DimensionController(container);
+    this.callouts = new CalloutController(container);
+    this.gizmo = new MoveGizmoController(container);
     this.quick = new QuickMeasure(container);
     this.tile = new TileController(container, (id) => this.select(id));
     this.scene.add(this.tile.group);
@@ -572,6 +614,7 @@ export class Viewer {
     this.events.emit('drawing2dLock', this.drawing2dLock);
     this.events.emit('tree', null);
     this.events.emit('explode', 0);
+    this.emitManualExplodeState();
     this.syncDimensionItems();
     this.needsRender = true;
   }
@@ -597,9 +640,11 @@ export class Viewer {
     this.events.emit('dimensionSelected', null);
     this.clearDrawingHighlight();
     if (this.assembly.active || this.assemblyState.playing) this.stopAssembly();
-    if (this.selectedId !== null) {
+    if (this.selectedId !== null || this.selectedIds.length > 0) {
       this.selectedId = null;
+      this.selectedIds = [];
       this.events.emit('selection', null);
+      this.events.emit('selections', []);
     }
     this.wrapper.remove(this.model);
     if (!entry.normalized) {
@@ -642,9 +687,17 @@ export class Viewer {
     this.events.emit('dimensions', []);
     this.events.emit('dimensionPending', 0);
     this.events.emit('dimensionSelected', null);
-    if (this.selectedId !== null) {
+    this.callouts.clearAll();
+    this.events.emit('callouts', []);
+    this.events.emit('calloutSelected', null);
+    this.events.emit('calloutPending', false);
+    this.gizmo.setActive(false);
+    this.gizmo.setMarquee(null);
+    if (this.selectedId !== null || this.selectedIds.length > 0) {
       this.selectedId = null;
+      this.selectedIds = [];
       this.events.emit('selection', null);
+      this.events.emit('selections', []);
     }
     this.wrapper.remove(this.model);
     const disposedRoots = new Set<THREE.Object3D>([this.model]);
@@ -688,13 +741,16 @@ export class Viewer {
     if (!this.model || !this.info) return;
     if (this.assembly.active) this.stopAssembly();
     const factor = this.explodeFactor;
-    this.explode.reset();
+    const savedManual = this.explode.getManualOffsetsSnapshot();
+    this.explode.reset(true);
     const tiled = this.tile.active;
     this.tile.reset();
     this.info = { ...this.info, upAxis: axis };
     this.thumbCache.clear();
     this.wrapper.rotation.set(axis === 'Z' ? -Math.PI / 2 : 0, 0, 0);
     this.wrapper.updateMatrixWorld(true);
+    this.explode.ensureRestParts(this.model);
+    this.explode.setManualOffsetsSnapshot(savedManual);
     // 平铺是按世界坐标摆的：换了上方向要重新摆
     if (tiled) {
       this.prepareTile();
@@ -704,7 +760,7 @@ export class Viewer {
     this.dimensions.setModelSpace(this.wrapper.matrixWorld);
     this.dimBoxDirty = true;
     this.viewCube?.setAxesRotation(this.wrapper.quaternion);
-    if (factor > 0) this.applyExplode(factor);
+    if (factor > 0 || savedManual.size > 0) this.applyExplode(factor);
     this.updateGround();
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
@@ -862,8 +918,12 @@ export class Viewer {
 
   private refreshMaterials(): void {
     if (!this.model) return;
-    const selected = this.selectedId !== null ? this.model.getObjectById(this.selectedId) ?? null : null;
-    const isSel = (o: THREE.Object3D) => selected !== null && isAncestorOrSelf(selected, o);
+    const selectedRoots: THREE.Object3D[] = [];
+    for (const id of this.selectedIds) {
+      const obj = id === this.model.id ? this.model : this.model.getObjectById(id);
+      if (obj) selectedRoots.push(obj);
+    }
+    const isSel = (o: THREE.Object3D) => selectedRoots.some((sel) => isAncestorOrSelf(sel, o));
     forEachMesh(this.model, (mesh) => this.applyMaterials(mesh, isSel(mesh)));
     forEachLine(this.model, (line) => {
       line.material = isSel(line) ? this.mats.lineSelected : (line.userData.slOrig as THREE.Material);
@@ -1365,23 +1425,58 @@ export class Viewer {
   }
 
   private readonly onNavPointerDown = (e: PointerEvent): void => {
-    // 优先响应直接拖动尺寸标注线（必须在 camera-controls 接管前拦截，防止视口跟着旋转）
+    // 优先响应三轴平移手柄、引线标注拖动、尺寸线拖动与矩形框选（必须在 camera-controls 接管前拦截，防止视口跟着旋转）
     if (
       !this.editMode &&
       !this.measure.tool &&
       !this.quickActive &&
       !this.dimensions.tool &&
-      this.dimensions.visible &&
+      !this.callouts.tool &&
       e.button === 0 &&
       e.isPrimary &&
       (e.target === this.renderer.domElement || e.target === this.container)
     ) {
       const rect = this.renderer.domElement.getBoundingClientRect();
-      const hit = this.dimensions.hitTest(e.clientX - rect.left, e.clientY - rect.top);
-      if (hit) {
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+
+      if (this.shouldShowMoveGizmo()) {
+        const gHit = this.gizmo.hitTest(lx, ly);
+        if (gHit) {
+          e.stopPropagation();
+          e.preventDefault();
+          this.startGizmoDrag(gHit, e.clientX, e.clientY, rect);
+          return;
+        }
+      }
+
+      if (this.callouts.visible) {
+        const cHit = this.callouts.hitTest(lx, ly);
+        if (cHit) {
+          e.stopPropagation();
+          e.preventDefault();
+          this.startCalloutDrag(cHit, e.clientX, e.clientY);
+          return;
+        }
+      }
+
+      if (this.dimensions.visible) {
+        const hit = this.dimensions.hitTest(lx, ly);
+        if (hit) {
+          e.stopPropagation();
+          e.preventDefault();
+          this.startDimensionDrag(hit, e.clientX, e.clientY);
+          return;
+        }
+      }
+
+      const wantMarquee =
+        !this.isDrawingModel() &&
+        ((this.manualExplodeActive && this.manualExplodeTool === 'box') || e.altKey);
+      if (wantMarquee) {
         e.stopPropagation();
         e.preventDefault();
-        this.startDimensionDrag(hit, e.clientX, e.clientY);
+        this.startMarqueeDrag(lx, ly, e.ctrlKey || e.metaKey || e.shiftKey);
         return;
       }
     }
@@ -1496,16 +1591,243 @@ export class Viewer {
     void this.controls.fitToSphere(sphere, animate);
   }
 
-  // ───────────────────────── 爆炸图 ─────────────────────────
+  // ───────────────────────── 爆炸图（自动 + 手动拆解） ─────────────────────────
 
   setExplodeMode(mode: ExplodeMode): void {
     if (mode === this.explodeMode) return;
     this.explodeMode = mode;
-    if (this.explodeFactor > 0) this.applyExplode(this.explodeFactor);
+    if (mode === 'manual') {
+      this.explodeAnim = null;
+      this.applyExplode(0);
+    } else if (this.explodeFactor > 0 || this.explode.hasManualOffsets()) {
+      this.applyExplode(this.explodeFactor);
+    }
+    this.emitManualExplodeState();
+    this.needsRender = true;
   }
 
   getExplodeMode(): ExplodeMode {
     return this.explodeMode;
+  }
+
+  /** 开启/关闭手动拆解交互状态（开启且选中零件时在视口内渲染三轴平移手柄） */
+  setManualExplodeActive(active: boolean): void {
+    if (this.manualExplodeActive === active) return;
+    this.manualExplodeActive = active;
+    if (!active) {
+      this.manualExplodeTool = 'select';
+      this.gizmo.setActive(false);
+    }
+    this.emitManualExplodeState();
+    this.needsRender = true;
+  }
+
+  getManualExplodeActive(): boolean {
+    return this.manualExplodeActive;
+  }
+
+  setManualExplodeTool(tool: ManualExplodeTool): void {
+    if (this.manualExplodeTool === tool) return;
+    this.manualExplodeTool = tool;
+    this.renderer.domElement.style.cursor = tool === 'box' && this.manualExplodeActive ? 'crosshair' : '';
+    this.emitManualExplodeState();
+  }
+
+  getManualExplodeTool(): ManualExplodeTool {
+    return this.manualExplodeTool;
+  }
+
+  setManualExplodeTrails(enabled: boolean): void {
+    this.explode.setTrailsEnabled(enabled);
+    this.emitManualExplodeState();
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getManualExplodeTrails(): boolean {
+    return this.explode.getTrailsEnabled();
+  }
+
+  setGizmoDeltaFormatter(fn: ((delta: [number, number, number], handle: GizmoHandle) => string) | null): void {
+    this.gizmoDeltaFormatter = fn;
+  }
+
+  hasManualOffsets(): boolean {
+    return this.explode.hasManualOffsets();
+  }
+
+  getManualExplodeState(): ManualExplodeState {
+    const leafIds = this.selectedLeafPartIds();
+    return {
+      active: this.manualExplodeActive,
+      tool: this.manualExplodeTool,
+      trails: this.explode.getTrailsEnabled(),
+      movedCount: this.explode.getMovedPartCount(),
+      selectedMovedCount: this.explode.getMovedCountFor(leafIds),
+      selectionOffset: leafIds.length ? this.explode.getAverageManualOffset(leafIds) : null,
+    };
+  }
+
+  private emitManualExplodeState(): void {
+    this.events.emit('manualExplode', this.getManualExplodeState());
+  }
+
+  /** 把当前选中对象（零件或父组件）展开为去重后的叶子零件 ID 列表 */
+  private selectedLeafPartIds(): number[] {
+    if (!this.model || !this.selectedIds.length) return [];
+    const out = new Set<number>();
+    for (const id of this.selectedIds) {
+      const obj = this.getObject(id);
+      if (!obj) continue;
+      if (isPart(obj)) out.add(obj.id);
+      else {
+        for (const p of collectParts(obj)) out.add(p.id);
+      }
+    }
+    return [...out];
+  }
+
+  private shouldShowMoveGizmo(): boolean {
+    return (
+      !this.editMode &&
+      !this.isDrawingModel() &&
+      !this.assembly.active &&
+      this.tileFactor <= 0.01 &&
+      (this.manualExplodeActive || this.explodeMode === 'manual') &&
+      this.selectedIds.length > 0
+    );
+  }
+
+  private selectedWorldBox(): THREE.Box3 | null {
+    if (!this.model || !this.selectedIds.length) return null;
+    const combined = new THREE.Box3();
+    for (const id of this.selectedIds) {
+      const obj = this.getObject(id);
+      if (obj) combined.union(boxOf(obj, false));
+    }
+    return combined.isEmpty() ? null : combined;
+  }
+
+  /** 将当前自动爆炸位置固化为手动位移，切入手动模式微调 */
+  bakeAutoExplodeToManual(): void {
+    if (!this.model) return;
+    if (this.assembly.active) this.stopAssembly();
+    if (this.tile.active) this.stopTile();
+    this.explodeAnim = null;
+    this.explode.bakeCurrentToManual(this.model, this.explodeMode, this.explodeFactor, this.wrapper.quaternion);
+    this.explodeMode = 'manual';
+    this.explodeFactor = 0;
+    this.explode.apply(this.model, 'manual', 0, this.wrapper.quaternion, this.radius, this.trailLineHex());
+    if (this.clip.enabled) this.updateClipPlane();
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('explode', 0);
+    this.emitManualExplodeState();
+  }
+
+  /** 直接设置当前选中零件的绝对世界手动位移（供面板输入精确数值） */
+  setSelectedManualOffset(offsetWorld: [number, number, number]): void {
+    if (!this.model) return;
+    const leafIds = this.selectedLeafPartIds();
+    if (!leafIds.length) return;
+    this.explode.ensureRestParts(this.model);
+    this.explode.setManualOffsetForParts(leafIds, new THREE.Vector3(...offsetWorld));
+    this.applyExplode(this.explodeFactor);
+  }
+
+  /** 对当前选中零件叠加一段世界位移增量 */
+  nudgeSelectedManualOffset(deltaWorld: [number, number, number]): void {
+    if (!this.model) return;
+    const leafIds = this.selectedLeafPartIds();
+    if (!leafIds.length) return;
+    this.explode.ensureRestParts(this.model);
+    this.explode.addManualDelta(leafIds, new THREE.Vector3(...deltaWorld));
+    this.applyExplode(this.explodeFactor);
+  }
+
+  /** 将当前选中零件恢复到未手动移开的装配原位 */
+  resetSelectedManualOffsets(): void {
+    if (!this.model) return;
+    const leafIds = this.selectedLeafPartIds();
+    if (!leafIds.length) return;
+    this.explode.clearManualOffsets(leafIds);
+    this.applyExplode(this.explodeFactor);
+  }
+
+  /** 将全部零件的手动位移清零 */
+  resetAllManualOffsets(): void {
+    if (!this.model) return;
+    this.explode.clearManualOffsets();
+    this.applyExplode(this.explodeFactor);
+  }
+
+  /** 导出基于稳定树路径的手动位移记录（供撤销栈、场景视图页与工程 JSON 序列化使用） */
+  getManualOffsetsByPath(): Record<string, [number, number, number]> {
+    const out: Record<string, [number, number, number]> = {};
+    if (!this.model) return out;
+    for (const [id, vec] of this.explode.getManualOffsetsSnapshot()) {
+      const path = this.getObjectPath(id);
+      if (path !== null) {
+        out[path] = [
+          Math.round(vec[0] * 1e5) / 1e5,
+          Math.round(vec[1] * 1e5) / 1e5,
+          Math.round(vec[2] * 1e5) / 1e5,
+        ];
+      }
+    }
+    return out;
+  }
+
+  /** 按稳定树路径恢复手动位移记录 */
+  applyManualOffsetsByPath(record: Record<string, [number, number, number]>): void {
+    if (!this.model) return;
+    this.explode.ensureRestParts(this.model);
+    const snap = new Map<number, [number, number, number]>();
+    for (const [path, vec] of Object.entries(record)) {
+      const id = this.findObjectByPath(path);
+      if (id !== null && Array.isArray(vec) && vec.length === 3) {
+        snap.set(id, [vec[0], vec[1], vec[2]]);
+      }
+    }
+    this.explode.setManualOffsetsSnapshot(snap);
+    this.applyExplode(this.explodeFactor);
+  }
+
+  /** 导出当前被隐藏的对象树路径列表（供场景视图页快照记录局部隔离/隐藏状态） */
+  getHiddenObjectPaths(): string[] {
+    if (!this.model) return [];
+    const paths: string[] = [];
+    const visit = (o: THREE.Object3D) => {
+      if (isInternal(o)) return;
+      if (!o.visible) {
+        const p = this.getObjectPath(o.id);
+        if (p !== null) paths.push(p);
+        return;
+      }
+      for (const c of o.children) visit(c);
+    };
+    visit(this.model);
+    return paths;
+  }
+
+  /** 按对象树路径列表恢复显隐状态（传空数组则全部显示） */
+  applyHiddenObjectPaths(paths: string[] | undefined): void {
+    if (!this.model) return;
+    this.setAllVisible(true);
+    if (paths?.length) {
+      for (const p of paths) {
+        const id = this.findObjectByPath(p);
+        const o = id !== null ? this.getObject(id) : null;
+        if (o) o.visible = false;
+      }
+    }
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tree', null);
+  }
+
+  private trailLineHex(): string {
+    return this.isLightDrawingBackground() ? '#64748b' : '#94a3b8';
   }
 
   /** 模型整体朝向（例如 Z-up 模型转成 Y-up 的旋转四元数） */
@@ -1531,15 +1853,175 @@ export class Viewer {
 
   private applyExplode(factor: number): void {
     if (!this.model) return;
+    const hasWork = factor > 0 || this.explode.hasManualOffsets();
     // 爆炸、平铺和装配动画都要从原始位置开始算，不能同时进行
-    if (factor > 0 && this.assembly.active) this.stopAssembly();
-    if (factor > 0 && this.tile.active) this.stopTile();
-    this.explode.apply(this.model, this.explodeMode, factor, this.wrapper.quaternion);
+    if (hasWork && this.assembly.active) this.stopAssembly();
+    if (hasWork && this.tile.active) this.stopTile();
+    this.explode.apply(
+      this.model,
+      this.explodeMode,
+      factor,
+      this.wrapper.quaternion,
+      this.radius,
+      this.trailLineHex(),
+    );
     this.explodeFactor = factor;
     if (this.clip.enabled) this.updateClipPlane();
     this.markSceneDirty();
     this.needsRender = true;
     this.events.emit('explode', factor);
+    this.emitManualExplodeState();
+  }
+
+  private startGizmoDrag(handle: GizmoHandle, clientX: number, clientY: number, rect: DOMRect): void {
+    if (!this.model) return;
+    const box = this.selectedWorldBox();
+    const leafIds = this.selectedLeafPartIds();
+    if (!box || !leafIds.length) return;
+    if (this.assembly.active) this.stopAssembly();
+    if (this.tile.active) this.stopTile();
+    this.explode.ensureRestParts(this.model);
+
+    const originWorld = box.getCenter(new THREE.Vector3());
+    const session = this.gizmo.beginDrag(handle, originWorld, clientX, clientY, rect, this.camera);
+    if (!session) return;
+
+    const beforeByPath = this.getManualOffsetsByPath();
+    const curMap = this.explode.getManualOffsetsSnapshot();
+    const baseOffsets = new Map<number, [number, number, number]>();
+    for (const id of leafIds) {
+      baseOffsets.set(id, curMap.get(id) ?? [0, 0, 0]);
+    }
+
+    this.gizmoDrag = { session, leafIds, baseOffsets, beforeByPath, moved: false };
+    this.gizmo.setDragState(handle, null);
+    this.renderer.domElement.style.cursor = 'grabbing';
+
+    const onMove = (ev: PointerEvent) => {
+      if (!this.gizmoDrag || !this.model) return;
+      const curRect = this.renderer.domElement.getBoundingClientRect();
+      // 按住 Shift 时按模型半径的 2% 或友好十进制步长吸附
+      const snapStep = ev.shiftKey ? this.niceSnapStep() : 0;
+      const delta = this.gizmo.updateDrag(
+        this.gizmoDrag.session,
+        ev.clientX,
+        ev.clientY,
+        curRect,
+        this.camera,
+        snapStep,
+        this.radius * 12,
+      );
+      if (!this.gizmoDrag.moved && delta.length() > this.radius * 1e-4) {
+        this.gizmoDrag.moved = true;
+      }
+      const fullSnap = this.explode.getManualOffsetsSnapshot();
+      for (const id of this.gizmoDrag.leafIds) {
+        const base = this.gizmoDrag.baseOffsets.get(id) ?? [0, 0, 0];
+        fullSnap.set(id, [base[0] + delta.x, base[1] + delta.y, base[2] + delta.z]);
+      }
+      this.explode.setManualOffsetsSnapshot(fullSnap);
+      const badge = this.gizmoDeltaFormatter
+        ? this.gizmoDeltaFormatter([delta.x, delta.y, delta.z], handle)
+        : `${handle.toUpperCase()} ${delta.length().toFixed(1)}`;
+      this.gizmo.setDragState(handle, badge);
+      this.applyExplode(this.explodeFactor);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const drag = this.gizmoDrag;
+      this.gizmoDrag = null;
+      this.gizmo.setDragState(null, null);
+      this.renderer.domElement.style.cursor = this.gizmo.getHovered() ? 'grab' : '';
+      this.needsRender = true;
+      if (drag && drag.moved) {
+        const afterByPath = this.getManualOffsetsByPath();
+        if (JSON.stringify(drag.beforeByPath) !== JSON.stringify(afterByPath)) {
+          this.events.emit('manualTransformCommit', { before: drag.beforeByPath, after: afterByPath });
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  private niceSnapStep(): number {
+    const raw = Math.max(this.radius * 0.025, 1e-3);
+    const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    const norm = raw / pow;
+    const mult = norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10;
+    return mult * pow;
+  }
+
+  private startMarqueeDrag(startX: number, startY: number, additive: boolean): void {
+    this.marqueeDrag = { startX, startY, additive };
+    this.gizmo.setMarquee({ x0: startX, y0: startY, x1: startX, y1: startY });
+    this.renderer.domElement.style.cursor = 'crosshair';
+    this.needsRender = true;
+
+    let lastX = startX;
+    let lastY = startY;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!this.marqueeDrag) return;
+      const curRect = this.renderer.domElement.getBoundingClientRect();
+      lastX = ev.clientX - curRect.left;
+      lastY = ev.clientY - curRect.top;
+      this.gizmo.setMarquee({ x0: startX, y0: startY, x1: lastX, y1: lastY });
+      this.needsRender = true;
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const drag = this.marqueeDrag;
+      this.marqueeDrag = null;
+      this.gizmo.setMarquee(null);
+      this.renderer.domElement.style.cursor =
+        this.manualExplodeActive && this.manualExplodeTool === 'box' ? 'crosshair' : '';
+      this.needsRender = true;
+
+      if (!drag || !this.model) return;
+      const span = Math.hypot(lastX - drag.startX, lastY - drag.startY);
+      if (span < 4) {
+        // 极短点击退化为普通点选
+        const picked = this.pick(ev);
+        if (drag.additive && picked !== null) this.toggleSelection(picked);
+        else if (!drag.additive) this.select(picked);
+        return;
+      }
+
+      const { width, height } = this.size();
+      const crossing = lastX < drag.startX;
+      const hits = selectPartsInScreenRect({
+        parts: collectParts(this.model),
+        camera: this.camera,
+        width,
+        height,
+        x0: drag.startX,
+        y0: drag.startY,
+        x1: lastX,
+        y1: lastY,
+        crossing,
+      });
+
+      if (drag.additive) {
+        const merged = new Set(this.selectedIds);
+        for (const id of hits) merged.add(id);
+        this.setSelections([...merged]);
+      } else {
+        this.setSelections(hits);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   // ───────────────────────── 零件清单 & 平铺 ─────────────────────────
@@ -1853,9 +2335,9 @@ export class Viewer {
     if (!this.model || !this.parts) return;
     if (this.assembly.active) this.stopAssembly();
     // 平铺要从原始位置开始算：先收回爆炸
-    if (this.explodeFactor > 0 || this.explodeAnim) {
+    if (this.explodeFactor > 0 || this.explodeAnim || this.explode.hasManualOffsets()) {
       this.explodeAnim = null;
-      this.explode.reset();
+      this.explode.reset(false);
       this.explodeFactor = 0;
       this.events.emit('explode', 0);
     }
@@ -1892,11 +2374,17 @@ export class Viewer {
 
   /** 标注高亮：选中的零件；叠放时整种零件一起高亮 */
   private tileHighlight(): Set<number> {
-    const id = this.selectedId;
-    if (id === null || !this.parts) return new Set();
-    const entry = this.parts.report.parts.find((p) => p.id === id);
-    if (entry && this.tileOptions.stack) return new Set(this.parts.report.groups[entry.group].ids);
-    return new Set([id]);
+    if (!this.selectedIds.length || !this.parts) return new Set();
+    const out = new Set<number>();
+    for (const id of this.selectedLeafPartIds()) {
+      const entry = this.parts.report.parts.find((p) => p.id === id);
+      if (entry && this.tileOptions.stack) {
+        for (const gid of this.parts.report.groups[entry.group].ids) out.add(gid);
+      } else {
+        out.add(id);
+      }
+    }
+    return out;
   }
 
   // ───────────────────────── 装配动画 ─────────────────────────
@@ -1950,9 +2438,9 @@ export class Viewer {
   private ensureAssemblyReady(): boolean {
     if (!this.model || this.info?.flat || !this.assemblyConfig || this.assemblyConfig.steps.length === 0) return false;
     if (this.renderMode === 'pathtrace') void this.setRenderMode('raster');
-    if (this.explodeFactor > 0 || this.explodeAnim) {
+    if (this.explodeFactor > 0 || this.explodeAnim || this.explode.hasManualOffsets()) {
       this.explodeAnim = null;
-      this.explode.reset();
+      this.explode.reset(false);
       this.explodeFactor = 0;
       this.events.emit('explode', 0);
     }
@@ -2363,11 +2851,13 @@ export class Viewer {
 
   setDimensionTool(tool: DimensionTool | null): void {
     this.dimensions.setTool(tool);
-    if (tool) {
+    if (this.dimensions.tool) {
+      this.callouts.setTool(null);
+      this.events.emit('calloutPending', false);
       if (!this.dimensions.visible) this.dimensions.setVisible(true);
       this.renderer.domElement.style.cursor = 'crosshair';
     } else {
-      this.renderer.domElement.style.cursor = this.measure.tool || this.quickActive ? 'crosshair' : '';
+      this.renderer.domElement.style.cursor = this.measure.tool || this.quickActive || this.callouts.tool ? 'crosshair' : '';
     }
     this.events.emit('dimensionPending', 0);
     this.needsRender = true;
@@ -2470,11 +2960,17 @@ export class Viewer {
     if (!this.model) return null;
     if (this.dimBoxDirty) {
       const prevSize = this.dimBoxCache ? this.dimBoxCache.getSize(new THREE.Vector3()) : null;
-      const target =
-        this.dimensions.auto.scope === 'selection' && this.selectedId !== null
-          ? (this.getObject(this.selectedId) ?? this.model)
-          : this.model;
-      const b = boxOf(target, true);
+      let b: THREE.Box3;
+      if (this.dimensions.auto.scope === 'selection' && this.selectedIds.length > 0) {
+        b = new THREE.Box3();
+        for (const id of this.selectedIds) {
+          const obj = this.getObject(id);
+          if (obj) b.union(boxOf(obj, true));
+        }
+        if (b.isEmpty()) b = boxOf(this.model, true);
+      } else {
+        b = boxOf(this.model, true);
+      }
       this.dimBoxCache = b.isEmpty() ? null : b;
       this.dimBoxDirty = false;
       this.dimensions.syncAutoItems(this.dimBoxCache);
@@ -2516,15 +3012,405 @@ export class Viewer {
 
   private renderDimensions(): void {
     if (this.editMode) return;
-    if (!this.dimensions.visible && !this.dimensions.tool) return;
     const { width, height } = this.size();
-    this.dimensions.render({
-      box: this.dimensionTargetBox(),
+    const colorCtx = this.dimensionColorContext();
+    if (this.dimensions.visible || this.dimensions.tool) {
+      this.dimensions.render({
+        box: this.dimensionTargetBox(),
+        camera: this.camera,
+        width,
+        height,
+        colorCtx,
+      });
+    }
+    if (this.callouts.visible || this.callouts.tool) {
+      this.callouts.render({
+        resolveObject: this.resolveCalloutObject,
+        camera: this.camera,
+        width,
+        height,
+        colorCtx,
+      });
+    } else {
+      this.callouts.element.replaceChildren();
+    }
+    const showGizmo = this.shouldShowMoveGizmo();
+    this.gizmo.setActive(showGizmo);
+    if (showGizmo || this.marqueeDrag) {
+      const selBox = showGizmo ? this.selectedWorldBox() : null;
+      this.gizmo.render({
+        originWorld: selBox ? selBox.getCenter(new THREE.Vector3()) : null,
+        camera: this.camera,
+        width,
+        height,
+        worldRadius: this.radius,
+      });
+    }
+  }
+
+  // ───────────────────────── 三维引线标注与零件编号 ─────────────────────────
+
+  private readonly resolveCalloutObject = (item: CalloutItem): THREE.Object3D | null => {
+    if (!this.model) return null;
+    if (item.partId !== undefined) {
+      const direct = this.getObject(item.partId);
+      if (direct) return direct;
+    }
+    if (item.partPath) {
+      const byPath = this.findObjectByPath(item.partPath);
+      if (byPath !== null) {
+        item.partId = byPath;
+        return this.getObject(byPath);
+      }
+    }
+    return null;
+  };
+
+  setCalloutsVisible(visible: boolean): void {
+    this.callouts.setVisible(visible);
+    if (!visible) {
+      for (const v of this.auxViews) v.calloutOverlay.replaceChildren();
+    }
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getCalloutsVisible(): boolean {
+    return this.callouts.visible;
+  }
+
+  setCalloutStyle(patch: Partial<CalloutStyleConfig>): void {
+    this.callouts.setStyle(patch);
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getCalloutStyle(): CalloutStyleConfig {
+    return { ...this.callouts.style };
+  }
+
+  setCalloutTool(tool: 'point' | 'note' | null): void {
+    if (tool) {
+      if (this.dimensions.tool) {
+        this.dimensions.setTool(null);
+        this.events.emit('dimensionPending', 0);
+      }
+      if (!this.callouts.visible) this.callouts.setVisible(true);
+      this.renderer.domElement.style.cursor = 'crosshair';
+    } else {
+      this.renderer.domElement.style.cursor = this.measure.tool || this.quickActive || this.dimensions.tool ? 'crosshair' : '';
+    }
+    this.callouts.setTool(tool);
+    this.events.emit('calloutPending', false);
+    this.needsRender = true;
+  }
+
+  getCalloutTool(): 'point' | 'note' | null {
+    return this.callouts.tool;
+  }
+
+  setActiveSceneViewId(viewId: string | null): void {
+    this.callouts.setActiveViewId(viewId);
+    this.events.emit('callouts', this.callouts.list());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  getActiveSceneViewId(): string | null {
+    return this.callouts.getActiveViewId();
+  }
+
+  getCallouts(onlyActiveView = false): CalloutItem[] {
+    return this.callouts.list(onlyActiveView);
+  }
+
+  setCallouts(items: CalloutItem[]): void {
+    this.callouts.setAllItems(items);
+    this.events.emit('callouts', this.callouts.list());
+    this.events.emit('calloutSelected', this.callouts.getSelectedId());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  updateCallout(id: string, patch: Partial<Omit<CalloutItem, 'id'>>): void {
+    if (!this.callouts.updateItem(id, patch)) return;
+    this.events.emit('callouts', this.callouts.list());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  removeCallout(id: string): void {
+    if (!this.callouts.removeItem(id)) return;
+    this.events.emit('callouts', this.callouts.list());
+    this.events.emit('calloutSelected', this.callouts.getSelectedId());
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  clearActiveViewCallouts(): void {
+    this.callouts.clearActiveViewItems();
+    this.events.emit('callouts', this.callouts.list());
+    this.events.emit('calloutSelected', null);
+    this.needsRender = true;
+    this.auxPending = true;
+  }
+
+  selectCallout(id: string | null): void {
+    if (!this.callouts.setSelectedId(id)) return;
+    this.events.emit('calloutSelected', id);
+    this.needsRender = true;
+  }
+
+  cancelCallout(): boolean {
+    if (this.callouts.cancelPending()) {
+      this.events.emit('calloutPending', false);
+      this.needsRender = true;
+      return true;
+    }
+    if (this.callouts.tool) {
+      this.setCalloutTool(null);
+      return true;
+    }
+    if (this.callouts.getSelectedId()) {
+      this.selectCallout(null);
+      return true;
+    }
+    return false;
+  }
+
+  confirmCalloutPlacement(defaultLabel = 'Part'): boolean {
+    if (!this.callouts.isPlacingLeader()) return false;
+    const { width, height } = this.size();
+    const added = this.callouts.confirmPointCallout(this.camera, width, height, defaultLabel);
+    this.events.emit('calloutPending', false);
+    if (added) {
+      this.events.emit('callouts', this.callouts.list());
+      this.events.emit('calloutSelected', added.id);
+      this.events.emit('calloutEditRequest', added.id);
+      this.needsRender = true;
+      this.auxPending = true;
+      return true;
+    }
+    return false;
+  }
+
+  /** 将当前视图所有可见带引线标注自动整理到模型左右两侧对齐成列 */
+  alignCalloutsToColumns(): number {
+    if (!this.model) return 0;
+    const { width, height } = this.size();
+    const count = this.callouts.alignVisibleToColumns({
+      resolveObject: this.resolveCalloutObject,
       camera: this.camera,
       width,
       height,
-      colorCtx: this.dimensionColorContext(),
+      modelBox: boxOf(this.model, true),
     });
+    if (count > 0) {
+      this.events.emit('callouts', this.callouts.list());
+      this.needsRender = true;
+      this.auxPending = true;
+    }
+    return count;
+  }
+
+  /** 查询指定零件的默认图层名称与物件名称（供引线快捷填入芯片与面板使用） */
+  getPartLabelHints(partId: number): { layer?: string; objectName?: string } | null {
+    if (!this.model) return null;
+    const obj = this.getObject(partId);
+    if (!obj) return null;
+    const layer = resolvePartDefaultLayerName(obj, this.model) || undefined;
+    const objectName = resolvePartObjectName(obj, this.model) || undefined;
+    return { layer, objectName };
+  }
+
+  /**
+   * 一键批量生成零件图层名称 / 物件名称 / BOM 编号标注：
+   * - 默认 `source = 'layer'`：直接读取模型各构件所属的默认图层名称（如 Rhino / CAD / FBX 图层 A, B, C, D, E, F, G, H, L），无需等待零件几何去重分析，0 延迟秒出；
+   * - `source = 'name'`：优先读取构件显式物件名称（未命名构件自动回退图层名）；
+   * - `source = 'code'`：按几何规格自动生成 BOM 零件编号；
+   * - `showLeader = false` 时：直接在每个构件顶部偏上位置标出简洁图层名/名称；
+   * - `showLeader = true` 时：从构件表面向模型外围放射状拉出短引线与标签。
+   */
+  async generatePartCodeCallouts(options: {
+    source?: CalloutLabelSource;
+    scope: 'all' | 'selected';
+    dedupe: 'each' | 'group';
+    showLeader: boolean;
+    includeName?: boolean;
+    useInstanceCode?: boolean;
+    color?: string;
+    fallbackLabel?: string;
+    resolveGroupName?: (groupIndex: number) => string;
+  }): Promise<number> {
+    if (!this.model || this.isDrawingModel()) return 0;
+    const source: CalloutLabelSource = options.source ?? 'layer';
+    const selectedSet = options.scope === 'selected' ? new Set(this.selectedLeafPartIds()) : null;
+    const { width, height } = this.size();
+    const refSpan = Math.max(240, Math.min(width, height));
+
+    this.camera.updateMatrixWorld();
+    const vp = new THREE.Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    const isPersp = (this.camera as THREE.PerspectiveCamera).isPerspectiveCamera === true;
+    const modelCenter2d =
+      projectWorldPoint(boxOf(this.model, true).getCenter(new THREE.Vector3()), vp.elements, width, height, isPersp) ??
+      ([width * 0.5, height * 0.5] as [number, number]);
+
+    const computeOffset2d = (obj: THREE.Object3D, localAnchor: [number, number, number]): [number, number] => {
+      if (!options.showLeader) return [0, -18];
+      const wPos = new THREE.Vector3(...localAnchor).applyMatrix4(obj.matrixWorld);
+      const a2 = projectWorldPoint(wPos, vp.elements, width, height, isPersp);
+      if (a2) {
+        const rx = a2[0] - modelCenter2d[0];
+        const ry = a2[1] - modelCenter2d[1];
+        const rLen = Math.hypot(rx, ry);
+        if (rLen > 8) {
+          return [Math.round((rx / rLen) * 52), Math.round((ry / rLen) * 44 - 16)];
+        }
+        return [48, -42];
+      }
+      return [0, -18];
+    };
+
+    const isVisibleChain = (obj: THREE.Object3D): boolean => {
+      for (let cur: THREE.Object3D | null = obj; cur; cur = cur.parent) {
+        if (!cur.visible) return false;
+      }
+      return true;
+    };
+
+    const drafts: Omit<CalloutItem, 'id'>[] = [];
+    const activeViewId = this.callouts.getActiveViewId() ?? undefined;
+
+    if (source !== 'code') {
+      const seenLabels = new Set<string>();
+      const parts = collectParts(this.model);
+      for (const obj of parts) {
+        if (selectedSet && !selectedSet.has(obj.id)) continue;
+        if (!isVisibleChain(obj)) continue;
+
+        const layerName = resolvePartDefaultLayerName(obj, this.model);
+        const objectName = resolvePartObjectName(obj, this.model);
+        const primary = (source === 'name' ? objectName : layerName) || options.fallbackLabel || '';
+        if (!primary) continue;
+
+        if (options.dedupe === 'group') {
+          const key = primary.toLowerCase();
+          if (seenLabels.has(key)) continue;
+          seenLabels.add(key);
+        }
+
+        const localAnchor = computePartTopLocalAnchor(obj);
+        const partPath = this.getObjectPath(obj.id) ?? undefined;
+        const offset2d = computeOffset2d(obj, localAnchor);
+        const attachDistinctObjName =
+          Boolean(options.includeName) && source === 'layer' && Boolean(objectName) && objectName !== primary;
+
+        drafts.push({
+          kind: 'part',
+          partId: obj.id,
+          partPath,
+          localAnchor,
+          code: attachDistinctObjName ? primary : undefined,
+          title: attachDistinctObjName ? objectName : primary,
+          style: attachDistinctObjName || options.showLeader ? 'leader' : 'balloon',
+          color: options.color,
+          offset2d,
+          refSpan,
+          showLeader: options.showLeader,
+          visible: true,
+          viewId: activeViewId,
+        });
+      }
+    } else {
+      const report = await this.getPartsReport();
+      if (!report) return 0;
+      const seenGroups = new Set<number>();
+
+      for (const entry of report.parts) {
+        if (selectedSet && !selectedSet.has(entry.id)) continue;
+        const obj = this.getObject(entry.id);
+        if (!obj || !isVisibleChain(obj)) continue;
+        if (options.dedupe === 'group') {
+          if (seenGroups.has(entry.group)) continue;
+          seenGroups.add(entry.group);
+        }
+
+        const grp = report.groups[entry.group];
+        const code = options.useInstanceCode ? entry.code : (grp?.code ?? entry.code);
+        const partName = options.resolveGroupName
+          ? options.resolveGroupName(entry.group)
+          : (entry.name || grp?.name || resolvePartDefaultLayerName(obj, this.model));
+        const localAnchor = computePartTopLocalAnchor(obj);
+        const partPath = this.getObjectPath(obj.id) ?? undefined;
+        const offset2d = computeOffset2d(obj, localAnchor);
+
+        drafts.push({
+          kind: 'part',
+          partId: obj.id,
+          partPath,
+          localAnchor,
+          code: options.includeName ? code : undefined,
+          title: options.includeName ? (partName || code) : code,
+          style: options.includeName ? 'leader' : 'balloon',
+          color: options.color,
+          offset2d,
+          refSpan,
+          showLeader: options.showLeader,
+          visible: true,
+          viewId: activeViewId,
+        });
+      }
+    }
+
+    if (!drafts.length) return 0;
+    if (!this.callouts.visible) this.callouts.setVisible(true);
+    this.callouts.addItems(drafts, true);
+    this.events.emit('callouts', this.callouts.list());
+    this.needsRender = true;
+    this.auxPending = true;
+    return drafts.length;
+  }
+
+  private startCalloutDrag(cal: ProjectedCallout2D, clientX: number, clientY: number): void {
+    const item = this.callouts.getItem(cal.id);
+    if (!item) return;
+    this.calloutDrag = {
+      callout: cal,
+      startX: clientX,
+      startY: clientY,
+      startOffset: [item.offset2d[0], item.offset2d[1]],
+      moved: false,
+    };
+    this.selectCallout(cal.id);
+    this.renderer.domElement.style.cursor = 'grabbing';
+
+    const onMove = (ev: PointerEvent) => {
+      if (!this.calloutDrag) return;
+      const dx = ev.clientX - this.calloutDrag.startX;
+      const dy = ev.clientY - this.calloutDrag.startY;
+      if (!this.calloutDrag.moved && Math.hypot(dx, dy) > 3) this.calloutDrag.moved = true;
+      if (!this.calloutDrag.moved) return;
+      const { width, height } = this.size();
+      this.callouts.applyDragDelta(this.calloutDrag.callout.id, dx, dy, this.calloutDrag.startOffset, width, height);
+      this.needsRender = true;
+      this.auxPending = true;
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const drag = this.calloutDrag;
+      this.calloutDrag = null;
+      this.renderer.domElement.style.cursor = this.callouts.getHoveredId() ? 'grab' : '';
+      if (drag && drag.moved) {
+        this.events.emit('callouts', this.callouts.list());
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   private startDimensionDrag(dim: ProjectedDimension2D, clientX: number, clientY: number): void {
@@ -3065,22 +3951,75 @@ export class Viewer {
     this.ptSceneChangedAt = performance.now();
   }
 
-  // ───────────────────────── 选择 & 可见性 ─────────────────────────
+  // ───────────────────────── 选择 & 可见性（支持单选 / 多选 / 框选） ─────────────────────────
 
   select(id: number | null): void {
-    if (id === this.selectedId) return;
-    this.selectedId = id;
+    this.setSelections(id === null ? [] : [id]);
+  }
+
+  setSelections(ids: number[]): void {
+    const valid: number[] = [];
+    const seen = new Set<number>();
+    if (this.model) {
+      for (const id of ids) {
+        if (!seen.has(id) && this.getObject(id)) {
+          seen.add(id);
+          valid.push(id);
+        }
+      }
+    }
+    const nextPrimary = valid.length ? valid[valid.length - 1] : null;
+    const sameList =
+      valid.length === this.selectedIds.length && valid.every((v, idx) => v === this.selectedIds[idx]);
+    if (sameList && nextPrimary === this.selectedId) return;
+
+    this.selectedIds = valid;
+    this.selectedId = nextPrimary;
     this.tile.setHighlight(this.tileHighlight());
     this.refreshMaterials();
     if (this.dimensions.auto.scope === 'selection') {
       this.syncDimensionItems();
       this.auxPending = true;
     }
-    this.events.emit('selection', id);
+    this.events.emit('selection', this.selectedId);
+    this.events.emit('selections', [...this.selectedIds]);
+    this.emitManualExplodeState();
+  }
+
+  toggleSelection(id: number): void {
+    if (!this.model || !this.getObject(id)) return;
+    const idx = this.selectedIds.indexOf(id);
+    if (idx >= 0) {
+      const next = [...this.selectedIds];
+      next.splice(idx, 1);
+      this.setSelections(next);
+    } else {
+      this.setSelections([...this.selectedIds, id]);
+    }
+  }
+
+  selectAllVisibleParts(): void {
+    if (!this.model) return;
+    const ids: number[] = [];
+    for (const part of collectParts(this.model)) {
+      let vis = true;
+      for (let cur: THREE.Object3D | null = part; cur; cur = cur.parent) {
+        if (!cur.visible) {
+          vis = false;
+          break;
+        }
+      }
+      if (vis) ids.push(part.id);
+    }
+    this.setSelections(ids);
   }
 
   getSelection(): number | null {
     return this.selectedId;
+  }
+
+  getSelections(): number[] {
+    return [...this.selectedIds];
   }
 
   /**
@@ -3128,14 +4067,35 @@ export class Viewer {
     this.events.emit('tree', null);
   }
 
-  /** 只显示这个对象（隔离） */
+  /** 只显示这一个或多个对象（隔离） */
   isolate(id: number): void {
+    this.isolateMany([id]);
+  }
+
+  isolateMany(ids: number[]): void {
     if (this.assembly.active) this.stopAssembly();
-    const target = this.getObject(id);
-    if (!target || !this.model) return;
+    if (!this.model || !ids.length) return;
+    const targets = ids.map((id) => this.getObject(id)).filter((o): o is THREE.Object3D => !!o);
+    if (!targets.length) return;
     this.setAllVisible(true);
     for (const part of collectParts(this.model)) {
-      if (!isAncestorOrSelf(target, part)) part.visible = false;
+      if (!targets.some((t) => isAncestorOrSelf(t, part))) part.visible = false;
+    }
+    this.markSceneDirty();
+    this.needsRender = true;
+    this.events.emit('tree', null);
+  }
+
+  setVisibleMany(ids: number[], visible: boolean): void {
+    if (this.assembly.active) this.stopAssembly();
+    if (!this.model || !ids.length) return;
+    for (const id of ids) {
+      const o = this.getObject(id);
+      if (!o) continue;
+      o.visible = visible;
+      if (visible) {
+        for (let p = o.parent; p && p !== this.wrapper; p = p.parent) p.visible = true;
+      }
     }
     this.markSceneDirty();
     this.needsRender = true;
@@ -3248,10 +4208,15 @@ export class Viewer {
       this.measure.setHover(null);
       this.dimensions.cancelPending();
       this.dimensions.element.style.display = 'none';
+      this.callouts.cancelPending();
+      this.callouts.element.style.display = 'none';
+      this.gizmo.element.style.display = 'none';
       if (this.model) this.model.visible = false;
       this.events.emit('drawing2dLock', true);
     } else {
       this.dimensions.element.style.display = '';
+      this.callouts.element.style.display = '';
+      this.gizmo.element.style.display = '';
       if (this.model) this.model.visible = true;
     }
     this.applyNavigation();
@@ -3339,9 +4304,11 @@ export class Viewer {
     const prevModel = this.model;
     this.clearDrawingHighlight();
     if (this.assembly.active || this.assemblyState.playing) this.stopAssembly();
-    if (this.selectedId !== null) {
+    if (this.selectedId !== null || this.selectedIds.length > 0) {
       this.selectedId = null;
+      this.selectedIds = [];
       this.events.emit('selection', null);
+      this.events.emit('selections', []);
     }
     this.wrapper.remove(prevModel);
     disposeObject(prevModel);
@@ -3641,6 +4608,19 @@ export class Viewer {
           });
           drawDimensionsToCanvas(ctx, dims, drawX, drawY, ratio * s);
         }
+        if (this.callouts.visible && !this.editMode) {
+          const dimPaper = options.background === '#ffffff' || options.background === PAPER;
+          const cals = this.callouts.projectForCamera({
+            resolveObject: this.resolveCalloutObject,
+            camera: v.camera,
+            width,
+            height,
+            colorCtx: this.dimensionColorContext(dimPaper),
+            includePending: false,
+            interactive: false,
+          });
+          drawCalloutsToCanvas(ctx, cals, drawX, drawY, ratio * s);
+        }
         if (needResize) {
           r.setPixelRatio(pr);
           r.setSize(origSize.width, origSize.height, false);
@@ -3769,6 +4749,22 @@ export class Viewer {
           const hh = (l.boxW * sin + l.boxH * cos) * 0.5;
           expand(ox + l.x - hw, oy + l.y - hh);
           expand(ox + l.x + hw, oy + l.y + hh);
+        }
+      }
+      if (this.callouts.visible && !this.editMode) {
+        const cals = this.callouts.projectForCamera({
+          resolveObject: this.resolveCalloutObject,
+          camera: v.camera,
+          width: v.size.width,
+          height: v.size.height,
+          colorCtx: this.dimensionColorContext(),
+          includePending: false,
+          interactive: false,
+        });
+        for (const c of cals) {
+          if (c.anchor2d) expand(ox + c.anchor2d[0], oy + c.anchor2d[1]);
+          expand(ox + c.box.cx - c.box.w * 0.5, oy + c.box.cy - c.box.h * 0.5);
+          expand(ox + c.box.cx + c.box.w * 0.5, oy + c.box.cy + c.box.h * 0.5);
         }
       }
     }
@@ -3925,6 +4921,18 @@ export class Viewer {
           });
           drawDimensionsToCanvas(ctx, dims, drawX, drawY, pixelScale);
         }
+        if (this.callouts.visible && !this.editMode) {
+          const cals = this.callouts.projectForCamera({
+            resolveObject: this.resolveCalloutObject,
+            camera: v.camera,
+            width,
+            height,
+            colorCtx: this.dimensionColorContext(dimPaper),
+            includePending: false,
+            interactive: false,
+          });
+          drawCalloutsToCanvas(ctx, cals, drawX, drawY, pixelScale);
+        }
 
         // 四视图可选显示每个子视图的角标与细腻分隔边框
         if (this.auxViews.length > 0 && options.quadLabels?.[i]) {
@@ -4060,6 +5068,24 @@ export class Viewer {
     }
   }
 
+  private projectExplodeTrails2D(camera: THREE.Camera, width: number, height: number): [number, number, number, number][] | undefined {
+    const pairs = this.explode.getVisibleTrailSegments();
+    if (!pairs.length) return undefined;
+    camera.updateMatrixWorld();
+    const vp = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const vpE = vp.elements;
+    const isPersp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera === true;
+    const out: [number, number, number, number][] = [];
+    for (const [a, b] of pairs) {
+      const p1 = projectWorldPoint(a, vpE, width, height, isPersp);
+      const p2 = projectWorldPoint(b, vpE, width, height, isPersp);
+      if (p1 && p2 && Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 3) {
+        out.push([p1[0], p1[1], p2[0], p2[1]]);
+      }
+    }
+    return out.length ? out : undefined;
+  }
+
   /**
    * 矢量线稿（只有看得见的线），用来导出 SVG / PDF。四视图时每个视图一组，按屏幕上的位置排好。
    * 传入 aspect（单视图 PDF 内容区宽高比）时，自动按纸张比例扩展视锥，彻底避免宽屏视口裁切纸张内的图形。
@@ -4079,10 +5105,23 @@ export class Viewer {
             width: main.width,
             height: main.height,
             paths: extractLineArt(this.renderer, this.scene, this.model, main.camera, main.width, main.height, { ...lineOpts, autoLineColor: INK }),
+            trails: this.projectExplodeTrails2D(main.camera, main.width, main.height),
             dimensions:
               this.dimensions.visible && !this.editMode
                 ? this.dimensions.projectForCamera({
                     box: this.dimensionTargetBox(),
+                    camera: main.camera,
+                    width: main.width,
+                    height: main.height,
+                    colorCtx: this.dimensionColorContext(true),
+                    includePending: false,
+                    interactive: false,
+                  })
+                : undefined,
+            callouts:
+              this.callouts.visible && !this.editMode
+                ? this.callouts.projectForCamera({
+                    resolveObject: this.resolveCalloutObject,
                     camera: main.camera,
                     width: main.width,
                     height: main.height,
@@ -4115,10 +5154,23 @@ export class Viewer {
         width: v.size.width,
         height: v.size.height,
         paths: extractLineArt(this.renderer, this.scene, this.model!, v.camera, v.size.width, v.size.height, { ...lineOpts, autoLineColor: INK }),
+        trails: this.projectExplodeTrails2D(v.camera, v.size.width, v.size.height),
         dimensions:
           this.dimensions.visible && !this.editMode
             ? this.dimensions.projectForCamera({
                 box: this.dimensionTargetBox(),
+                camera: v.camera,
+                width: v.size.width,
+                height: v.size.height,
+                colorCtx: this.dimensionColorContext(true),
+                includePending: false,
+                interactive: false,
+              })
+            : undefined,
+        callouts:
+          this.callouts.visible && !this.editMode
+            ? this.callouts.projectForCamera({
+                resolveObject: this.resolveCalloutObject,
                 camera: v.camera,
                 width: v.size.width,
                 height: v.size.height,
@@ -4337,8 +5389,10 @@ export class Viewer {
           this.auxPending = true;
         },
         onClick: (v, e) => {
-          if (this.measure.tool || this.dimensions.tool) return;
-          this.select(this.pickIn(e, v.camera, v.renderer.domElement));
+          if (this.measure.tool || this.dimensions.tool || this.callouts.tool) return;
+          const picked = this.pickIn(e, v.camera, v.renderer.domElement);
+          if ((e.ctrlKey || e.metaKey || e.shiftKey) && picked !== null) this.toggleSelection(picked);
+          else this.select(picked);
         },
         onDoubleClick: (v) => this.setView(v.view),
       });
@@ -4438,6 +5492,21 @@ export class Viewer {
       } else {
         v.dimOverlay.replaceChildren();
       }
+      if (this.callouts.visible && !this.editMode) {
+        const { width, height } = v.size();
+        const cals = this.callouts.projectForCamera({
+          resolveObject: this.resolveCalloutObject,
+          camera: v.camera,
+          width,
+          height,
+          colorCtx: this.dimensionColorContext(),
+          includePending: false,
+          interactive: false,
+        });
+        renderCalloutsToSvg(v.calloutOverlay, cals, false);
+      } else {
+        v.calloutOverlay.replaceChildren();
+      }
     } finally {
       this.attachHeadlight(this.camera);
     }
@@ -4519,6 +5588,54 @@ export class Viewer {
       this.pinQuick();
       return;
     }
+    if (this.callouts.tool) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+      if (this.callouts.tool === 'note') {
+        const added = this.callouts.addNoteCallout(
+          lx / Math.max(1, rect.width),
+          ly / Math.max(1, rect.height),
+          this.info?.name || 'Note',
+        );
+        this.events.emit('callouts', this.callouts.list());
+        this.events.emit('calloutSelected', added.id);
+        this.events.emit('calloutEditRequest', added.id);
+        this.needsRender = true;
+        this.auxPending = true;
+        return;
+      }
+      if (this.callouts.isPlacingLeader()) {
+        this.callouts.updatePendingCursor(lx, ly);
+        this.confirmCalloutPlacement();
+        return;
+      }
+      const pxScale = touch ? 2.2 : 1;
+      const snap = this.snapAt(e, pxScale);
+      if (!snap) return;
+      let partObj: THREE.Object3D | null = snap.anchor.object;
+      while (partObj && !isPart(partObj) && partObj.parent && partObj.parent !== this.wrapper) {
+        partObj = partObj.parent;
+      }
+      if (!partObj) return;
+      const local = partObj.worldToLocal(snap.world.clone());
+      const partPath = this.getObjectPath(partObj.id) ?? '';
+      const defaultTitle =
+        resolvePartObjectName(partObj, this.model) ||
+        resolvePartDefaultLayerName(partObj, this.model) ||
+        'Part';
+      this.callouts.beginPointCallout({
+        partId: partObj.id,
+        partPath,
+        localAnchor: [local.x, local.y, local.z],
+        worldAnchor: snap.world.clone(),
+        defaultTitle,
+        cursor2d: [lx + 42, ly - 36],
+      });
+      this.events.emit('calloutPending', true);
+      this.needsRender = true;
+      return;
+    }
     if (this.dimensions.tool) {
       if (this.dimensions.isPlacingOffset()) {
         this.confirmDimensionPlacement();
@@ -4582,10 +5699,17 @@ export class Viewer {
       this.needsRender = true;
       return;
     }
-    this.select(this.pick(e));
+    const picked = this.pick(e);
+    if ((e.ctrlKey || e.metaKey || e.shiftKey) && picked !== null) {
+      this.toggleSelection(picked);
+    } else if ((e.ctrlKey || e.metaKey) && picked === null) {
+      // 按住修饰键点空白处不清空已有多选
+    } else {
+      this.select(picked);
+    }
   };
 
-  /** 测量模式下：鼠标移动时显示吸附点（每帧最多算一次） */
+  /** 测量 / 标注 / 三轴手柄模式下：鼠标移动时显示吸附点与悬停反馈（每帧最多算一次） */
   private readonly onPointerMove = (e: PointerEvent): void => {
     if (this.editMode) return;
     if (this.quickActive) {
@@ -4598,6 +5722,26 @@ export class Viewer {
         this.hoverQueued = false;
         this.updateQuick();
       });
+      return;
+    }
+    if (this.callouts.tool && e.buttons === 0) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      if (this.callouts.isPlacingLeader()) {
+        this.callouts.updatePendingCursor(e.clientX - rect.left, e.clientY - rect.top);
+        this.needsRender = true;
+        return;
+      }
+      if (this.callouts.tool === 'point') {
+        this.hoverPointer = { clientX: e.clientX, clientY: e.clientY };
+        if (this.hoverQueued) return;
+        this.hoverQueued = true;
+        requestAnimationFrame(() => {
+          this.hoverQueued = false;
+          if (this.callouts.tool !== 'point' || !this.hoverPointer || this.callouts.isPlacingLeader()) return;
+          this.callouts.setHoverSnap(this.snapAt(this.hoverPointer));
+          this.needsRender = true;
+        });
+      }
       return;
     }
     if (this.dimensions.tool && e.buttons === 0) {
@@ -4626,12 +5770,33 @@ export class Viewer {
       });
       return;
     }
-    if (!this.measure.tool && !this.quickActive && this.dimensions.visible && !this.dimDrag && e.buttons === 0) {
+    if (!this.measure.tool && !this.quickActive && !this.dimDrag && !this.calloutDrag && !this.gizmoDrag && !this.marqueeDrag && e.buttons === 0) {
       const rect = this.renderer.domElement.getBoundingClientRect();
-      const hit = this.dimensions.hitTest(e.clientX - rect.left, e.clientY - rect.top);
-      const changed = this.dimensions.setHoveredId(hit?.id ?? null);
-      this.renderer.domElement.style.cursor = hit ? 'grab' : '';
-      if (changed) this.needsRender = true;
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+      let anyChanged = false;
+      let cursor = this.manualExplodeActive && this.manualExplodeTool === 'box' ? 'crosshair' : '';
+
+      const gHit = this.shouldShowMoveGizmo() ? this.gizmo.hitTest(lx, ly) : null;
+      if (this.gizmo.setHovered(gHit)) anyChanged = true;
+      if (gHit) {
+        cursor = 'grab';
+        if (this.callouts.setHoveredId(null)) anyChanged = true;
+        if (this.dimensions.setHoveredId(null)) anyChanged = true;
+      } else {
+        const cHit = this.callouts.visible ? this.callouts.hitTest(lx, ly) : null;
+        if (this.callouts.setHoveredId(cHit?.id ?? null)) anyChanged = true;
+        if (cHit) {
+          cursor = 'grab';
+          if (this.dimensions.setHoveredId(null)) anyChanged = true;
+        } else if (this.dimensions.visible) {
+          const dHit = this.dimensions.hitTest(lx, ly);
+          if (this.dimensions.setHoveredId(dHit?.id ?? null)) anyChanged = true;
+          if (dHit) cursor = 'grab';
+        }
+      }
+      this.renderer.domElement.style.cursor = cursor;
+      if (anyChanged) this.needsRender = true;
       return;
     }
     if (!this.measure.tool || e.buttons !== 0) return;
@@ -4655,11 +5820,22 @@ export class Viewer {
       this.measure.setHover(null);
       this.needsRender = true;
     }
+    if (this.callouts.tool) {
+      this.callouts.setHoverSnap(null);
+      this.needsRender = true;
+    } else if (this.callouts.setHoveredId(null)) {
+      this.needsRender = true;
+    }
+    if (this.gizmo.setHovered(null)) {
+      this.needsRender = true;
+    }
     if (this.dimensions.tool) {
       this.dimensions.setHover(null);
       this.needsRender = true;
     } else if (this.dimensions.setHoveredId(null)) {
-      if (!this.dimDrag) this.renderer.domElement.style.cursor = '';
+      if (!this.dimDrag && !this.calloutDrag && !this.gizmoDrag) {
+        this.renderer.domElement.style.cursor = this.manualExplodeActive && this.manualExplodeTool === 'box' ? 'crosshair' : '';
+      }
       this.needsRender = true;
     }
   };
@@ -4667,7 +5843,16 @@ export class Viewer {
   private readonly onDoubleClick = (e: MouseEvent): void => {
     if (this.editMode) return;
     // 触屏上浏览器也可能补发 dblclick，已经在 pointerup 里处理过了
-    if (this.measure.tool || this.dimensions.tool || this.lastPointerType !== 'mouse') return;
+    if (this.measure.tool || this.dimensions.tool || this.callouts.tool || this.lastPointerType !== 'mouse') return;
+    if (this.callouts.visible) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const cHit = this.callouts.hitTest(e.clientX - rect.left, e.clientY - rect.top);
+      if (cHit) {
+        this.selectCallout(cHit.id);
+        this.events.emit('calloutEditRequest', cHit.id);
+        return;
+      }
+    }
     const id = this.pick(e);
     if (id !== null) this.fitObject(id);
     else this.fitAll();
@@ -5164,8 +6349,11 @@ export class Viewer {
     canvas.removeEventListener('dblclick', this.onDoubleClick);
     this.container.removeEventListener('pointerdown', this.onNavPointerDown, { capture: true });
     this.clearModel();
+    this.explode.dispose();
     this.measure.dispose();
     this.dimensions.dispose();
+    this.callouts.dispose();
+    this.gizmo.dispose();
     this.tile.dispose();
     this.partThumbs?.dispose();
     this.pathTracer?.dispose();

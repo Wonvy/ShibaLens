@@ -21,6 +21,7 @@ export class AuxView {
   readonly renderer: THREE.WebGLRenderer;
   readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 100);
   readonly dimOverlay: SVGSVGElement;
+  readonly calloutOverlay: SVGSVGElement;
   outline: OutlinePass | null = null;
   private readonly observer: ResizeObserver;
   private down: { x: number; y: number; id: number } | null = null;
@@ -47,6 +48,17 @@ export class AuxView {
       overflow: 'visible',
     });
     host.appendChild(this.dimOverlay);
+    this.calloutOverlay = document.createElementNS(SVG_NS, 'svg');
+    this.calloutOverlay.setAttribute('class', 'sl-callout-layer');
+    Object.assign(this.calloutOverlay.style, {
+      position: 'absolute',
+      inset: '0',
+      width: '100%',
+      height: '100%',
+      pointerEvents: 'none',
+      overflow: 'hidden',
+    });
+    host.appendChild(this.calloutOverlay);
     this.resize();
     this.observer = new ResizeObserver(() => {
       this.resize();
@@ -90,6 +102,7 @@ export class AuxView {
     canvas.removeEventListener('dblclick', this.onDbl);
     this.outline?.dispose();
     this.dimOverlay.remove();
+    this.calloutOverlay.remove();
     this.renderer.dispose();
     this.camera.removeFromParent();
     canvas.remove();

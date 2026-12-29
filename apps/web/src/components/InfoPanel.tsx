@@ -1,6 +1,6 @@
 import { Crosshair, EyeOff, Focus, X } from 'lucide-react';
 import { useMemo, type ReactNode } from 'react';
-import { focusObject, getViewer, hideSelected, isolate, select, setPointSize } from '../actions';
+import { focusObject, focusObjects, getViewer, hideSelected, isolate, isolateSelected, select, setPointSize } from '../actions';
 import { formatArea, formatSize, formatVolume } from '../format';
 import type { TFunction } from '../i18n';
 import { useStore, useT } from '../store';
@@ -29,6 +29,7 @@ export function InfoContent() {
   const model = useStore((s) => s.model);
   const stats = useStore((s) => s.stats);
   const selection = useStore((s) => s.selection);
+  const selections = useStore((s) => s.selections);
   const materialVersion = useStore((s) => s.materialVersion);
   const pointSize = useStore((s) => s.pointSize);
   const nf = useMemo(() => new Intl.NumberFormat(lang), [lang]);
@@ -46,12 +47,26 @@ export function InfoContent() {
         {info ? (
           <section>
             <div className="section-head">
-              <span>{t('info.selection')}</span>
+              <span>
+                {selections.length > 1
+                  ? t('explode.selectedCount', { count: selections.length })
+                  : t('info.selection')}
+              </span>
               <div className="spacer" />
-              <IconButton label={t('tree.focus')} onClick={() => focusObject(info.id)} tipSide="none" className="sm">
+              <IconButton
+                label={t('tree.focus')}
+                onClick={() => (selections.length > 1 ? focusObjects(selections) : focusObject(info.id))}
+                tipSide="none"
+                className="sm"
+              >
                 <Focus size={15} />
               </IconButton>
-              <IconButton label={t('tree.isolate')} onClick={() => isolate(info.id)} tipSide="none" className="sm">
+              <IconButton
+                label={t('tree.isolate')}
+                onClick={() => (selections.length > 1 ? isolateSelected() : isolate(info.id))}
+                tipSide="none"
+                className="sm"
+              >
                 <Crosshair size={15} />
               </IconButton>
               <IconButton label={t('tree.hide')} onClick={hideSelected} tipSide="none" className="sm">

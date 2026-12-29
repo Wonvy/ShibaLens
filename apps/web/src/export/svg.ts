@@ -1,7 +1,14 @@
 /**
  * 矢量线稿 → SVG。可以直接粘贴到 Figma、Illustrator、PPT、Keynote 里继续编辑。
  */
-import { DIM_FONT_FAMILY, terminatorGeometry, type LineArt, type ProjectedDimension2D } from '@shibalens/core';
+import {
+  computeCalloutTextLayout,
+  DIM_FONT_FAMILY,
+  terminatorGeometry,
+  type LineArt,
+  type ProjectedCallout2D,
+  type ProjectedDimension2D,
+} from '@shibalens/core';
 import { DRAW_ORDER, effectiveLineWidth, INK, strokeStyle } from './lineStyle';
 
 const num = (v: number) => (Math.round(v * 100) / 100).toString();
@@ -57,11 +64,64 @@ function renderDimSvg(d: ProjectedDimension2D, ox: number, oy: number): string {
   return parts.join('\n');
 }
 
+function renderCalloutSvg(c: ProjectedCallout2D, ox: number, oy: number): string {
+  const parts: string[] = [`    <g data-callout-id="${esc(c.id)}">`];
+  for (const seg of c.segments) {
+    parts.push(
+      `      <line x1="${num(seg.x1 + ox)}" y1="${num(seg.y1 + oy)}" x2="${num(seg.x2 + ox)}" y2="${num(seg.y2 + oy)}" stroke="${c.color}" stroke-width="${num(c.lineWidth)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+  }
+  if (c.terminator) {
+    const t = c.terminator;
+    if (t.kind === 'dot') {
+      parts.push(`      <circle cx="${num(t.x + ox)}" cy="${num(t.y + oy)}" r="${num(t.size)}" fill="${c.color}"/>`);
+    } else {
+      const bx = t.x - t.dx * t.size;
+      const by = t.y - t.dy * t.size;
+      const nx = -t.dy;
+      const ny = t.dx;
+      const hw = t.size * 0.36;
+      parts.push(
+        `      <polygon points="${num(t.x + ox)},${num(t.y + oy)} ${num(bx + nx * hw + ox)},${num(by + ny * hw + oy)} ${num(bx - nx * hw + ox)},${num(by - ny * hw + oy)}" fill="${c.color}"/>`,
+      );
+    }
+  }
+  const layout = computeCalloutTextLayout(c, 1);
+  if (layout.showBoxBg) {
+    const strokeAttr = layout.showBoxBorder ? ` stroke="${c.borderColor}" stroke-width="1"` : '';
+    parts.push(
+      `      <rect x="${num(c.box.cx - c.box.w * 0.5 + ox)}" y="${num(c.box.cy - c.box.h * 0.5 + oy)}" width="${num(c.box.w)}" height="${num(c.box.h)}" rx="${num(c.box.radius)}" fill="#ffffff"${strokeAttr}/>`,
+    );
+  }
+  if (layout.codePill) {
+    const cp = layout.codePill;
+    parts.push(
+      `      <rect x="${num(cp.x + ox)}" y="${num(cp.y + oy)}" width="${num(cp.w)}" height="${num(cp.h)}" rx="${num(Math.min(4, cp.h * 0.35))}" fill="${c.codeBg}"/>`,
+      `      <text x="${num(cp.x + cp.w * 0.5 + ox)}" y="${num(cp.y + cp.h * 0.52 + oy)}" text-anchor="middle" dominant-baseline="central" fill="${c.codeFg}" font-size="${num(cp.fontSize)}" font-weight="700" font-family="${esc(DIM_FONT_FAMILY)}">${esc(cp.text)}</text>`,
+    );
+  }
+  for (const t of layout.titles) {
+    const anchor = t.align === 'center' ? 'middle' : 'start';
+    parts.push(
+      `      <text x="${num(t.x + ox)}" y="${num(t.y + oy)}" text-anchor="${anchor}" dominant-baseline="central" fill="${c.textColor}" font-size="${num(t.fontSize)}" font-weight="${c.style === 'balloon' ? 700 : 600}" font-family="${esc(DIM_FONT_FAMILY)}">${esc(t.text)}</text>`,
+    );
+  }
+  for (const d of layout.details) {
+    parts.push(
+      `      <text x="${num(d.x + ox)}" y="${num(d.y + oy)}" text-anchor="start" dominant-baseline="central" fill="${c.subTextColor}" font-size="${num(d.fontSize)}" font-weight="400" font-family="${esc(DIM_FONT_FAMILY)}">${esc(d.text)}</text>`,
+    );
+  }
+  parts.push('    </g>');
+  return parts.join('\n');
+}
+
 export function lineArtToSvg(art: LineArt, lineWidth: number, title?: string): string {
   const lw = effectiveLineWidth(lineWidth, art.views.length);
-  // 同一种线、同一种颜色合成一个 <path>，文件小，编辑时也好选
   const groups = new Map<string, { kind: (typeof DRAW_ORDER)[number]; color: string; d: string[] }>();
+  const trailPaths: string[] = [];
   const dimItems: string[] = [];
+  const calloutItems: string[] = [];
+
   for (const view of art.views) {
     for (const p of view.paths) {
       const pts = p.points;
@@ -80,9 +140,19 @@ export function lineArtToSvg(art: LineArt, lineWidth: number, title?: string): s
       if (closed) d += 'Z';
       g.d.push(d);
     }
+    if (view.trails?.length) {
+      for (const [x1, y1, x2, y2] of view.trails) {
+        trailPaths.push(`M${num(x1 + view.x)} ${num(y1 + view.y)}L${num(x2 + view.x)} ${num(y2 + view.y)}`);
+      }
+    }
     if (view.dimensions?.length) {
       for (const dim of view.dimensions) {
         if (!dim.pending) dimItems.push(renderDimSvg(dim, view.x, view.y));
+      }
+    }
+    if (view.callouts?.length) {
+      for (const cal of view.callouts) {
+        if (!cal.pending) calloutItems.push(renderCalloutSvg(cal, view.x, view.y));
       }
     }
   }
@@ -96,14 +166,20 @@ export function lineArtToSvg(art: LineArt, lineWidth: number, title?: string): s
       return `  <path data-kind="${g.kind}" stroke="${g.color}" stroke-width="${num(s.width)}"${opacity} d="${g.d.join('')}"/>`;
     })
     .join('\n');
+  const trailLayer = trailPaths.length
+    ? `  <path data-kind="explode-trail" fill="none" stroke="#64748b" stroke-width="${num(Math.max(0.7, lw * 0.65))}" stroke-opacity="0.72" stroke-dasharray="5 3.5" stroke-linecap="round" d="${trailPaths.join('')}"/>`
+    : '';
   const dimLayer = dimItems.length ? ['  <g data-layer="dimensions">', ...dimItems, '  </g>'].join('\n') : '';
+  const calLayer = calloutItems.length ? ['  <g data-layer="callouts">', ...calloutItems, '  </g>'].join('\n') : '';
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
     title ? `  <title>${esc(title)}</title>` : '',
     `  <g fill="none" stroke-linecap="round" stroke-linejoin="round">`,
     body,
     '  </g>',
+    trailLayer,
     dimLayer,
+    calLayer,
     '</svg>',
     '',
   ]

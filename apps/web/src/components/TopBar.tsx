@@ -25,7 +25,9 @@ import {
   exportPartsDxf,
   exportPdf,
   exportViewDxf,
+  exportWorkspaceProject,
   fitAll,
+  importWorkspaceProject,
   pickAndOpen,
   redo,
   removeBookmark,
@@ -50,6 +52,7 @@ import {
   toggleRightTab,
   triggerVersionUpdate,
   undo,
+  updateBookmarkSnapshot,
 } from '../actions';
 import { listLanguages } from '../i18n';
 import { setState, useStore, useT } from '../store';
@@ -87,6 +90,9 @@ export function TopBar() {
   const drawing2dLock = useStore((s) => s.drawing2dLock);
   const drawingSearchOpen = useStore((s) => s.drawingSearchOpen);
   const dimensionsVisible = useStore((s) => s.dimensionsVisible);
+  const calloutsVisible = useStore((s) => s.calloutsVisible);
+  const hasCallouts = useStore((s) => s.callouts.length > 0);
+  const activeBookmarkId = useStore((s) => s.activeBookmarkId);
   const cadEditMode = useStore((s) => s.cadEditMode);
   const cadSessionMode = useStore((s) => s.cadSessionMode);
   const workMode = useStore((s) => s.cadWorkMode);
@@ -422,7 +428,7 @@ export function TopBar() {
                   <div key={bm.id} className="bookmark-row">
                     <button
                       type="button"
-                      className="menu-item"
+                      className={`menu-item${activeBookmarkId === bm.id ? ' checked' : ''}`}
                       onClick={() => {
                         applyBookmark(bm);
                         close();
@@ -432,6 +438,18 @@ export function TopBar() {
                         <Bookmark size={14} />
                       </span>
                       <span className="menu-text">{bm.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bookmark-remove"
+                      title={t('bookmark.updateTip')}
+                      aria-label={t('bookmark.updateTip')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateBookmarkSnapshot(bm.id);
+                      }}
+                    >
+                      <RefreshCw size={12} />
                     </button>
                     <button
                       type="button"
@@ -451,6 +469,23 @@ export function TopBar() {
                   label={t('bookmark.save')}
                   onClick={() => {
                     saveBookmark();
+                    close();
+                  }}
+                />
+                <MenuSeparator />
+                <MenuItem
+                  icon={<Save size={14} />}
+                  label={t('workspace.export')}
+                  onClick={() => {
+                    void exportWorkspaceProject();
+                    close();
+                  }}
+                />
+                <MenuItem
+                  icon={<FolderOpen size={14} />}
+                  label={t('workspace.import')}
+                  onClick={() => {
+                    void importWorkspaceProject();
                     close();
                   }}
                 />
@@ -645,7 +680,7 @@ export function TopBar() {
               <IconButton
                 label={t('toolbar.dimension')}
                 active={panels.dimension}
-                className={dimensionsVisible && !panels.dimension ? 'dim-btn-live' : undefined}
+                className={(dimensionsVisible || (calloutsVisible && hasCallouts)) && !panels.dimension ? 'dim-btn-live' : undefined}
                 onClick={() => togglePanel('dimension')}
               >
                 <DimensionIcon size={18} />

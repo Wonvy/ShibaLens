@@ -1,7 +1,7 @@
 import { ArrowLeftRight, Box, Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Crosshair, Eye, EyeOff, Film, Layers, ListTree, Search, X } from 'lucide-react';
 import type { TreeNode } from '@shibalens/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { focusObject, hideAll, invertVisibility, isolate, select, setLeftTab, setVisible, showAll } from '../actions';
+import { focusObject, hideAll, invertVisibility, isolate, select, setLeftTab, setSelections, setVisible, showAll, toggleSelect } from '../actions';
 import type { TFunction } from '../i18n';
 import { DEFAULT_PANEL_WIDTHS, setState, useStore, useT } from '../store';
 import { AnimationTab } from './AnimationTab';
@@ -30,6 +30,9 @@ export function ModelTree() {
   const drawing = useStore((s) => !!s.model?.flat);
   const tree = useStore((s) => s.tree);
   const selection = useStore((s) => s.selection);
+  const selections = useStore((s) => s.selections);
+  const selectedSet = useMemo(() => new Set(selections), [selections]);
+  const lastClickedIdxRef = useRef<number | null>(null);
   const panels = useStore((s) => s.panels);
   const panelWidths = useStore((s) => s.panelWidths);
   const storedTab = useStore((s) => s.leftTab);
@@ -183,6 +186,9 @@ export function ModelTree() {
             {t('tab.animation')}
           </button>
           <div className="spacer" />
+          {selections.length > 1 && (
+            <span className="badge">{t('explode.selectedCount', { count: selections.length })}</span>
+          )}
           <span className="muted">{countParts(tree)}</span>
           <IconButton label={t('common.close')} onClick={() => setState({ panels: { ...panels, tree: false } })} tipSide="none" className="sm">
             <X size={15} />
@@ -221,19 +227,34 @@ export function ModelTree() {
             {rows.length === 0 && <div className="empty-hint">{t('tree.noMatch')}</div>}
             <div style={virtualized ? { height: rows.length * rowHeight, position: 'relative' } : undefined}>
               <div style={virtualized ? { transform: `translateY(${start * rowHeight}px)` } : undefined}>
-                {visibleRows.map(({ node, depth, expanded: isOpen, effectiveVisible }) => {
+                {visibleRows.map(({ node, depth, expanded: isOpen, effectiveVisible }, localIdx) => {
+                  const rowIndex = start + localIdx;
+                  const isRowSelected = selectedSet.has(node.id);
                   const hasChildren = node.children.length > 0;
                   const label = nodeLabel(node, t);
                   return (
                     <div
                       key={node.id}
                       role="treeitem"
-                      aria-selected={selection === node.id}
+                      aria-selected={isRowSelected}
                       aria-expanded={hasChildren ? isOpen : undefined}
                       data-node-id={node.id}
-                      className={cls('tree-row', selection === node.id && 'selected', !effectiveVisible && 'is-hidden')}
+                      className={cls('tree-row', isRowSelected && 'selected', !effectiveVisible && 'is-hidden')}
                       style={{ paddingLeft: 6 + depth * 14 }}
-                      onClick={() => select(node.id)}
+                      onClick={(e) => {
+                        if (e.shiftKey && lastClickedIdxRef.current !== null && rows.length > 0) {
+                          const lo = Math.max(0, Math.min(lastClickedIdxRef.current, rowIndex));
+                          const hi = Math.min(rows.length - 1, Math.max(lastClickedIdxRef.current, rowIndex));
+                          const rangeIds = rows.slice(lo, hi + 1).map((r) => r.node.id);
+                          const base = e.ctrlKey || e.metaKey ? new Set(selections) : new Set<number>();
+                          for (const rid of rangeIds) base.add(rid);
+                          setSelections([...base]);
+                          return;
+                        }
+                        lastClickedIdxRef.current = rowIndex;
+                        if (e.ctrlKey || e.metaKey) toggleSelect(node.id);
+                        else select(node.id);
+                      }}
                       onDoubleClick={() => focusObject(node.id)}
                       title={label}
                     >

@@ -37,7 +37,26 @@ export type ExplodeMode =
   | 'radial' //       所有零件从中心向外
   | 'axisX'
   | 'axisY'
-  | 'axisZ';
+  | 'axisZ'
+  | 'manual'; //      手动点选 / 框选自由移开局部零件
+
+/** 手动拆解交互子工具：点选旋转视角 / 矩形框选零件 */
+export type ManualExplodeTool = 'select' | 'box';
+
+export interface ManualExplodeState {
+  /** 是否处于可拖动三轴手柄的手动移件激活态 */
+  active: boolean;
+  /** 当前子工具模式 */
+  tool: ManualExplodeTool;
+  /** 是否显示被移开部件的虚线装配轨迹引导线 */
+  trails: boolean;
+  /** 已产生手动位移的零件总数 */
+  movedCount: number;
+  /** 当前选中零件中已产生手动位移的数量 */
+  selectedMovedCount: number;
+  /** 当前选中零件的平均世界位移（模型单位 [dx, dy, dz]），无选中时为 null */
+  selectionOffset: [number, number, number] | null;
+}
 
 export type StandardView = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom' | 'iso';
 export type Projection = 'perspective' | 'orthographic';
@@ -442,9 +461,130 @@ export interface ProjectedDimension2D {
   };
 }
 
+// ───────────────────────── 三维引线标注与零件编号（Callouts） ─────────────────────────
+
+/** 引线标注视觉风格：现代图文卡片 / 经典工程折线肩线 / 简洁编号标签或球标 */
+export type CalloutStylePreset = 'card' | 'leader' | 'balloon';
+
+/** 引线标注锚定类型：零件表面特征点 / 自动零件编号中心 / 页面自由文字说明框 */
+export type CalloutAnchorKind = 'point' | 'part' | 'note';
+
+/** 批量标注文字内容来源：默认图层名称 / 物件名称 / BOM 规格编号 */
+export type CalloutLabelSource = 'layer' | 'name' | 'code';
+
+export interface CalloutStyleConfig {
+  preset: CalloutStylePreset;
+  /** 'auto' 跟随主题/图纸墨色，或十六进制颜色（如醒目红 #dc2626） */
+  color: string;
+  /** 主字号（CSS 像素，默认 12.5） */
+  fontSize: number;
+  /** 引线线宽（CSS 像素，默认 1.35） */
+  lineWidth: number;
+  /** 引线终端样式：箭头 / 圆点 */
+  terminator: 'arrow' | 'dot';
+}
+
+export interface CalloutItem {
+  id: string;
+  kind: CalloutAnchorKind;
+  /** 绑定的零件稳定树路径（如 "0/12"），用于保存场景视图页与工程文件恢复 */
+  partPath?: string;
+  /** 运行时零件 Object3D.id */
+  partId?: number;
+  /** 零件局部坐标系下的三维锚点（手动移开零件或爆炸时自动精准跟随） */
+  localAnchor?: [number, number, number];
+  /** 可选零件短编号（如 "A", "D", "A1"） */
+  code?: string;
+  /** 主标题 / 零件名称（如 "顶弧收口条"） */
+  title: string;
+  /** 可选多行产品细节说明（材质、工艺、五金规格等） */
+  detail?: string;
+  /** 单条样式覆盖；未设时走全局 CalloutStyleConfig.preset */
+  style?: CalloutStylePreset;
+  /** 单条颜色覆盖；'auto' 或未设时走全局 CalloutStyleConfig.color */
+  color?: string;
+  /**
+   * 文本框相对三维锚点投影位置的屏幕像素偏移 [dx, dy]（按参考视口短边归一化缩放）；
+   * 当 kind === 'note'（无引线页面备注）时，为视口归一化坐标 [nx, ny] (0..1)。
+   */
+  offset2d: [number, number];
+  /** 创建/调整该偏移时的视口参考短边像素（保证导出高清图与 A4/A3 PDF 时排版比例 1:1 一致） */
+  refSpan?: number;
+  /** 是否绘制指向零件的引线（如仅贴近零件标字母 A~L 时可设为 false） */
+  showLeader: boolean;
+  visible: boolean;
+  /** 归属的场景视图页 ID；为空或 '*' 表示在所有视图中全局可见 */
+  viewId?: string;
+}
+
+export interface CalloutLeaderSegment2D {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface ProjectedCallout2D {
+  id: string;
+  kind: CalloutAnchorKind;
+  style: CalloutStylePreset;
+  showLeader: boolean;
+  pending?: boolean;
+  selected?: boolean;
+  hovered?: boolean;
+  color: string;
+  bgFill: string;
+  borderColor: string;
+  textColor: string;
+  subTextColor: string;
+  codeBg: string;
+  codeFg: string;
+  lineWidth: number;
+  fontSize: number;
+  detailFontSize: number;
+  /** 三维锚点在当前视口的 2D 投影（note 模式为 null） */
+  anchor2d: [number, number] | null;
+  terminator?: {
+    x: number;
+    y: number;
+    dx: number;
+    dy: number;
+    kind: 'arrow' | 'dot';
+    size: number;
+  };
+  segments: CalloutLeaderSegment2D[];
+  box: {
+    cx: number;
+    cy: number;
+    w: number;
+    h: number;
+    radius: number;
+  };
+  code?: string;
+  titleLines: string[];
+  detailLines: string[];
+}
+
 export interface ViewerEventMap {
-  /** 选中对象变化，null 表示取消选中 */
+  /** 选中对象变化（主选中项），null 表示取消选中 */
   selection: number | null;
+  /** 多选对象列表变化（空数组表示未选中） */
+  selections: number[];
+  /** 手动爆炸与移动状态变化 */
+  manualExplode: ManualExplodeState;
+  /** 用户通过三轴手柄完成一次零件手动移动（供外部压入撤销/重做历史栈） */
+  manualTransformCommit: {
+    before: Record<string, [number, number, number]>;
+    after: Record<string, [number, number, number]>;
+  };
+  /** 引线标注与零件编号列表变化 */
+  callouts: CalloutItem[];
+  /** 当前选中的引线标注 id */
+  calloutSelected: string | null;
+  /** 是否正在交互式拉出新引线标注 */
+  calloutPending: boolean;
+  /** 用户新建完成或双击某条引线标注，请求弹出/聚焦文字编辑框 */
+  calloutEditRequest: string;
   /** 模型结构或可见性变化（模型树需要刷新） */
   tree: null;
   /** 模型加载或清空 */

@@ -47,6 +47,22 @@ export {
   uprightTextAngle,
 } from './dimensions';
 export type { DimensionColorContext } from './dimensions';
+export {
+  CalloutController,
+  DEFAULT_CALLOUT_STYLE,
+  computeCalloutTextLayout,
+  computePartTopLocalAnchor,
+  drawCalloutsToCanvas,
+  estimateCalloutLineWidth,
+  renderCalloutsToSvg,
+  resolveCalloutPalette,
+  resolvePartDefaultLayerName,
+  resolvePartObjectName,
+  splitCalloutLines,
+} from './callouts';
+export type { CalloutTextLayout } from './callouts';
+export { MoveGizmoController, segmentIntersectsRect, selectPartsInScreenRect } from './gizmo';
+export type { GizmoDragSession, GizmoHandle } from './gizmo';
 export { groupCode } from './parts';
 export {
   SHIBALENS_CAD_MAGIC,

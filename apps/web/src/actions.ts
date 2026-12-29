@@ -2,13 +2,25 @@
  * 界面动作：连接 UI 状态（store）、3D 视口（Viewer）、解析器和平台层。
  * 组件只调用这里的函数，不直接碰 Viewer。
  */
-import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, IDLE_MODEL_ANIMATION_STATE, optimizeLineArt, serializeShibaLensCadPayload, Viewer, type AssemblyConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type LineArt, type ExplodeMode, type Export3dOptions, type ExportQuality, type IllustrationSettings, type MaterialDef, type PartGroup, type PartsReport, type ProjectedTileAnchor, type SceneCamera, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
+import { clampAssemblySpeed, DEFAULT_CLIP, DEFAULT_DIMENSION_AUTO, DIMENSION_PRESETS, IDLE_ASSEMBLY_STATE, IDLE_MODEL_ANIMATION_STATE, optimizeLineArt, serializeShibaLensCadPayload, Viewer, type AssemblyConfig, type CalloutItem, type CalloutStyleConfig, type ClipState, type DimensionAutoConfig, type DimensionPreset, type DimensionStyle, type DimensionTool, type DisplayMode, type DrawingBackground, type DrawingTextHit, type GizmoHandle, type LineArt, type ExplodeMode, type Export3dOptions, type ExportQuality, type IllustrationSettings, type ManualExplodeTool, type MaterialDef, type PartGroup, type PartsReport, type ProjectedTileAnchor, type SceneCamera, type TileLabel, type ViewCube, type MeasureTool, type Projection, type RenderMode, type RenderSettings, type StandardView } from '@shibalens/core';
 import { acceptExtensions, LoadError, loadFiles, loadUrl, pickMainFile, type LoadOptions, type LoadResult, type MeshQuality } from '@shibalens/loaders';
 import { createLogger, getPlatform, type ShareInfo } from '@shibalens/platform';
 import { clipboardAvailable, clipboardSupportsSvg, writeClipboard } from './export/clipboard';
 import { bomCsv, bomPagesToPdf, renderBomPages, type BomPdfOptions, type RenderedBomPages } from './export/bom';
 import { cadPayloadToDxf, lineArtToDxf } from './export/dxf';
-import { imageToPdf, lineArtToPdf, type ImagePdfOptions, type LineArtPdfOptions, type PdfPageMode, type PdfPartLabelItem } from './export/pdf';
+import {
+  compileFullBleedJpegPage,
+  compileImagePdfPage,
+  compileLineArtPdfPage,
+  imageToPdf,
+  lineArtToPdf,
+  writeMultiPagePdf,
+  type CompiledPdfPage,
+  type ImagePdfOptions,
+  type LineArtPdfOptions,
+  type PdfPageMode,
+  type PdfPartLabelItem,
+} from './export/pdf';
 import type { BomOverviewLabelMode, PdfExportPrefs, PdfLineConfig } from './export/pdfTemplate';
 import {
   canvasToBlob,
@@ -26,13 +38,13 @@ import { exportAssemblyBlob } from './export/animationExport';
 import type { PlayerBookmark, PlayerFeatures } from './player/types';
 import { lineArtToSvg } from './export/svg';
 import { effectiveLineWidth, strokeWidthMap } from './export/lineStyle';
-import { dimensionFormatter, formatSize, groupLabel, measureFormatter } from './format';
+import { dimensionFormatter, formatLength, formatSize, groupLabel, materialName, measureFormatter, scaleOf } from './format';
 import { navPreset, type ViewCommand } from './navigation';
 import { readLibraryTexture, scanLibrary, clearArchiveCache } from './materials/scan';
 import { exportPack, exportTemplate, PackError, parsePack } from './i18n';
 import { reportModel } from './presence';
 import { getShare } from './share';
-import { DEFAULT_QUAD_VIEWS, getState, getT, setState, toast, useStore, type AssemblyPartItem, type AssemblyStepItem, type AssemblyUiSettings, type CameraBookmark, type SavedAssemblyPreset, type SavedAssemblyStepPreset } from './store';
+import { DEFAULT_QUAD_VIEWS, getState, getT, IDLE_MANUAL_EXPLODE, setState, toast, useStore, type AssemblyPartItem, type AssemblyStepItem, type AssemblyUiSettings, type CameraBookmark, type SavedAssemblyPreset, type SavedAssemblyStepPreset } from './store';
 import { applyTheme, readViewCubeColors, readViewerTheme, resolveTheme, type ThemePref } from './theme';
 import { cadEscape, cadFitAll, cadRedo, cadUndo, exitCadEditMode, getCadController } from './cad/cadActions';
 
@@ -48,7 +60,9 @@ const loadLog = createLogger('loader');
 const MAX_HISTORY = 50;
 type HistoryEntry =
   | { kind: 'visibility'; before: Map<number, boolean>; after: Map<number, boolean> }
-  | { kind: 'material'; before: Map<number, MaterialDef | null>; after: Map<number, MaterialDef | null> };
+  | { kind: 'material'; before: Map<number, MaterialDef | null>; after: Map<number, MaterialDef | null> }
+  | { kind: 'transform'; before: Record<string, [number, number, number]>; after: Record<string, [number, number, number]> }
+  | { kind: 'callouts'; before: CalloutItem[]; after: CalloutItem[] };
 
 let undoStack: HistoryEntry[] = [];
 let redoStack: HistoryEntry[] = [];
@@ -123,14 +137,88 @@ function withMaterialHistory<T>(fn: () => T): T | undefined {
   return res;
 }
 
+function persistManualOffsetsForCurrentModel(offsets: Record<string, [number, number, number]>): void {
+  const modelName = getState().model?.name;
+  if (!modelName) return;
+  setState((st) => {
+    const next = { ...st.savedManualOffsets };
+    if (Object.keys(offsets).length > 0) {
+      next[modelName] = offsets;
+      const keys = Object.keys(next);
+      if (keys.length > 24) {
+        for (const k of keys.slice(0, keys.length - 24)) delete next[k];
+      }
+    } else {
+      delete next[modelName];
+    }
+    return { savedManualOffsets: next };
+  });
+}
+
+function persistCalloutsForCurrentModel(list: CalloutItem[]): void {
+  const modelName = getState().model?.name;
+  if (!modelName) return;
+  const serialized = list.map((c) => ({
+    ...c,
+    partId: undefined,
+  }));
+  setState((st) => {
+    const next = { ...st.savedCallouts };
+    if (serialized.length > 0) {
+      next[modelName] = serialized;
+      const keys = Object.keys(next);
+      if (keys.length > 24) {
+        for (const k of keys.slice(0, keys.length - 24)) delete next[k];
+      }
+    } else {
+      delete next[modelName];
+    }
+    return { savedCallouts: next };
+  });
+}
+
+function withTransformHistory(fn: () => void): void {
+  if (!viewer) return;
+  flushPendingMaterialEdit();
+  const before = viewer.getManualOffsetsByPath();
+  fn();
+  const after = viewer.getManualOffsetsByPath();
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    pushHistory({ kind: 'transform', before, after });
+    persistManualOffsetsForCurrentModel(after);
+  }
+}
+
+function withCalloutsHistory<T>(fn: () => T): T | undefined {
+  if (!viewer) return undefined;
+  flushPendingMaterialEdit();
+  const before = viewer.getCallouts(false);
+  const res = fn();
+  const after = viewer.getCallouts(false);
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    pushHistory({ kind: 'callouts', before, after });
+    persistCalloutsForCurrentModel(after);
+  }
+  return res;
+}
+
 export function undo(): void {
   if (getState().cadEditMode) return cadUndo();
   flushPendingMaterialEdit();
   if (!viewer || !undoStack.length) return;
   const entry = undoStack.pop()!;
   redoStack.push(entry);
-  if (entry.kind === 'visibility') viewer.applyVisibilitySnapshot(entry.before);
-  else viewer.applyMaterialSnapshot(entry.before);
+  if (entry.kind === 'visibility') {
+    viewer.applyVisibilitySnapshot(entry.before);
+  } else if (entry.kind === 'material') {
+    viewer.applyMaterialSnapshot(entry.before);
+  } else if (entry.kind === 'transform') {
+    viewer.applyManualOffsetsByPath(entry.before);
+    persistManualOffsetsForCurrentModel(entry.before);
+  } else if (entry.kind === 'callouts') {
+    viewer.setCallouts(entry.before);
+    persistCalloutsForCurrentModel(entry.before);
+  }
   syncHistoryFlags();
 }
 
@@ -140,8 +228,17 @@ export function redo(): void {
   if (!viewer || !redoStack.length) return;
   const entry = redoStack.pop()!;
   undoStack.push(entry);
-  if (entry.kind === 'visibility') viewer.applyVisibilitySnapshot(entry.after);
-  else viewer.applyMaterialSnapshot(entry.after);
+  if (entry.kind === 'visibility') {
+    viewer.applyVisibilitySnapshot(entry.after);
+  } else if (entry.kind === 'material') {
+    viewer.applyMaterialSnapshot(entry.after);
+  } else if (entry.kind === 'transform') {
+    viewer.applyManualOffsetsByPath(entry.after);
+    persistManualOffsetsForCurrentModel(entry.after);
+  } else if (entry.kind === 'callouts') {
+    viewer.setCallouts(entry.after);
+    persistCalloutsForCurrentModel(entry.after);
+  }
   syncHistoryFlags();
 }
 
@@ -185,6 +282,8 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
   v.setAssemblyLoop(s.assemblySettings.loop);
   v.setDimensionStyle(s.dimensionStyle);
   v.setDimensionAuto(s.dimensionAuto);
+  v.setCalloutStyle(s.calloutStyle);
+  v.setCalloutsVisible(s.calloutsVisible);
   // 材质库贴图：按引用从（引用的）文件夹或压缩包里读
   v.setTextureResolver((ref) => readLibraryTexture(ref, (lib, path) => getPlatform().libraries.read(lib, path)));
 
@@ -193,6 +292,15 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     const unit = st.model?.unit ?? 'unknown';
     v.setMeasureFormatter(measureFormatter(unit, st.lang));
     v.setDimensionFormatter(dimensionFormatter(unit, st.lang, getT()));
+    v.setGizmoDeltaFormatter((delta: [number, number, number], handle: GizmoHandle) => {
+      if (handle === 'x' || handle === 'y' || handle === 'z') {
+        const val = handle === 'x' ? delta[0] : handle === 'y' ? delta[1] : delta[2];
+        const sign = val >= 0 ? '+' : '';
+        return `${handle.toUpperCase()} ${sign}${formatLength(val, unit, st.lang)}`;
+      }
+      const dist = Math.hypot(delta[0], delta[1], delta[2]);
+      return `Δ ${formatLength(dist, unit, st.lang)}`;
+    });
   };
 
   const offs = [
@@ -209,10 +317,31 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
       v.setDimensionAuto(freshAuto);
       v.setDimensionTool(null);
       v.setDimensionsVisible(keepDimVisible);
+      v.setCalloutTool(null);
+      v.setActiveSceneViewId(null);
+      const restoredCallouts = info && !info.flat ? (getState().savedCallouts[info.name] ?? []) : [];
+      const restoredOffsets = info && !info.flat ? (getState().savedManualOffsets[info.name] ?? {}) : {};
+      const hasRestoredManual = Object.keys(restoredOffsets).length > 0;
+      if (info && !info.flat) {
+        if (hasRestoredManual) {
+          v.setExplodeMode('manual');
+          v.applyManualOffsetsByPath(restoredOffsets);
+        } else if (getState().explodeMode === 'manual') {
+          v.setExplodeMode('manual');
+        }
+        if (restoredCallouts.length > 0) {
+          v.setCallouts(restoredCallouts);
+        }
+      }
+      v.setManualExplodeActive(!!info && !info.flat && getState().panels.explode && (hasRestoredManual || getState().explodeMode === 'manual'));
       setState((st) => ({
         model: info,
         stats: v.getStats(),
         selection: v.getSelection(),
+        selections: v.getSelections(),
+        explodeMode: hasRestoredManual ? 'manual' : st.explodeMode,
+        manualExplode: info ? v.getManualExplodeState() : { ...IDLE_MANUAL_EXPLODE },
+        activeBookmarkId: null,
         partsReport: null,
         partsAnalyzing: null,
         clip: { ...DEFAULT_CLIP },
@@ -225,6 +354,11 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
         dimensionPending: 0,
         dimensionSelected: null,
         dimensions: v.getDimensions(),
+        calloutTool: null,
+        calloutPending: false,
+        calloutSelected: null,
+        calloutEditingId: null,
+        callouts: v.getCallouts(false),
         exportStudioOpen: info ? st.exportStudioOpen : false,
         export3dOpen: info ? st.export3dOpen : false,
         exportPdfMode: info ? st.exportPdfMode : null,
@@ -249,13 +383,29 @@ export function mountViewer(container: HTMLElement, cubeHost?: HTMLElement): () 
     }),
     v.events.on('tree', () => setState((st) => ({ tree: v.getTree(), treeVersion: st.treeVersion + 1 }))),
     v.events.on('selection', (id) => setState({ selection: id })),
+    v.events.on('selections', (ids) => setState({ selections: ids })),
     v.events.on('explode', (f) => setState({ explode: f })),
+    v.events.on('manualExplode', (manualExplode) => setState({ manualExplode })),
+    v.events.on('manualTransformCommit', ({ before, after }) => {
+      pushHistory({ kind: 'transform', before, after });
+      persistManualOffsetsForCurrentModel(after);
+    }),
     v.events.on('measure', (list) => setState({ measurements: list })),
     v.events.on('measurePending', (n) => setState({ measurePending: n })),
     v.events.on('dimensions', (list) => setState({ dimensions: list })),
     v.events.on('dimensionPending', (n) => setState({ dimensionPending: n })),
     v.events.on('dimensionSelected', (id) => setState({ dimensionSelected: id })),
     v.events.on('dimensionAuto', (auto) => setState({ dimensionAuto: auto })),
+    v.events.on('callouts', (list) => {
+      setState({ callouts: list });
+      persistCalloutsForCurrentModel(list);
+    }),
+    v.events.on('calloutSelected', (id) => setState({ calloutSelected: id })),
+    v.events.on('calloutPending', (p) => setState({ calloutPending: p })),
+    v.events.on('calloutEditRequest', (id) => {
+      setPanel('dimension', true);
+      setState({ annotationSubTab: 'callout', calloutSelected: id, calloutEditingId: id });
+    }),
     v.events.on('material', () => setState((st) => ({ materialVersion: st.materialVersion + 1 }))),
     v.events.on('renderSamples', (n) => setState({ renderSamples: n })),
     v.events.on('renderMode', (m) => setState({ renderMode: m })),
@@ -506,13 +656,87 @@ export function setUpAxis(axis: 'Y' | 'Z'): void {
 }
 
 export function setExplode(factor: number, animate = false): void {
+  if (getState().explodeMode === 'manual') {
+    viewer?.setExplodeMode('hierarchical');
+    setState({ explodeMode: 'hierarchical' });
+  }
   viewer?.setExplode(factor, animate);
   if (!animate) setState({ explode: factor });
 }
 
 export function setExplodeMode(mode: ExplodeMode): void {
   viewer?.setExplodeMode(mode);
+  viewer?.setManualExplodeActive(getState().panels.explode && mode === 'manual');
   setState({ explodeMode: mode });
+}
+
+export function setManualExplodeTool(tool: ManualExplodeTool): void {
+  viewer?.setManualExplodeTool(tool);
+}
+
+export function setManualExplodeTrails(enabled: boolean): void {
+  viewer?.setManualExplodeTrails(enabled);
+}
+
+export function bakeAutoExplodeToManual(): void {
+  if (!viewer) return;
+  withTransformHistory(() => {
+    viewer?.bakeAutoExplodeToManual();
+    viewer?.setManualExplodeActive(getState().panels.explode);
+  });
+  setState({ explodeMode: 'manual', explode: 0 });
+}
+
+/** 按当前显示单位（如 mm / in）直接输入选中零件的绝对手动位移 */
+export function setSelectedManualOffsetDisplay(displayVec: [number, number, number]): void {
+  if (!viewer) return;
+  const unit = getState().model?.unit ?? 'unknown';
+  const invScale = 1 / (scaleOf(unit) || 1);
+  withTransformHistory(() => {
+    viewer?.setSelectedManualOffset([
+      displayVec[0] * invScale,
+      displayVec[1] * invScale,
+      displayVec[2] * invScale,
+    ]);
+  });
+}
+
+/** 按当前显示单位沿指定坐标轴步进微调选中零件位移 */
+export function nudgeSelectedManualOffsetDisplay(axis: 'x' | 'y' | 'z', deltaDisplay: number): void {
+  if (!viewer || !Number.isFinite(deltaDisplay) || Math.abs(deltaDisplay) < 1e-9) return;
+  const unit = getState().model?.unit ?? 'unknown';
+  const d = deltaDisplay / (scaleOf(unit) || 1);
+  withTransformHistory(() => {
+    viewer?.nudgeSelectedManualOffset([axis === 'x' ? d : 0, axis === 'y' ? d : 0, axis === 'z' ? d : 0]);
+  });
+}
+
+export function resetSelectedManualOffsets(): void {
+  withTransformHistory(() => viewer?.resetSelectedManualOffsets());
+}
+
+export function resetAllManualOffsets(): void {
+  withTransformHistory(() => viewer?.resetAllManualOffsets());
+}
+
+/** 一键选中与当前已选零件同规格（同一 PartGroup）的全部零件 */
+export async function selectSameGroupParts(): Promise<void> {
+  const st = getState();
+  if (!viewer || !st.model || st.model.flat || !st.selections.length) return;
+  const report = st.partsReport ?? (await ensurePartsReportForPdf());
+  if (!report) return;
+  const selSet = new Set<number>();
+  for (const id of st.selections) selSet.add(id);
+  // 也展开选中的父组件
+  const matchedGroupIndices = new Set<number>();
+  for (const g of report.groups) {
+    if (g.ids.some((pid) => selSet.has(pid))) matchedGroupIndices.add(g.index);
+  }
+  const out = new Set<number>(st.selections);
+  for (const gi of matchedGroupIndices) {
+    for (const pid of report.groups[gi].ids) out.add(pid);
+  }
+  viewer.setSelections([...out]);
 }
 
 function isNarrow(): boolean {
@@ -566,13 +790,16 @@ export function setPanel(panel: 'tree' | 'info' | 'explode' | 'measure' | 'dimen
   if (open && isNarrow() && panel === 'tree') panels.info = false;
   if (open && isNarrow() && panel === 'info') panels.tree = false;
   setState({ panels });
+  viewer?.setManualExplodeActive(panels.explode && getState().explodeMode === 'manual');
   if (open && panel === 'clip' && !getState().clip.enabled) setClip({ enabled: true });
   if (open && panel === 'dimension') {
-    // 首次打开尺寸标注面板时自动开启显示（默认已带长/宽/高）
-    if (!getState().dimensionsVisible) setDimensionsVisible(true);
-  } else if (!panels.dimension && getState().dimensionTool) {
-    // 收起尺寸标注面板时退出手动点选模式，但保留画布上的尺寸线方便导出/截图
-    setDimensionTool(null);
+    // 首次打开尺寸标注面板时（仅尺寸子标签）自动开启显示（默认已带长/宽/高）
+    if (getState().annotationSubTab === 'dimension' && !getState().dimensionsVisible) setDimensionsVisible(true);
+  } else if (!panels.dimension) {
+    // 收起标注面板时退出手动取点模式，但保留画布上的尺寸线与引线标注方便导出/截图
+    if (getState().dimensionTool) setDimensionTool(null);
+    if (getState().calloutTool) setCalloutTool(null);
+    setState({ calloutEditingId: null });
   }
   viewer?.setMeasureTool(panels.measure ? getState().measureTool : null);
 }
@@ -799,7 +1026,173 @@ export function confirmDimensionPlacement(): boolean {
   return viewer?.confirmDimensionPlacement() ?? false;
 }
 
-/** Esc：先关闭文字搜索或取消正在进行的测量/尺寸标注，没有的话取消选中 */
+// ───────────────────────── 三维引线标注与一键零件编号 ─────────────────────────
+
+export function setAnnotationSubTab(tab: 'dimension' | 'callout'): void {
+  if (tab === 'callout') {
+    if (getState().dimensionTool) setDimensionTool(null);
+    if (!getState().calloutsVisible) setCalloutsVisible(true);
+  } else {
+    if (getState().calloutTool) setCalloutTool(null);
+    if (!getState().dimensionsVisible) setDimensionsVisible(true);
+  }
+  setState({ annotationSubTab: tab });
+}
+
+/** 从爆炸面板或快捷入口一键跳到「引线与零件细节」标注面板 */
+export function openCalloutPanel(startTool?: 'point' | 'note'): void {
+  setState({ annotationSubTab: 'callout' });
+  setPanel('dimension', true);
+  if (!getState().calloutsVisible) setCalloutsVisible(true);
+  if (startTool) setCalloutTool(startTool);
+}
+
+export function setCalloutsVisible(visible: boolean): void {
+  viewer?.setCalloutsVisible(visible);
+  if (!visible && getState().calloutTool) {
+    viewer?.setCalloutTool(null);
+    setState({ calloutsVisible: false, calloutTool: null, calloutPending: false });
+  } else {
+    setState({ calloutsVisible: visible });
+  }
+}
+
+export function setCalloutStyle(patch: Partial<CalloutStyleConfig>): void {
+  const next = { ...getState().calloutStyle, ...patch };
+  setState({ calloutStyle: next });
+  viewer?.setCalloutStyle(patch);
+}
+
+export function setCalloutTool(tool: 'point' | 'note' | null): void {
+  const next = getState().calloutTool === tool ? null : tool;
+  if (next) {
+    if (getState().dimensionTool) setDimensionTool(null);
+    if (!getState().calloutsVisible) {
+      viewer?.setCalloutsVisible(true);
+      setState({ calloutsVisible: true });
+    }
+  }
+  viewer?.setCalloutTool(next);
+  setState({ calloutTool: next, calloutPending: false });
+}
+
+export function updateCallout(id: string, patch: Partial<Omit<CalloutItem, 'id'>>): void {
+  withCalloutsHistory(() => viewer?.updateCallout(id, patch));
+}
+
+export function removeCallout(id: string): void {
+  withCalloutsHistory(() => viewer?.removeCallout(id));
+  if (getState().calloutEditingId === id) setState({ calloutEditingId: null });
+}
+
+export function clearActiveViewCallouts(): void {
+  withCalloutsHistory(() => viewer?.clearActiveViewCallouts());
+  setState({ calloutEditingId: null });
+}
+
+export function selectCallout(id: string | null): void {
+  viewer?.selectCallout(id);
+}
+
+export function setCalloutEditingId(id: string | null): void {
+  setState({ calloutEditingId: id });
+  if (id) viewer?.selectCallout(id);
+}
+
+export function confirmCalloutPlacement(): boolean {
+  const t = getT();
+  const before = viewer?.getCallouts(false) ?? [];
+  const ok = viewer?.confirmCalloutPlacement(t('tree.unnamedPart')) ?? false;
+  if (ok && viewer) {
+    const after = viewer.getCallouts(false);
+    pushHistory({ kind: 'callouts', before, after });
+    persistCalloutsForCurrentModel(after);
+  }
+  return ok;
+}
+
+export function alignCalloutsToColumns(): void {
+  const count = withCalloutsHistory(() => viewer?.alignCalloutsToColumns() ?? 0) ?? 0;
+  if (count > 0) toast('success', 'callout.alignedDone', { count });
+}
+
+export async function generateAutoPartCodes(options: {
+  source?: 'layer' | 'name' | 'code';
+  scope: 'all' | 'selected';
+  dedupe: 'each' | 'group';
+  showLeader: boolean;
+  includeName?: boolean;
+  useInstanceCode?: boolean;
+}): Promise<void> {
+  if (!viewer || !getState().model || getState().model?.flat) return;
+  const source = options.source ?? 'layer';
+  if (source === 'code' && !getState().partsReport) {
+    await ensurePartsReportForPdf();
+  }
+  const t = getT();
+  const report = getState().partsReport;
+  const before = viewer.getCallouts(false);
+  const count = await viewer.generatePartCodeCallouts({
+    ...options,
+    source,
+    color: getState().calloutStyle.color !== 'auto' ? getState().calloutStyle.color : undefined,
+    resolveGroupName: (gi) => (report?.groups[gi] ? groupLabel(report.groups[gi], t) : ''),
+  });
+  if (count > 0) {
+    const after = viewer.getCallouts(false);
+    pushHistory({ kind: 'callouts', before, after });
+    persistCalloutsForCurrentModel(after);
+    toast('success', 'callout.autoCodeDone', { count });
+  } else {
+    toast('info', 'callout.autoCodeEmpty');
+  }
+}
+
+/** 读取某条引线所绑定零件的默认图层名、物件名称、尺寸、材质、同规格数量与可选 BOM 编号，供编辑面板一键点击填入 */
+export function getCalloutPartTokens(item: CalloutItem): {
+  layer?: string;
+  name?: string;
+  code?: string;
+  size?: string;
+  material?: string;
+  qty?: number;
+} | null {
+  if (!viewer || !getState().model) return null;
+  const st = getState();
+  const t = getT();
+  let pid = item.partId;
+  if (pid === undefined && item.partPath) {
+    pid = viewer.findObjectByPath(item.partPath) ?? undefined;
+  }
+  if (pid === undefined) return null;
+  const hints = viewer.getPartLabelHints(pid);
+  const info = viewer.getObjectInfo(pid);
+  const report = st.partsReport;
+  if (report) {
+    const pEntry = report.parts.find((p) => p.id === pid);
+    if (pEntry) {
+      const grp = report.groups[pEntry.group];
+      const resolvedName = hints?.objectName || pEntry.name || (grp ? groupLabel(grp, t) : info?.name);
+      return {
+        layer: hints?.layer,
+        name: resolvedName && resolvedName !== hints?.layer ? resolvedName : undefined,
+        code: grp?.code ?? pEntry.code,
+        size: grp ? formatSize(grp.size, st.model!.unit, st.lang) : info ? formatSize(info.size, st.model!.unit, st.lang) : undefined,
+        material: grp?.materials.length ? grp.materials.map((m) => materialName(m, t)).join(' / ') : info?.materials.join(' / '),
+        qty: grp?.ids.length,
+      };
+    }
+  }
+  if (!info && !hints) return null;
+  return {
+    layer: hints?.layer,
+    name: hints?.objectName && hints.objectName !== hints?.layer ? hints.objectName : info?.name && info.name !== hints?.layer ? info.name : undefined,
+    size: info ? formatSize(info.size, st.model!.unit, st.lang) : undefined,
+    material: info?.materials.length ? info.materials.map((m) => materialName(m, t)).join(' / ') : undefined,
+  };
+}
+
+/** Esc：先关闭文字搜索或取消正在进行的测量/尺寸标注/引线标注，没有的话取消选中 */
 export function escape(): void {
   if (getState().cadEditMode) return cadEscape();
   if (getState().exportPdfMode !== null) {
@@ -814,6 +1207,14 @@ export function escape(): void {
     setState({ drawingSearchOpen: false });
     return;
   }
+  if (getState().calloutEditingId) {
+    setState({ calloutEditingId: null });
+    return;
+  }
+  if (viewer?.cancelCallout()) {
+    setState({ calloutTool: viewer.getCalloutTool() });
+    return;
+  }
   if (viewer?.cancelDimension()) {
     setState({ dimensionTool: viewer.getDimensionTool() });
     return;
@@ -826,6 +1227,18 @@ export function escape(): void {
 
 export function select(id: number | null): void {
   viewer?.select(id);
+}
+
+export function setSelections(ids: number[]): void {
+  viewer?.setSelections(ids);
+}
+
+export function toggleSelect(id: number): void {
+  viewer?.toggleSelection(id);
+}
+
+export function selectAllVisibleParts(): void {
+  viewer?.selectAllVisibleParts();
 }
 
 export function focusObject(id: number): void {
@@ -889,17 +1302,21 @@ export function focusDrawingText(hit: DrawingTextHit): void {
 }
 
 export function hideSelected(): void {
-  const id = getState().selection;
-  if (id === null) return;
+  const ids = getState().selections;
+  if (!ids.length) return;
   withVisibilityHistory(() => {
-    viewer?.setVisible(id, false);
+    viewer?.setVisibleMany(ids, false);
     viewer?.select(null);
   });
 }
 
 export function isolateSelected(): void {
-  const id = getState().selection;
-  if (id !== null) isolate(id);
+  const ids = getState().selections;
+  if (!ids.length) return;
+  withVisibilityHistory(() => {
+    viewer?.isolateMany(ids);
+    focusObjects(ids);
+  });
 }
 
 // ───────────────────────── 截图 ─────────────────────────
@@ -1357,6 +1774,25 @@ export async function buildBomPdfPages(
   });
 }
 
+export { compileFullBleedJpegPage, compileImagePdfPage, compileLineArtPdfPage, type CompiledPdfPage };
+
+/** 保存多角度多页面混合（矢量线稿 + 高清渲染图 + BOM 零件清单）单文件 PDF 图册 */
+export async function saveCompiledBookletPdf(
+  pages: CompiledPdfPage[],
+  fileBase: string,
+  docTitle?: string,
+): Promise<void> {
+  try {
+    const title = docTitle?.trim() || fileBase;
+    const pdf = writeMultiPagePdf(pages, title);
+    const name = `${fileBase}.pdf`;
+    await getPlatform().saveFile(name, pdf);
+    toast('success', 'export.saved', { name });
+  } catch (err) {
+    toast('error', 'export.failed', { detail: errorDetail(err) });
+  }
+}
+
 /** 保存矢量线稿 PDF */
 export async function saveVectorLineArtPdf(art: LineArt, lineWidth: number, fileBase: string, options: LineArtPdfOptions): Promise<void> {
   try {
@@ -1433,11 +1869,9 @@ export function setPdfLayout(next: 'single' | 'quad'): void {
   setLayout(next);
 }
 
-/** PDF 预览里应用已保存的视角书签（无动画，立即生效） */
+/** PDF 预览里应用已保存的场景视图页 / 视角书签（完整恢复该页的手动爆炸、显隐、剖切与专属引线标注） */
 export function applyPdfBookmark(bookmark: CameraBookmark): void {
-  if (!viewer) return;
-  viewer.setCameraState(bookmark.camera, false);
-  viewer.settleCamera();
+  applySceneViewSnapshot(bookmark, false);
 }
 
 /** 主视口 CSS 尺寸（用来把纸面上的拖动距离换算成视口像素） */
@@ -1485,7 +1919,7 @@ export async function buildExportPageBlob(options: ExportPageOptions = {}): Prom
     options.onStage?.('geometry');
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const [glb, player] = await Promise.all([
-      v.exportGlb({ resetExplode: true, quality }),
+      v.exportGlb({ resetExplode: !v.hasManualOffsets(), quality }),
       fetch(PLAYER_URL, { cache: 'no-store' }).then((r) => {
         if (!r.ok) throw new Error(`player ${r.status}`);
         return r.text();
@@ -1516,8 +1950,8 @@ export async function buildExportPageBlob(options: ExportPageOptions = {}): Prom
       theme: st.resolvedTheme === 'dark' ? 'dark' : 'light',
       environment: st.renderSettings.environment === 'custom' ? 'neutral' : st.renderSettings.environment,
       environmentIntensity: st.renderSettings.environmentIntensity,
-      explodeMode: v.getExplodeMode(),
-      initialExplode: v.getExplode(),
+      explodeMode: v.getExplodeMode() === 'manual' ? 'hierarchical' : v.getExplodeMode(),
+      initialExplode: v.getExplodeMode() === 'manual' ? 0 : v.getExplode(),
       features: options.features,
       bookmarks,
       labels: {
@@ -1975,37 +2409,241 @@ export async function setRenderMode(mode: RenderMode): Promise<void> {
   }
 }
 
-// ───────────────────────── 视角书签 ─────────────────────────
+// ───────────────────────── 场景视图页 / 视角书签 & 工程文件导入导出 ─────────────────────────
 
-export function saveBookmark(name?: string): void {
+/** 捕获当前完整场景状态为视图页快照（含相机、单/四视图、显示风格、自动与手动爆炸位移、隐藏零件、剖切与标注开关） */
+export function captureCurrentSceneViewSnapshot(
+  name: string,
+  existingId?: string,
+  notes?: string,
+): CameraBookmark | null {
+  if (!viewer) return null;
+  const st = getState();
+  const id = existingId || Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  return {
+    id,
+    name,
+    notes,
+    camera: viewer.getCameraState(),
+    layout: st.layout,
+    quadViews: [...st.quadViews],
+    displayMode: st.displayMode,
+    explodeMode: viewer.getExplodeMode(),
+    explodeFactor: viewer.getExplode(),
+    manualOffsets: viewer.getManualOffsetsByPath(),
+    hiddenPaths: viewer.getHiddenObjectPaths(),
+    clip: viewer.getClip(),
+    dimensionsVisible: st.dimensionsVisible,
+    dimensionAuto: viewer.getDimensionAuto(),
+    calloutsVisible: st.calloutsVisible,
+    thumbnail: viewer.thumbnail(220),
+  };
+}
+
+/** 恢复一张场景视图页快照（animate = false 时立即同步到位，供多页 PDF 连续逐页渲染出图） */
+export function applySceneViewSnapshot(bookmark: CameraBookmark, animate = true): void {
+  if (!viewer) return;
+  if (bookmark.layout && bookmark.layout !== getState().layout) {
+    setLayout(bookmark.layout);
+  }
+  if (bookmark.quadViews && bookmark.quadViews.length === 3) {
+    setState({ quadViews: [...bookmark.quadViews] });
+    viewer.setAuxViewDirections(bookmark.quadViews);
+  }
+  if (bookmark.displayMode && bookmark.displayMode !== viewer.getDisplayMode()) {
+    setDisplayMode(bookmark.displayMode);
+  }
+  if (bookmark.hiddenPaths !== undefined) {
+    viewer.applyHiddenObjectPaths(bookmark.hiddenPaths);
+  }
+  if (bookmark.clip) {
+    setClip(bookmark.clip);
+  }
+  if (bookmark.explodeMode !== undefined) {
+    viewer.setExplodeMode(bookmark.explodeMode);
+    setState({ explodeMode: bookmark.explodeMode });
+    viewer.setManualExplodeActive(getState().panels.explode && bookmark.explodeMode === 'manual');
+  }
+  if (bookmark.manualOffsets !== undefined) {
+    viewer.applyManualOffsetsByPath(bookmark.manualOffsets);
+    persistManualOffsetsForCurrentModel(bookmark.manualOffsets);
+  }
+  if (bookmark.explodeFactor !== undefined) {
+    viewer.setExplode(bookmark.explodeFactor, false);
+    setState({ explode: bookmark.explodeFactor });
+  }
+  if (bookmark.dimensionAuto) {
+    setDimensionAuto(bookmark.dimensionAuto);
+  }
+  if (bookmark.dimensionsVisible !== undefined) {
+    setDimensionsVisible(bookmark.dimensionsVisible);
+  }
+  if (bookmark.calloutsVisible !== undefined) {
+    setCalloutsVisible(bookmark.calloutsVisible);
+  }
+  viewer.setActiveSceneViewId(bookmark.id);
+  setState({ activeBookmarkId: bookmark.id });
+  viewer.setCameraState(bookmark.camera, animate);
+  if (!animate) viewer.settleCamera();
+}
+
+export function saveBookmark(name?: string): CameraBookmark | null {
   const modelName = getState().model?.name;
-  if (!viewer || !modelName) return;
-  const camera = viewer.getCameraState();
+  if (!viewer || !modelName) return null;
   const list = getState().bookmarks[modelName] ?? [];
   const label = name?.trim() || getT()('bookmark.defaultName', { index: list.length + 1 });
-  const entry: CameraBookmark = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    name: label,
-    camera,
-  };
-  setState((s) => ({ bookmarks: { ...s.bookmarks, [modelName]: [...(s.bookmarks[modelName] ?? []), entry] } }));
+  const entry = captureCurrentSceneViewSnapshot(label);
+  if (!entry) return null;
+
+  // 若此前处于未命名全局工作态且已画了未归属的引线标注，自动归属到刚保存的这张视图页，防止切到下一页时串页混乱
+  if (getState().activeBookmarkId === null) {
+    const all = viewer.getCallouts(false);
+    let migrated = false;
+    const nextCallouts = all.map((c) => {
+      if (!c.viewId) {
+        migrated = true;
+        return { ...c, viewId: entry.id };
+      }
+      return c;
+    });
+    if (migrated) {
+      viewer.setCallouts(nextCallouts);
+      persistCalloutsForCurrentModel(nextCallouts);
+    }
+  }
+
+  viewer.setActiveSceneViewId(entry.id);
+  setState((s) => ({
+    activeBookmarkId: entry.id,
+    bookmarks: { ...s.bookmarks, [modelName]: [...(s.bookmarks[modelName] ?? []), entry] },
+  }));
   toast('success', 'bookmark.saved', { name: label });
+  return entry;
+}
+
+/** 用当前最新视角、拆解位移与显隐状态覆盖更新指定场景视图页 */
+export function updateBookmarkSnapshot(id: string): void {
+  const modelName = getState().model?.name;
+  if (!viewer || !modelName) return;
+  const list = getState().bookmarks[modelName] ?? [];
+  const existing = list.find((b) => b.id === id);
+  if (!existing) return;
+  const updated = captureCurrentSceneViewSnapshot(existing.name, existing.id, existing.notes);
+  if (!updated) return;
+  setState((s) => ({
+    activeBookmarkId: id,
+    bookmarks: {
+      ...s.bookmarks,
+      [modelName]: (s.bookmarks[modelName] ?? []).map((b) => (b.id === id ? updated : b)),
+    },
+  }));
+  viewer.setActiveSceneViewId(id);
+  toast('success', 'bookmark.updated', { name: existing.name });
+}
+
+export function renameBookmark(id: string, name: string, notes?: string): void {
+  const modelName = getState().model?.name;
+  if (!modelName) return;
+  setState((s) => ({
+    bookmarks: {
+      ...s.bookmarks,
+      [modelName]: (s.bookmarks[modelName] ?? []).map((b) =>
+        b.id === id ? { ...b, name: name.trim() || b.name, ...(notes !== undefined ? { notes } : {}) } : b,
+      ),
+    },
+  }));
 }
 
 export function applyBookmark(bookmark: CameraBookmark): void {
-  viewer?.setCameraState(bookmark.camera, true);
+  applySceneViewSnapshot(bookmark, true);
 }
 
 export function removeBookmark(id: string): void {
   const modelName = getState().model?.name;
   if (!modelName) return;
+  if (viewer && getState().activeBookmarkId === id) {
+    viewer.setActiveSceneViewId(null);
+  }
   setState((s) => {
     const next = (s.bookmarks[modelName] ?? []).filter((b) => b.id !== id);
     const bookmarks = { ...s.bookmarks };
     if (next.length) bookmarks[modelName] = next;
     else delete bookmarks[modelName];
-    return { bookmarks };
+    return {
+      bookmarks,
+      activeBookmarkId: s.activeBookmarkId === id ? null : s.activeBookmarkId,
+    };
   });
+}
+
+const WORKSPACE_FORMAT = 'shibalens-workspace';
+
+/** 导出当前模型的完整拆解位移、多角度场景视图页与引线标注配置为旁路 `.shibalens.json` 工程文件 */
+export async function exportWorkspaceProject(): Promise<void> {
+  const st = getState();
+  if (!viewer || !st.model) return;
+  const modelName = st.model.name;
+  const payload = {
+    format: WORKSPACE_FORMAT,
+    version: 1,
+    modelName,
+    exportedAt: new Date().toISOString(),
+    explodeMode: viewer.getExplodeMode(),
+    explodeFactor: viewer.getExplode(),
+    manualOffsets: viewer.getManualOffsetsByPath(),
+    hiddenPaths: viewer.getHiddenObjectPaths(),
+    bookmarks: st.bookmarks[modelName] ?? [],
+    callouts: viewer.getCallouts(false).map((c) => ({ ...c, partId: undefined })),
+    calloutStyle: st.calloutStyle,
+    dimensionAuto: viewer.getDimensionAuto(),
+  };
+  const fileName = `${exportName()}.shibalens.json`;
+  await saveJson(fileName, payload);
+  toast('success', 'export.saved', { name: fileName });
+}
+
+/** 导入 `.shibalens.json` 旁路工程文件，一键恢复手动爆炸、多角度场景视图页与全部引线标注 */
+export async function importWorkspaceProject(): Promise<void> {
+  const st = getState();
+  if (!viewer || !st.model) return;
+  const [file] = await getPlatform().pickFiles({ accept: ['.json'], multiple: false });
+  if (!file) return;
+  try {
+    if (file.size > 10_000_000) throw new Error('file too large');
+    const data = JSON.parse(await file.text()) as {
+      format?: string;
+      explodeMode?: ExplodeMode;
+      explodeFactor?: number;
+      manualOffsets?: Record<string, [number, number, number]>;
+      hiddenPaths?: string[];
+      bookmarks?: CameraBookmark[];
+      callouts?: CalloutItem[];
+      calloutStyle?: Partial<CalloutStyleConfig>;
+    };
+    if (data.format !== WORKSPACE_FORMAT) throw new Error('invalid workspace format');
+    const modelName = st.model.name;
+    if (data.calloutStyle) setCalloutStyle(data.calloutStyle);
+    if (Array.isArray(data.bookmarks)) {
+      setState((s) => ({ bookmarks: { ...s.bookmarks, [modelName]: data.bookmarks! } }));
+    }
+    if (Array.isArray(data.callouts)) {
+      viewer.setCallouts(data.callouts);
+      persistCalloutsForCurrentModel(data.callouts);
+    }
+    if (data.hiddenPaths) viewer.applyHiddenObjectPaths(data.hiddenPaths);
+    if (data.explodeMode) setExplodeMode(data.explodeMode);
+    if (data.manualOffsets) {
+      viewer.applyManualOffsetsByPath(data.manualOffsets);
+      persistManualOffsetsForCurrentModel(data.manualOffsets);
+    }
+    if (typeof data.explodeFactor === 'number') setExplode(data.explodeFactor, false);
+    if (Array.isArray(data.bookmarks) && data.bookmarks.length > 0) {
+      applySceneViewSnapshot(data.bookmarks[0], true);
+    }
+    toast('success', 'workspace.imported');
+  } catch {
+    toast('error', 'workspace.invalid');
+  }
 }
 
 let renderAbort: AbortController | null = null;

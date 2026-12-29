@@ -4,6 +4,7 @@ import { collectDroppedFiles } from '@shibalens/loaders';
 import { getPlatform } from '@shibalens/platform';
 import {
   applyMaterialAt,
+  confirmCalloutPlacement,
   confirmDimensionPlacement,
   copyToShibaCad,
   startUpdateSchedule,
@@ -16,13 +17,16 @@ import {
   previewMaterialTarget,
   redo,
   refreshRecent,
+  removeCallout,
   removeDimension,
   runViewCommand,
   mountViewer,
   openFiles,
   openUrl,
   pickAndOpen,
+  selectAllVisibleParts,
   setDisplayMode,
+  setManualExplodeTool,
   setView,
   showAll,
   syncSystemTheme,
@@ -98,6 +102,9 @@ function useShortcuts() {
       }
       if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault();
+        if (getState().model && !getState().model?.flat && getState().panels.explode && getState().explodeMode === 'manual') {
+          selectAllVisibleParts();
+        }
         return;
       }
       if (mod && e.key.toLowerCase() === 'o') {
@@ -137,7 +144,16 @@ function useShortcuts() {
       if (key === 'h') return hideSelected();
       if (key === 'i') return isolateSelected();
       if (key === 'u') return showAll();
-      if (key === 'enter' && confirmDimensionPlacement()) return e.preventDefault();
+      if (key === 'b' && !drawing && getState().panels.explode && getState().explodeMode === 'manual') {
+        setManualExplodeTool(getState().manualExplode.tool === 'box' ? 'select' : 'box');
+        return;
+      }
+      if (key === 'enter' && (confirmCalloutPlacement() || confirmDimensionPlacement())) return e.preventDefault();
+      if ((key === 'delete' || key === 'backspace') && getState().calloutSelected) {
+        e.preventDefault();
+        removeCallout(getState().calloutSelected!);
+        return;
+      }
       if ((key === 'delete' || key === 'backspace') && getState().dimensionSelected && !getState().dimensionSelected!.startsWith('auto-')) {
         e.preventDefault();
         removeDimension(getState().dimensionSelected!);

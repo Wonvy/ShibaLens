@@ -6,7 +6,7 @@
  * - 其他显示模式：高清图像嵌入（同样支持纸张尺寸与工程图框模板）
  */
 import { zlibSync } from 'fflate';
-import { DIM_FONT_FAMILY, terminatorGeometry, type LineArt } from '@shibalens/core';
+import { computeCalloutTextLayout, DIM_FONT_FAMILY, terminatorGeometry, type LineArt, type ProjectedCallout2D } from '@shibalens/core';
 import { DRAW_ORDER, effectiveLineWidth, INK, strokeStyle } from './lineStyle';
 import {
   buildPdfFrameLayout,
@@ -65,8 +65,19 @@ export interface LineArtPdfOptions {
   frameLabels?: PdfFrameLabels;
   pageText?: string;
   showDimensions?: boolean;
+  showCallouts?: boolean;
+  showTrails?: boolean;
   /** 可选零件标注（平铺模式下在每个零件下方叠加编号 / 名称 / 尺寸 / 数量） */
   partLabels?: PdfPartLabelItem[];
+}
+
+export interface CompiledPdfPage {
+  pw: number;
+  ph: number;
+  content: string;
+  images?: PdfImageResource[];
+  hasFont?: boolean;
+  hasCjkFont?: boolean;
 }
 
 /** 文档标题可能有中文：PDF 文本字符串用 UTF-16BE + BOM 的十六进制写法 */
@@ -405,13 +416,125 @@ function appendFrameToPdfOps(
   ops.push('Q');
 }
 
-function writePdf(
-  pw: number,
+/** 将三维引线标注与零件编号写入纯矢量 PDF 内容流（100% 矢量引线、圆角框与中英文矢量字体） */
+function appendCalloutsToPdfOps(
+  ops: string[],
+  callouts: ProjectedCallout2D[],
+  vx: number,
+  vy: number,
+  ox: number,
+  oy: number,
+  scale: number,
   ph: number,
-  content: string,
-  title: string,
-  options: { images?: PdfImageResource[]; hasFont?: boolean; hasCjkFont?: boolean } = {},
-): Blob {
+  usage: PdfFontUsage,
+): void {
+  const X = (x: number) => n2(ox + (x + vx) * scale);
+  const Y = (y: number) => n2(ph - (oy + (y + vy) * scale));
+  const Xn = (x: number) => ox + (x + vx) * scale;
+  const Yn = (y: number) => ph - (oy + (y + vy) * scale);
+
+  for (const cal of callouts) {
+    if (cal.pending) continue;
+    const strokeRgb = hexToRgb(cal.color);
+    ops.push('q 1 J 1 j [] 0 d');
+
+    for (const seg of cal.segments) {
+      ops.push(`${strokeRgb} RG ${n2(Math.max(0.3, cal.lineWidth * scale))} w`);
+      ops.push(`${X(seg.x1)} ${Y(seg.y1)} m ${X(seg.x2)} ${Y(seg.y2)} l S`);
+    }
+
+    if (cal.terminator) {
+      const t = cal.terminator;
+      if (t.kind === 'dot') {
+        const cx = Xn(t.x);
+        const cy = Yn(t.y);
+        const r = t.size * scale;
+        const k = r * 0.55228475;
+        ops.push(`${strokeRgb} rg`);
+        ops.push(
+          `${n2(cx + r)} ${n2(cy)} m ` +
+            `${n2(cx + r)} ${n2(cy + k)} ${n2(cx + k)} ${n2(cy + r)} ${n2(cx)} ${n2(cy + r)} c ` +
+            `${n2(cx - k)} ${n2(cy + r)} ${n2(cx - r)} ${n2(cy + k)} ${n2(cx - r)} ${n2(cy)} c ` +
+            `${n2(cx - r)} ${n2(cy - k)} ${n2(cx - k)} ${n2(cy - r)} ${n2(cx)} ${n2(cy - r)} c ` +
+            `${n2(cx + k)} ${n2(cy - r)} ${n2(cx + r)} ${n2(cy - k)} ${n2(cx + r)} ${n2(cy)} c f`,
+        );
+      } else {
+        const bx = t.x - t.dx * t.size;
+        const by = t.y - t.dy * t.size;
+        const nx = -t.dy;
+        const ny = t.dx;
+        const hw = t.size * 0.36;
+        ops.push(`${strokeRgb} rg`);
+        ops.push(
+          `${X(t.x)} ${Y(t.y)} m ${X(bx + nx * hw)} ${Y(by + ny * hw)} l ${X(bx - nx * hw)} ${Y(by - ny * hw)} l f`,
+        );
+      }
+    }
+
+    const layout = computeCalloutTextLayout(cal, 1);
+    if (layout.showBoxBg) {
+      const bw = cal.box.w * scale;
+      const bh = cal.box.h * scale;
+      const bx = Xn(cal.box.cx - cal.box.w * 0.5);
+      const byBottom = Yn(cal.box.cy + cal.box.h * 0.5);
+      const rad = cal.box.radius * scale;
+      ops.push('1 1 1 rg');
+      if (layout.showBoxBorder) {
+        const bCol = cal.borderColor.startsWith('#') ? hexToRgb(cal.borderColor) : mixWithWhite('#1a1f29', 0.32);
+        ops.push(`${bCol} RG ${n2(Math.max(0.35, 0.9 * scale))} w`);
+        ops.push(`${pdfRoundedRectPath(bx, byBottom, bw, bh, rad)} B`);
+      } else {
+        ops.push(`${pdfRoundedRectPath(bx, byBottom, bw, bh, rad)} f`);
+      }
+    }
+
+    if (layout.codePill) {
+      const cp = layout.codePill;
+      const pw2 = cp.w * scale;
+      const ph2 = cp.h * scale;
+      const px = Xn(cp.x);
+      const pyBottom = Yn(cp.y + cp.h);
+      ops.push(`${hexToRgb(cal.codeBg)} rg ${pdfRoundedRectPath(px, pyBottom, pw2, ph2, Math.min(4, cp.h * 0.35) * scale)} f`);
+      const fs = Math.max(4, cp.fontSize * scale);
+      const run = encodePdfVectorRun(cp.text, fs, true, usage);
+      const tx = Xn(cp.x + cp.w * 0.5) - run.width * 0.5;
+      const ty = Yn(cp.y + cp.h * 0.52) - fs * 0.34;
+      ops.push(`${hexToRgb(cal.codeFg)} rg BT ${run.font} ${n2(fs)} Tf ${n2(tx)} ${n2(ty)} Td ${run.hex} Tj ET`);
+    }
+
+    const textHex = cal.textColor.startsWith('#') ? cal.textColor : '#0f172a';
+    const subHex = cal.subTextColor.startsWith('#') ? cal.subTextColor : '#475569';
+    for (const t of layout.titles) {
+      const fs = Math.max(4, t.fontSize * scale);
+      const useCjk = !encodeWinAnsiHex(t.text);
+      const run = encodePdfVectorRun(t.text, fs, true, usage, useCjk);
+      const tx = t.align === 'center' ? Xn(t.x) - run.width * 0.5 : Xn(t.x);
+      const ty = Yn(t.y) - fs * 0.34;
+      ops.push(`${hexToRgb(textHex)} rg BT ${run.font} ${n2(fs)} Tf ${n2(tx)} ${n2(ty)} Td ${run.hex} Tj ET`);
+    }
+
+    for (const d of layout.details) {
+      const fs = Math.max(3.8, d.fontSize * scale);
+      const useCjk = !encodeWinAnsiHex(d.text);
+      const run = encodePdfVectorRun(d.text, fs, false, usage, useCjk);
+      const tx = Xn(d.x);
+      const ty = Yn(d.y) - fs * 0.34;
+      ops.push(`${hexToRgb(subHex)} rg BT ${run.font} ${n2(fs)} Tf ${n2(tx)} ${n2(ty)} Td ${run.hex} Tj ET`);
+    }
+
+    ops.push('Q');
+  }
+}
+
+/**
+ * 零依赖多页混合 PDF 编译器：
+ * 支持在同一份 PDF 文件中任意混排「纯矢量线稿页 + 矢量中文字体」、「高清渲染图像页 + 矢量图框」与「BOM 零件清单页」，
+ * 所有页面共享同一组英文字体与 Adobe-GB1 CJK 字体字典，体积极小且 100% 无损矢量。
+ */
+export function writeMultiPagePdf(pages: CompiledPdfPage[], title: string): Blob {
+  if (!pages.length) {
+    return writeMultiPagePdf([{ pw: A4.long, ph: A4.short, content: '' }], title);
+  }
   const chunks: Uint8Array[] = [];
   let offset = 0;
   const offsets: number[] = [];
@@ -429,15 +552,23 @@ function writePdf(
 
   push('%PDF-1.4\n');
   push(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
-  const stream = zlibSync(enc.encode(content));
 
-  let nextObj = 6;
-  const fontBoldObj = options.hasFont ? nextObj++ : null;
-  const fontRegObj = options.hasFont ? nextObj++ : null;
-  const cjkBoldObjs = options.hasCjkFont ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
-  const cjkRegObjs = options.hasCjkFont ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
-  const images = options.images ?? [];
-  const imageObjs = images.map((im) => ({ im, num: nextObj++ }));
+  const anyFont = pages.some((p) => p.hasFont);
+  const anyCjk = pages.some((p) => p.hasCjkFont);
+
+  // 预分配全部对象编号：1 Catalog, 2 Pages, 3 Info, 随后是共享字体对象，最后是每一页的 Page / Contents / Images
+  let nextObj = 4;
+  const fontBoldObj = anyFont ? nextObj++ : null;
+  const fontRegObj = anyFont ? nextObj++ : null;
+  const cjkBoldObjs = anyCjk ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
+  const cjkRegObjs = anyCjk ? { type0: nextObj++, cid: nextObj++, desc: nextObj++ } : null;
+
+  const pageAlloc = pages.map((p) => {
+    const pageNum = nextObj++;
+    const contentNum = nextObj++;
+    const imgs = (p.images ?? []).map((im) => ({ im, num: nextObj++ }));
+    return { p, pageNum, contentNum, imgs, stream: zlibSync(enc.encode(p.content)) };
+  });
 
   const fontEntries: string[] = [];
   if (fontBoldObj !== null && fontRegObj !== null) {
@@ -447,16 +578,10 @@ function writePdf(
     fontEntries.push(`/FC0 ${cjkBoldObjs.type0} 0 R /FC1 ${cjkRegObjs.type0} 0 R`);
   }
 
-  const resParts: string[] = [];
-  if (fontEntries.length) resParts.push(`/Font << ${fontEntries.join(' ')} >>`);
-  if (imageObjs.length) resParts.push(`/XObject << ${imageObjs.map((x) => `/${x.im.name} ${x.num} 0 R`).join(' ')} >>`);
-  const resources = resParts.length ? `<< ${resParts.join(' ')} >>` : '<< >>';
-
   obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
-  obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
-  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n2(pw)} ${n2(ph)}] /Resources ${resources} /Contents 4 0 R >>`);
-  obj(4, `<< /Length ${stream.length} /Filter /FlateDecode >>\nstream\n`, stream, '\nendstream');
-  obj(5, `<< /Title ${pdfText(title)} /Producer (ShibaLens) /Creator (ShibaLens) >>`);
+  obj(2, `<< /Type /Pages /Kids [${pageAlloc.map((a) => `${a.pageNum} 0 R`).join(' ')}] /Count ${pageAlloc.length} >>`);
+  obj(3, `<< /Title ${pdfText(title)} /Producer (ShibaLens) /Creator (ShibaLens) >>`);
+
   if (fontBoldObj !== null && fontRegObj !== null) {
     obj(fontBoldObj, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
     obj(fontRegObj, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
@@ -480,21 +605,60 @@ function writePdf(
     writeCjkFont(cjkBoldObjs, names.bold, CJK_ASCII_WIDTHS_BOLD, 120);
     writeCjkFont(cjkRegObjs, names.regular, CJK_ASCII_WIDTHS_REG, 80);
   }
-  for (const { im, num: id } of imageObjs) {
+
+  for (const a of pageAlloc) {
+    const resParts: string[] = [];
+    if ((a.p.hasFont || a.p.hasCjkFont) && fontEntries.length) {
+      resParts.push(`/Font << ${fontEntries.join(' ')} >>`);
+    }
+    if (a.imgs.length) {
+      resParts.push(`/XObject << ${a.imgs.map((x) => `/${x.im.name} ${x.num} 0 R`).join(' ')} >>`);
+    }
+    const resources = resParts.length ? `<< ${resParts.join(' ')} >>` : '<< >>';
+
     obj(
-      id,
-      `<< /Type /XObject /Subtype /Image /Width ${im.width} /Height ${im.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.data.length} >>\nstream\n`,
-      im.data,
-      '\nendstream',
+      a.pageNum,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n2(a.p.pw)} ${n2(a.p.ph)}] /Resources ${resources} /Contents ${a.contentNum} 0 R >>`,
     );
+    obj(a.contentNum, `<< /Length ${a.stream.length} /Filter /FlateDecode >>\nstream\n`, a.stream, '\nendstream');
+    for (const { im, num: id } of a.imgs) {
+      obj(
+        id,
+        `<< /Type /XObject /Subtype /Image /Width ${im.width} /Height ${im.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.data.length} >>\nstream\n`,
+        im.data,
+        '\nendstream',
+      );
+    }
   }
 
   const count = nextObj;
   const xref = offset;
   push(`xref\n0 ${count}\n0000000000 65535 f \n`);
   for (let i = 1; i < count; i++) push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
-  push(`trailer\n<< /Size ${count} /Root 1 0 R /Info 5 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  push(`trailer\n<< /Size ${count} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
   return new Blob(chunks as BlobPart[], { type: 'application/pdf' });
+}
+
+export function writePdf(
+  pw: number,
+  ph: number,
+  content: string,
+  title: string,
+  options: { images?: PdfImageResource[]; hasFont?: boolean; hasCjkFont?: boolean } = {},
+): Blob {
+  return writeMultiPagePdf(
+    [
+      {
+        pw,
+        ph,
+        content,
+        images: options.images,
+        hasFont: options.hasFont,
+        hasCjkFont: options.hasCjkFont,
+      },
+    ],
+    title,
+  );
 }
 
 function resolveLineArtPlacement(art: LineArt, options?: LineArtPdfOptions) {
@@ -527,14 +691,16 @@ function resolveLineArtPlacement(art: LineArt, options?: LineArtPdfOptions) {
   return { pw: resolved.pw, ph: resolved.ph, scale, ox, oy, frameLayout };
 }
 
-/** 矢量线稿 PDF（支持自定义纸张、统一/分层线宽、线条颜色、工程图框模板与专业尺寸标注） */
-export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, options?: LineArtPdfOptions): Blob {
+/** 编译单页矢量线稿为可混排 PDF 页面描述符 */
+export function compileLineArtPdfPage(art: LineArt, lineWidth: number, options?: LineArtPdfOptions): CompiledPdfPage {
   const lw = effectiveLineWidth(lineWidth, art.views.length);
   const { pw, ph, scale, ox, oy, frameLayout } = resolveLineArtPlacement(art, options);
   const X = (x: number) => n2(ox + x * scale);
   const Y = (y: number) => n2(ph - (oy + y * scale));
   const lineCfg = options?.line;
   const showDims = options?.showDimensions ?? lineCfg?.showDimensions ?? true;
+  const showCallouts = options?.showCallouts ?? true;
+  const showTrails = options?.showTrails ?? true;
 
   const ops: string[] = [];
   const images: PdfImageResource[] = [];
@@ -556,7 +722,6 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, opt
           const s = strokeStyle(p.kind, lw);
           return { widthPt: Math.max(0.08, s.width * scale), opacity: s.opacity };
         })();
-    // 图纸原生彩色线优先保留自身色；三维线稿使用用户选定线条颜色
     const color = p.kind === 'line' && p.color ? p.color : (lineCfg?.color ?? p.color ?? INK);
     const rgb = stroke.opacity < 1 ? mixWithWhite(color, stroke.opacity) : hexToRgb(color);
     const state = `${rgb} RG ${n2(Math.max(0.08, stroke.widthPt))} w`;
@@ -573,7 +738,20 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, opt
     ops.push(closed ? `${d} s` : `${d} S`);
   }
 
-  // 叠加专业尺寸标注（矢量尺寸线 + 箭头 + 矢量/高清文字）
+  // 手动爆炸虚线装配引导轨迹
+  if (showTrails) {
+    const trailRgb = mixWithWhite('#64748b', 0.72);
+    for (const v of art.views) {
+      if (!v.trails?.length) continue;
+      ops.push(`q ${trailRgb} RG ${n2(Math.max(0.35, 0.75 * scale))} w [${n2(4.5 * scale)} ${n2(3.2 * scale)}] 0 d`);
+      for (const [x1, y1, x2, y2] of v.trails) {
+        ops.push(`${X(x1 + v.x)} ${Y(y1 + v.y)} m ${X(x2 + v.x)} ${Y(y2 + v.y)} l S`);
+      }
+      ops.push('[] 0 d Q');
+    }
+  }
+
+  // 叠加专业尺寸标注（矢量尺寸线 + 箭头 + 矢量中英文文字）
   if (showDims) {
     for (const v of art.views) {
       if (!v.dimensions?.length) continue;
@@ -649,11 +827,31 @@ export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, opt
     }
   }
 
+  // 叠加三维引线图文标注与一键零件编号
+  if (showCallouts) {
+    for (const v of art.views) {
+      if (!v.callouts?.length) continue;
+      appendCalloutsToPdfOps(ops, v.callouts, v.x, v.y, ox, oy, scale, ph, fontUsage);
+    }
+  }
+
   if (options?.partLabels?.length) {
     appendPartLabelsToPdfOps(ops, options.partLabels, ox, oy, art.width * scale, art.height * scale, ph, frameLayout.contentRect, fontUsage);
   }
 
-  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont: fontUsage.latin, hasCjkFont: fontUsage.cjk });
+  return {
+    pw,
+    ph,
+    content: ops.join('\n'),
+    images,
+    hasFont: fontUsage.latin,
+    hasCjkFont: fontUsage.cjk,
+  };
+}
+
+/** 矢量线稿 PDF（支持自定义纸张、统一/分层线宽、线条颜色、工程图框模板、尺寸标注与三维引线标注） */
+export function lineArtToPdf(art: LineArt, lineWidth: number, title: string, options?: LineArtPdfOptions): Blob {
+  return writeMultiPagePdf([compileLineArtPdfPage(art, lineWidth, options)], title);
 }
 
 /** 生成与 lineArtToPdf 1:1 完全一致的页面级矢量 SVG（用于 PDF 导出前实时缩放预览） */
@@ -764,7 +962,85 @@ export function lineArtToPreviewSvg(art: LineArt, lineWidth: number, options?: L
   }
 
   const frameSvg = renderPdfFrameSvg(frameLayout);
+  const showCallouts = options?.showCallouts ?? true;
+  const showTrails = options?.showTrails ?? true;
+
+  const trailItems: string[] = [];
+  if (showTrails) {
+    for (const v of art.views) {
+      if (!v.trails?.length) continue;
+      for (const [x1, y1, x2, y2] of v.trails) {
+        trailItems.push(
+          `    <line x1="${X(x1 + v.x)}" y1="${Y(y1 + v.y)}" x2="${X(x2 + v.x)}" y2="${Y(y2 + v.y)}" stroke="#64748b" stroke-opacity="0.72" stroke-width="${n2(Math.max(0.35, 0.75 * scale))}" stroke-dasharray="${n2(4.5 * scale)} ${n2(3.2 * scale)}" stroke-linecap="round"/>`,
+        );
+      }
+    }
+  }
+
+  const calloutItems: string[] = [];
+  if (showCallouts) {
+    for (const v of art.views) {
+      if (!v.callouts?.length) continue;
+      for (const cal of v.callouts) {
+        if (cal.pending) continue;
+        const parts: string[] = [`    <g data-callout-id="${escXml(cal.id)}">`];
+        for (const seg of cal.segments) {
+          parts.push(
+            `      <line x1="${X(seg.x1 + v.x)}" y1="${Y(seg.y1 + v.y)}" x2="${X(seg.x2 + v.x)}" y2="${Y(seg.y2 + v.y)}" stroke="${cal.color}" stroke-width="${n2(Math.max(0.3, cal.lineWidth * scale))}" stroke-linecap="round" stroke-linejoin="round"/>`,
+          );
+        }
+        if (cal.terminator) {
+          const tm = cal.terminator;
+          if (tm.kind === 'dot') {
+            parts.push(`      <circle cx="${X(tm.x + v.x)}" cy="${Y(tm.y + v.y)}" r="${n2(tm.size * scale)}" fill="${cal.color}"/>`);
+          } else {
+            const bx = tm.x - tm.dx * tm.size;
+            const by = tm.y - tm.dy * tm.size;
+            const nx = -tm.dy;
+            const ny = tm.dx;
+            const hw = tm.size * 0.36;
+            parts.push(
+              `      <polygon points="${X(tm.x + v.x)},${Y(tm.y + v.y)} ${X(bx + nx * hw + v.x)},${Y(by + ny * hw + v.y)} ${X(bx - nx * hw + v.x)},${Y(by - ny * hw + v.y)}" fill="${cal.color}"/>`,
+            );
+          }
+        }
+        const layout = computeCalloutTextLayout(cal, 1);
+        if (layout.showBoxBg) {
+          const borderCol = cal.borderColor.startsWith('#') ? cal.borderColor : '#cbd5e1';
+          const strokeAttr = layout.showBoxBorder ? ` stroke="${borderCol}" stroke-width="${n2(Math.max(0.35, 0.9 * scale))}"` : '';
+          parts.push(
+            `      <rect x="${X(cal.box.cx - cal.box.w * 0.5 + v.x)}" y="${Y(cal.box.cy - cal.box.h * 0.5 + v.y)}" width="${n2(cal.box.w * scale)}" height="${n2(cal.box.h * scale)}" rx="${n2(cal.box.radius * scale)}" fill="#ffffff"${strokeAttr}/>`,
+          );
+        }
+        if (layout.codePill) {
+          const cp = layout.codePill;
+          parts.push(
+            `      <rect x="${X(cp.x + v.x)}" y="${Y(cp.y + v.y)}" width="${n2(cp.w * scale)}" height="${n2(cp.h * scale)}" rx="${n2(Math.min(4, cp.h * 0.35) * scale)}" fill="${cal.codeBg}"/>`,
+            `      <text x="${X(cp.x + cp.w * 0.5 + v.x)}" y="${Y(cp.y + cp.h * 0.52 + v.y)}" text-anchor="middle" dominant-baseline="central" fill="${cal.codeFg}" font-size="${n2(Math.max(4, cp.fontSize * scale))}" font-weight="700" font-family="${escXml(DIM_FONT_FAMILY)}">${escXml(cp.text)}</text>`,
+          );
+        }
+        const textHex = cal.textColor.startsWith('#') ? cal.textColor : '#0f172a';
+        const subHex = cal.subTextColor.startsWith('#') ? cal.subTextColor : '#475569';
+        for (const t of layout.titles) {
+          const anchor = t.align === 'center' ? 'middle' : 'start';
+          parts.push(
+            `      <text x="${X(t.x + v.x)}" y="${Y(t.y + v.y)}" text-anchor="${anchor}" dominant-baseline="central" fill="${textHex}" font-size="${n2(Math.max(4, t.fontSize * scale))}" font-weight="${cal.style === 'balloon' ? 700 : 600}" font-family="${escXml(DIM_FONT_FAMILY)}">${escXml(t.text)}</text>`,
+          );
+        }
+        for (const d of layout.details) {
+          parts.push(
+            `      <text x="${X(d.x + v.x)}" y="${Y(d.y + v.y)}" text-anchor="start" dominant-baseline="central" fill="${subHex}" font-size="${n2(Math.max(3.8, d.fontSize * scale))}" font-weight="400" font-family="${escXml(DIM_FONT_FAMILY)}">${escXml(d.text)}</text>`,
+          );
+        }
+        parts.push('    </g>');
+        calloutItems.push(parts.join('\n'));
+      }
+    }
+  }
+
+  const trailLayer = trailItems.length ? ['  <g data-layer="explode-trails">', ...trailItems, '  </g>'].join('\n') : '';
   const dimLayer = dimItems.length ? ['  <g data-layer="dimensions">', ...dimItems, '  </g>'].join('\n') : '';
+  const calloutLayer = calloutItems.length ? ['  <g data-layer="callouts">', ...calloutItems, '  </g>'].join('\n') : '';
   const partLabelLayer = options?.partLabels?.length
     ? renderPartLabelsSvg(options.partLabels, ox, oy, art.width * scale, art.height * scale, frameLayout.contentRect)
     : '';
@@ -775,7 +1051,9 @@ export function lineArtToPreviewSvg(art: LineArt, lineWidth: number, options?: L
     `  <g data-layer="lineart" fill="none" stroke-linecap="round" stroke-linejoin="round">`,
     pathsBody,
     '  </g>',
+    trailLayer,
     dimLayer,
+    calloutLayer,
     partLabelLayer,
     '</svg>',
   ]
@@ -797,12 +1075,11 @@ export interface ImagePdfOptions {
   partLabels?: PdfPartLabelItem[];
 }
 
-/** 图片 PDF（着色、渲染或框选排版出图，支持自定义纸张尺寸与工程图框模板） */
-export async function imageToPdf(
+/** 编译单页栅格图像（含矢量图框与可选零件标注）为可混排 PDF 页面描述符 */
+export async function compileImagePdfPage(
   jpeg: Blob,
-  title: string,
   options: ImagePdfOptions = {},
-): Promise<Blob> {
+): Promise<CompiledPdfPage> {
   const bitmap = await createImageBitmap(jpeg);
   const width = bitmap.width;
   const height = bitmap.height;
@@ -841,7 +1118,6 @@ export async function imageToPdf(
       ox = (pw - width * scale) / 2;
       oy = (ph - height * scale) / 2;
     } else if (mode === 'fit') {
-      // 按画面自身宽高比生成整页 PDF（适合 9:16 竖图、1:1 主图、紧贴产品图，避免多余白边）
       const baseShort = A4.short;
       if (width >= height) {
         pw = Math.min(A4.long, Math.max(baseShort, (width / height) * baseShort));
@@ -871,7 +1147,38 @@ export async function imageToPdf(
   if (frameLayout) {
     appendFrameToPdfOps(ops, frameLayout, ph, fontUsage);
   }
-  return writePdf(pw, ph, ops.join('\n'), title, { images, hasFont: fontUsage.latin, hasCjkFont: fontUsage.cjk });
+  return {
+    pw,
+    ph,
+    content: ops.join('\n'),
+    images,
+    hasFont: fontUsage.latin,
+    hasCjkFont: fontUsage.cjk,
+  };
+}
+
+/** 编译已铺满整页排版的 JPEG（如 BOM 零件清单画布页）为可混排 PDF 页面描述符 */
+export function compileFullBleedJpegPage(
+  page: { data: Uint8Array; width: number; height: number },
+  pw: number,
+  ph: number,
+): CompiledPdfPage {
+  return {
+    pw,
+    ph,
+    content: `q ${n2(pw)} 0 0 ${n2(ph)} 0 0 cm /Im0 Do Q`,
+    images: [{ name: 'Im0', data: page.data, width: page.width, height: page.height }],
+  };
+}
+
+/** 图片 PDF（着色、渲染或框选排版出图，支持自定义纸张尺寸与工程图框模板） */
+export async function imageToPdf(
+  jpeg: Blob,
+  title: string,
+  options: ImagePdfOptions = {},
+): Promise<Blob> {
+  const page = await compileImagePdfPage(jpeg, options);
+  return writeMultiPagePdf([page], title);
 }
 
 /** 多页 PDF：每页一张铺满整页的 JPEG（零件清单这类用画布排好版的页面） */

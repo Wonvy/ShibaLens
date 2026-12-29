@@ -147,6 +147,10 @@ export interface BomPdfOptions extends BomContext {
   bom?: Partial<PdfBomOptions>;
   /** 画布超采样倍率（预览可用 1.6，正式导出默认 2.5） */
   renderScale?: number;
+  /** 合并进多页工程图册时的起始页码偏移（如前面已有 3 页视图，则传 3） */
+  pageNumberOffset?: number;
+  /** 合并进多页工程图册时的总页数（传空则使用 BOM 自身页数） */
+  totalBookletPages?: number;
 }
 
 export interface BomColumnLayout {
@@ -666,14 +670,17 @@ export async function renderBomPages(report: PartsReport, opts: BomPdfOptions): 
     y += 6;
   }
 
-  // ── 图框或默认页脚（补齐精确总页数）
+  // ── 图框或默认页脚（补齐精确总页数，支持多页图册连续页码）
+  const pageOff = opts.pageNumberOffset ?? 0;
+  const totalPages = opts.totalBookletPages ?? pageOff + pages.length;
   pages.forEach((p, i) => {
+    const pageNo = pageOff + i + 1;
     if (frameEnabled) {
-      const layout = buildPdfFrameLayout(W, H, resolved.marginPt, opts.frame, frameLabels, `${i + 1} / ${pages.length}`);
+      const layout = buildPdfFrameLayout(W, H, resolved.marginPt, opts.frame, frameLabels, `${pageNo} / ${totalPages}`);
       drawPdfFrameToCanvas(p.ctx, layout);
     } else {
       p.text('ShibaLens', left, H - resolved.marginPt + 4, 8, INK_3, 600);
-      p.text(t('bom.page', { page: i + 1, pages: pages.length }), left + contentW, H - resolved.marginPt + 4, 8, INK_3, 400, 'right');
+      p.text(t('bom.page', { page: pageNo, pages: totalPages }), left + contentW, H - resolved.marginPt + 4, 8, INK_3, 400, 'right');
     }
   });
 
