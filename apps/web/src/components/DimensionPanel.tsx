@@ -1,12 +1,12 @@
 import {
   AlignHorizontalDistributeCenter,
+  AlignLeft,
   Axis3d,
-  BookmarkPlus,
   Check,
   CircleDot,
+  CornerUpRight,
   Eye,
   EyeOff,
-  Hash,
   Layers,
   MessageSquarePlus,
   MoveDiagonal,
@@ -15,6 +15,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   StickyNote,
+  Tag,
   Trash,
   X,
 } from 'lucide-react';
@@ -40,7 +41,6 @@ import {
   removeCallout,
   removeDimension,
   resetAutoDimensionOffsets,
-  saveBookmark,
   selectCallout,
   selectDimension,
   setAnnotationSubTab,
@@ -52,6 +52,7 @@ import {
   setDimensionStyle,
   setDimensionTool,
   setDimensionsVisible,
+  toggleAutoLayerCallouts,
   togglePanel,
   updateCallout,
   updateDimension,
@@ -138,11 +139,6 @@ export function DimensionPanel() {
   const calloutSelectedId = useStore((s) => s.calloutSelected);
   const calloutEditingId = useStore((s) => s.calloutEditingId);
   const activeBookmarkId = useStore((s) => s.activeBookmarkId);
-  const bookmarksMap = useStore((s) => s.bookmarks);
-  const partsAnalyzing = useStore((s) => s.partsAnalyzing);
-
-  const modelBookmarks = model ? (bookmarksMap[model.name] ?? []) : [];
-  const activeBookmark = activeBookmarkId ? modelBookmarks.find((b) => b.id === activeBookmarkId) ?? null : null;
 
   const activeTab = isDrawing ? 'dimension' : subTab;
 
@@ -151,13 +147,10 @@ export function DimensionPanel() {
   const [editLabel, setEditLabel] = useState('');
   const [editText, setEditText] = useState('');
 
-  // 一键图层/物件名称批量标注快捷抽屉（默认直接采用模型默认图层名称）
-  const [autoCodeOpen, setAutoCodeOpen] = useState(false);
+  // 批量标注选项（整合进样式抽屉，主栏一键即标默认图层名）
   const [labelSource, setLabelSource] = useState<CalloutLabelSource>('layer');
-  const [codeScope, setCodeScope] = useState<'all' | 'selected'>('all');
-  const [codeDedupe, setCodeDedupe] = useState<'each' | 'group'>('each');
   const [codeLeader, setCodeLeader] = useState(false);
-  const [codeWithName, setCodeWithName] = useState(false);
+  const [detailExpanded, setDetailExpanded] = useState(false);
 
   // 当前视图可见的引线标注列表
   const viewCallouts = useMemo(
@@ -189,7 +182,18 @@ export function DimensionPanel() {
     setCalCode(selectedCallout.code ?? '');
     setCalTitle(selectedCallout.title ?? '');
     setCalDetail(selectedCallout.detail ?? '');
+    setDetailExpanded(Boolean(selectedCallout.detail?.trim()));
   }, [selectedCallout?.id, selectedCallout?.code, selectedCallout?.title, selectedCallout?.detail]);
+
+  const hasAutoPartLabels = useMemo(
+    () => calloutsVisible && viewCallouts.some((c) => c.kind === 'part' && c.visible),
+    [calloutsVisible, viewCallouts],
+  );
+
+  const leaderCalloutCount = useMemo(
+    () => viewCallouts.filter((c) => c.showLeader && c.kind !== 'note').length,
+    [viewCallouts],
+  );
 
   const autoItems = items.filter((i) => i.kind === 'auto');
   const manualItems = items.filter((i) => i.kind !== 'auto');
@@ -257,12 +261,13 @@ export function DimensionPanel() {
     if (!selectedCallout || !tokenText) return;
     const next = calDetail.trim() ? `${calDetail.trim()} · ${tokenText}` : tokenText;
     setCalDetail(next);
+    setDetailExpanded(true);
     updateCallout(selectedCallout.id, { detail: next });
   };
 
   return (
     <div className="panel explode-panel dim-panel">
-      {/* 顶行：子标签切换（三维模型支持「尺寸标注 | 引线与细节」）、总显隐、工具栏、样式抽屉 */}
+      {/* 顶行：极简双页签（尺寸 | 引线）、显隐图标、核心工具、样式图标 */}
       <div className="explode-head">
         <DimensionIcon size={17} />
         {!isDrawing ? (
@@ -271,11 +276,11 @@ export function DimensionPanel() {
             value={activeTab}
             onChange={setAnnotationSubTab}
             options={[
-              { value: 'dimension', label: t('dim.title'), text: t('dim.title') },
+              { value: 'dimension', label: t('dim.title'), text: t('dim.tabShort') },
               {
                 value: 'callout',
                 label: t('callout.tabTitle'),
-                text: viewCallouts.length > 0 ? `${t('callout.tabTitle')} (${viewCallouts.length})` : t('callout.tabTitle'),
+                text: viewCallouts.length > 0 ? `${t('callout.tabShort')} (${viewCallouts.length})` : t('callout.tabShort'),
               },
             ]}
           />
@@ -285,16 +290,15 @@ export function DimensionPanel() {
 
         {activeTab === 'dimension' ? (
           <>
-            <button
-              type="button"
-              className={cls('toggle-chip', visible && 'on')}
-              aria-pressed={visible}
+            <IconButton
+              label={t(visible ? 'dim.hideAll' : 'dim.showAll')}
+              active={visible}
               onClick={() => setDimensionsVisible(!visible)}
-              title={t(visible ? 'dim.hideAll' : 'dim.showAll')}
+              tipSide="top"
+              className="sm"
             >
-              {visible ? <Eye size={13} /> : <EyeOff size={13} />}
-              <span>{t(visible ? 'dim.visible' : 'dim.hidden')}</span>
-            </button>
+              {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+            </IconButton>
             <div className="spacer" />
             <div className="dim-tools" role="group" aria-label={t('dim.manual')}>
               {MANUAL_TOOLS.map(({ tool: toolId, icon: Icon, key }) => (
@@ -314,15 +318,15 @@ export function DimensionPanel() {
           </>
         ) : (
           <>
-            <button
-              type="button"
-              className={cls('toggle-chip', calloutsVisible && 'on')}
-              aria-pressed={calloutsVisible}
+            <IconButton
+              label={t(calloutsVisible ? 'dim.hideAll' : 'dim.showAll')}
+              active={calloutsVisible}
               onClick={() => setCalloutsVisible(!calloutsVisible)}
+              tipSide="top"
+              className="sm"
             >
-              {calloutsVisible ? <Eye size={13} /> : <EyeOff size={13} />}
-              <span>{t(calloutsVisible ? 'dim.visible' : 'dim.hidden')}</span>
-            </button>
+              {calloutsVisible ? <Eye size={14} /> : <EyeOff size={14} />}
+            </IconButton>
             <div className="spacer" />
             <div className="dim-tools" role="group" aria-label={t('callout.tabTitle')}>
               <button
@@ -337,12 +341,12 @@ export function DimensionPanel() {
               </button>
               <button
                 type="button"
-                className={cls('toggle-chip', autoCodeOpen && 'on')}
-                aria-pressed={autoCodeOpen}
-                onClick={() => setAutoCodeOpen((v) => !v)}
+                className={cls('toggle-chip', hasAutoPartLabels && 'on')}
+                aria-pressed={hasAutoPartLabels}
+                onClick={() => void toggleAutoLayerCallouts({ source: labelSource, showLeader: codeLeader })}
                 title={t('callout.autoCodeTip')}
               >
-                <Layers size={13} />
+                <Tag size={12} />
                 <span>{t('callout.autoCode')}</span>
               </button>
               <button
@@ -355,30 +359,29 @@ export function DimensionPanel() {
                 <StickyNote size={13} />
                 <span>{t('callout.toolNote')}</span>
               </button>
-              <button
-                type="button"
-                className="toggle-chip"
-                disabled={viewCallouts.filter((c) => c.showLeader && c.kind !== 'note').length === 0}
-                onClick={alignCalloutsToColumns}
-                title={t('callout.alignColsTip')}
-              >
-                <AlignHorizontalDistributeCenter size={13} />
-                <span>{t('callout.alignCols')}</span>
-              </button>
+              {leaderCalloutCount >= 2 && (
+                <IconButton
+                  label={t('callout.alignCols')}
+                  onClick={alignCalloutsToColumns}
+                  tipSide="top"
+                  className="sm"
+                >
+                  <AlignHorizontalDistributeCenter size={14} />
+                </IconButton>
+              )}
             </div>
           </>
         )}
 
-        <button
-          type="button"
-          className={cls('toggle-chip', styleOpen && 'on')}
-          aria-pressed={styleOpen}
+        <IconButton
+          label={t('dim.style')}
+          active={styleOpen}
           onClick={() => setStyleOpen((v) => !v)}
-          title={t('dim.style')}
+          tipSide="top"
+          className="sm"
         >
-          <SlidersHorizontal size={13} />
-          <span>{t('dim.style')}</span>
-        </button>
+          <SlidersHorizontal size={14} />
+        </IconButton>
         <IconButton label={t('common.close')} onClick={() => togglePanel('dimension')} tipSide="none" className="sm">
           <X size={15} />
         </IconButton>
@@ -718,91 +721,9 @@ export function DimensionPanel() {
           )}
         </>
       ) : (
-        /* ═══════════════════════════ 引线标注与零件编号标签页 ═══════════════════════════ */
+        /* ═══════════════════════════ 引线标注标签页（极简合一设计） ═══════════════════════════ */
         <>
-          {/* 一键生成默认图层名 / 物件名称标注配置栏 */}
-          {autoCodeOpen && (
-            <div className="dim-style-drawer callout-autocode-bar">
-              <div className="dim-style-row">
-                <span className="dim-style-label">{t('callout.labelSource')}</span>
-                <Segmented<CalloutLabelSource>
-                  size="sm"
-                  value={labelSource}
-                  onChange={setLabelSource}
-                  options={[
-                    { value: 'layer', label: t('callout.sourceLayerTip'), text: t('callout.sourceLayer') },
-                    { value: 'name', label: t('callout.sourceNameTip'), text: t('callout.sourceName') },
-                    { value: 'code', label: t('callout.sourceCodeTip'), text: t('callout.sourceCode') },
-                  ]}
-                />
-                <span className="dim-style-label">{t('callout.codeScope')}</span>
-                <Segmented<'all' | 'selected'>
-                  size="sm"
-                  value={codeScope}
-                  onChange={setCodeScope}
-                  options={[
-                    { value: 'all', label: t('callout.scopeAll'), text: t('callout.scopeAll') },
-                    {
-                      value: 'selected',
-                      label: t('callout.scopeSelected'),
-                      text: selections.length > 0 ? `${t('callout.scopeSelected')} (${selections.length})` : t('callout.scopeSelected'),
-                    },
-                  ]}
-                />
-                <span className="dim-style-label">{t('callout.codeDedupe')}</span>
-                <Segmented<'each' | 'group'>
-                  size="sm"
-                  value={codeDedupe}
-                  onChange={setCodeDedupe}
-                  options={[
-                    { value: 'each', label: t('callout.dedupeEachTip'), text: t('callout.dedupeEach') },
-                    { value: 'group', label: t('callout.dedupeGroupTip'), text: t('callout.dedupeGroup') },
-                  ]}
-                />
-                <button
-                  type="button"
-                  className={cls('toggle-chip', codeLeader && 'on')}
-                  onClick={() => setCodeLeader((v) => !v)}
-                >
-                  <span>{t('callout.withLeader')}</span>
-                </button>
-                {labelSource !== 'name' && (
-                  <button
-                    type="button"
-                    className={cls('toggle-chip', codeWithName && 'on')}
-                    onClick={() => setCodeWithName((v) => !v)}
-                  >
-                    <span>{t('callout.withPartName')}</span>
-                  </button>
-                )}
-                <div className="spacer" />
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  disabled={
-                    (labelSource === 'code' && partsAnalyzing !== null) ||
-                    (codeScope === 'selected' && selections.length === 0)
-                  }
-                  onClick={() =>
-                    void generateAutoPartCodes({
-                      source: labelSource,
-                      scope: codeScope,
-                      dedupe: codeDedupe,
-                      showLeader: codeLeader,
-                      includeName: codeWithName,
-                    })
-                  }
-                >
-                  <Layers size={13} />
-                  <span>
-                    {labelSource === 'code' && partsAnalyzing !== null ? t('parts.analyzing') : t('callout.generateBtn')}
-                  </span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 引线样式抽屉 */}
+          {/* 统一样式与批量标注内容抽屉（无双重抽屉堆叠） */}
           {styleOpen && (
             <div className="dim-style-drawer">
               <div className="dim-style-row">
@@ -813,7 +734,6 @@ export function DimensionPanel() {
                   onChange={(preset) => setCalloutStyle({ preset })}
                   options={CALLOUT_PRESETS.map((p) => ({ value: p.value, label: t(p.key), text: t(p.key) }))}
                 />
-                <div className="spacer" />
                 <span className="dim-style-label">{t('dim.arrow')}</span>
                 <Segmented<'arrow' | 'dot'>
                   size="sm"
@@ -824,6 +744,46 @@ export function DimensionPanel() {
                     { value: 'dot', label: t('dim.arrow.dot'), text: t('dim.arrow.dot') },
                   ]}
                 />
+                <div className="spacer" />
+                <span className="dim-style-label">{t('callout.labelSource')}</span>
+                <Segmented<CalloutLabelSource>
+                  size="sm"
+                  value={labelSource}
+                  onChange={(src) => {
+                    setLabelSource(src);
+                    if (hasAutoPartLabels) {
+                      void generateAutoPartCodes({
+                        source: src,
+                        scope: selections.length > 0 ? 'selected' : 'all',
+                        dedupe: 'each',
+                        showLeader: codeLeader,
+                      });
+                    }
+                  }}
+                  options={[
+                    { value: 'layer', label: t('callout.sourceLayerTip'), text: t('callout.sourceLayer') },
+                    { value: 'name', label: t('callout.sourceNameTip'), text: t('callout.sourceName') },
+                    { value: 'code', label: t('callout.sourceCodeTip'), text: t('callout.sourceCode') },
+                  ]}
+                />
+                <button
+                  type="button"
+                  className={cls('toggle-chip', codeLeader && 'on')}
+                  onClick={() => {
+                    const next = !codeLeader;
+                    setCodeLeader(next);
+                    if (hasAutoPartLabels) {
+                      void generateAutoPartCodes({
+                        source: labelSource,
+                        scope: 'all',
+                        dedupe: 'each',
+                        showLeader: next,
+                      });
+                    }
+                  }}
+                >
+                  <span>{t('callout.withLeader')}</span>
+                </button>
               </div>
 
               <div className="dim-style-row">
@@ -873,19 +833,21 @@ export function DimensionPanel() {
             </div>
           )}
 
-          {/* 选中标注实时图文编辑器（支持一键插入编号 / 零件名 / 尺寸 / 材质芯片） */}
+          {/* 选中标注紧凑单行编辑器（默认单行清爽输入，按需展开多行细节） */}
           {selectedCallout && (
             <div className="callout-editor-card">
               <div className="callout-editor-top">
-                <input
-                  className="text-input callout-code-input"
-                  value={calCode}
-                  placeholder={t('callout.codePh')}
-                  onChange={(e) => {
-                    setCalCode(e.target.value);
-                    updateCallout(selectedCallout.id, { code: e.target.value.trim() || undefined });
-                  }}
-                />
+                {Boolean(calCode) && (
+                  <input
+                    className="text-input callout-code-input"
+                    value={calCode}
+                    placeholder={t('callout.codePh')}
+                    onChange={(e) => {
+                      setCalCode(e.target.value);
+                      updateCallout(selectedCallout.id, { code: e.target.value.trim() || undefined });
+                    }}
+                  />
+                )}
                 <input
                   className="text-input callout-title-input"
                   value={calTitle}
@@ -899,14 +861,25 @@ export function DimensionPanel() {
                     if (e.key === 'Enter') setCalloutEditingId(null);
                   }}
                 />
+                <IconButton
+                  label={t('callout.addDetail')}
+                  active={detailExpanded}
+                  onClick={() => setDetailExpanded((v) => !v)}
+                  tipSide="top"
+                  className="sm"
+                >
+                  <AlignLeft size={13} />
+                </IconButton>
                 {selectedCallout.kind !== 'note' && (
-                  <button
-                    type="button"
-                    className={cls('toggle-chip', selectedCallout.showLeader && 'on')}
+                  <IconButton
+                    label={t('callout.withLeader')}
+                    active={selectedCallout.showLeader}
                     onClick={() => updateCallout(selectedCallout.id, { showLeader: !selectedCallout.showLeader })}
+                    tipSide="top"
+                    className="sm"
                   >
-                    <span>{t('callout.withLeader')}</span>
-                  </button>
+                    <CornerUpRight size={13} />
+                  </IconButton>
                 )}
                 <IconButton
                   label={t('measure.delete')}
@@ -918,21 +891,22 @@ export function DimensionPanel() {
                 </IconButton>
               </div>
 
-              <textarea
-                className="text-input callout-detail-input"
-                rows={2}
-                value={calDetail}
-                placeholder={t('callout.detailPh')}
-                onChange={(e) => {
-                  setCalDetail(e.target.value);
-                  updateCallout(selectedCallout.id, { detail: e.target.value });
-                }}
-              />
+              {detailExpanded && (
+                <textarea
+                  className="text-input callout-detail-input"
+                  rows={2}
+                  value={calDetail}
+                  placeholder={t('callout.detailPh')}
+                  onChange={(e) => {
+                    setCalDetail(e.target.value);
+                    updateCallout(selectedCallout.id, { detail: e.target.value });
+                  }}
+                />
+              )}
 
-              {partTokens && (
+              {partTokens && (partTokens.layer || partTokens.name || partTokens.size || partTokens.material) && (
                 <div className="callout-token-row">
-                  <span className="muted">{t('callout.quickInsert')}</span>
-                  {partTokens.layer && (
+                  {partTokens.layer && partTokens.layer !== calTitle && (
                     <button
                       type="button"
                       className="dim-mini-btn"
@@ -941,10 +915,10 @@ export function DimensionPanel() {
                         updateCallout(selectedCallout.id, { title: partTokens.layer! });
                       }}
                     >
-                      +{t('callout.layerPrefix')} {partTokens.layer}
+                      {t('callout.layerPrefix')} {partTokens.layer}
                     </button>
                   )}
-                  {partTokens.name && (
+                  {partTokens.name && partTokens.name !== calTitle && (
                     <button
                       type="button"
                       className="dim-mini-btn"
@@ -953,7 +927,7 @@ export function DimensionPanel() {
                         updateCallout(selectedCallout.id, { title: partTokens.name! });
                       }}
                     >
-                      +{partTokens.name}
+                      {partTokens.name}
                     </button>
                   )}
                   {partTokens.size && (
@@ -971,37 +945,14 @@ export function DimensionPanel() {
                       +×{partTokens.qty}
                     </button>
                   )}
-                  {partTokens.code && (
-                    <button
-                      type="button"
-                      className="dim-mini-btn"
-                      onClick={() => {
-                        setCalCode(partTokens.code!);
-                        updateCallout(selectedCallout.id, { code: partTokens.code });
-                      }}
-                    >
-                      +{t('bom.code')} {partTokens.code}
-                    </button>
-                  )}
                 </div>
               )}
             </div>
           )}
 
-          {/* 场景视图上下文与操作提示 */}
-          <div className="callout-context-bar">
-            <span className="explode-hint">{calloutHintText()}</span>
-            <div className="spacer" />
-            {activeBookmark && (
-              <span className="badge subtle" title={t('callout.viewScopedTip')}>
-                {activeBookmark.name}
-              </span>
-            )}
-            <button type="button" className="btn ghost sm" onClick={() => saveBookmark()} title={t('bookmark.saveTip')}>
-              <BookmarkPlus size={13} />
-              <span>{t('explode.saveSceneView')}</span>
-            </button>
-          </div>
+          {(calloutTool !== null || viewCallouts.length === 0) && (
+            <div className="explode-hint">{calloutHintText()}</div>
+          )}
 
           {viewCallouts.length > 0 && (
             <>
@@ -1015,7 +966,7 @@ export function DimensionPanel() {
                       onClick={() => selectCallout(c.id)}
                     >
                       <span className="measure-kind">
-                        {c.kind === 'part' ? <Hash size={13} /> : c.kind === 'note' ? <StickyNote size={13} /> : <MessageSquarePlus size={13} />}
+                        {c.kind === 'part' ? <Layers size={13} /> : c.kind === 'note' ? <StickyNote size={13} /> : <MessageSquarePlus size={13} />}
                       </span>
                       <span className="measure-value">{heading}</span>
                       {c.detail && <span className="measure-detail">{c.detail.replace(/\s+/g, ' ')}</span>}

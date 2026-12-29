@@ -3155,6 +3155,17 @@ export class Viewer {
     this.auxPending = true;
   }
 
+  clearActiveViewPartCallouts(): number {
+    const removed = this.callouts.clearActiveViewAutoItems();
+    if (removed > 0) {
+      this.events.emit('callouts', this.callouts.list());
+      this.events.emit('calloutSelected', this.callouts.getSelectedId());
+      this.needsRender = true;
+      this.auxPending = true;
+    }
+    return removed;
+  }
+
   selectCallout(id: string | null): void {
     if (!this.callouts.setSelectedId(id)) return;
     this.events.emit('calloutSelected', id);

@@ -3,7 +3,6 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Bookmark,
-  BookOpen,
   ChevronLeft,
   ChevronRight,
   CopyPlus,
@@ -1621,47 +1620,80 @@ export function ExportPdfDialog() {
             </div>
           )}
 
-          {/* ─── 多角度多页面图册编排胶片轨道（底部悬浮） ─── */}
+          {/* ─── 底部极简多页编排胶囊条（单页时仅展示轻量加页入口，多页时展示页签与内联排序） ─── */}
           {!isBom && !model.flat && (
             <div className="pdf-booklet-strip" onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-              <div className="pdf-booklet-pages">
-                {viewPages.map((pg, idx) => {
-                  const isCurrent = !showingBomOnStage && idx === activePageIdx;
-                  return (
-                    <button
-                      key={pg.uid}
-                      type="button"
-                      className={cls('pdf-booklet-chip', isCurrent && 'on')}
-                      onClick={() => selectViewPage(idx)}
-                      title={pg.viewInfo || `${idx + 1}`}
-                    >
-                      <span className="pdf-booklet-num">{idx + 1}</span>
-                      <span className="pdf-booklet-title">{pg.viewInfo || t('pdf.defaultPageTitle', { index: idx + 1 })}</span>
-                      <span className="pdf-booklet-kind">{pg.contentMode === 'vector' ? 'VEC' : 'IMG'}</span>
-                    </button>
-                  );
-                })}
+              {(viewPages.length > 1 || appendBom) && (
+                <>
+                  <div className="pdf-booklet-pages">
+                    {viewPages.map((pg, idx) => {
+                      const isCurrent = !showingBomOnStage && idx === activePageIdx;
+                      return (
+                        <button
+                          key={pg.uid}
+                          type="button"
+                          className={cls('pdf-booklet-chip', isCurrent && 'on')}
+                          onClick={() => selectViewPage(idx)}
+                          title={pg.viewInfo || `${idx + 1}`}
+                        >
+                          <span className="pdf-booklet-num">{idx + 1}</span>
+                          <span className="pdf-booklet-title">{pg.viewInfo || t('pdf.defaultPageTitle', { index: idx + 1 })}</span>
+                        </button>
+                      );
+                    })}
 
-                {appendBom &&
-                  Array.from({ length: Math.max(1, bomRendered?.pages.length ?? 1) }, (_, j) => {
-                    const pageNo = viewPages.length + j + 1;
-                    const isCurrent = showingBomOnStage && (previewBomIdx ?? 0) === j;
-                    return (
-                      <button
-                        key={`bom-${j}`}
-                        type="button"
-                        className={cls('pdf-booklet-chip is-bom', isCurrent && 'on')}
-                        onClick={() => setPreviewBomIdx(j)}
+                    {appendBom &&
+                      Array.from({ length: Math.max(1, bomRendered?.pages.length ?? 1) }, (_, j) => {
+                        const pageNo = viewPages.length + j + 1;
+                        const isCurrent = showingBomOnStage && (previewBomIdx ?? 0) === j;
+                        return (
+                          <button
+                            key={`bom-${j}`}
+                            type="button"
+                            className={cls('pdf-booklet-chip is-bom', isCurrent && 'on')}
+                            onClick={() => setPreviewBomIdx(j)}
+                          >
+                            <span className="pdf-booklet-num">{pageNo}</span>
+                            <span className="pdf-booklet-title">{t('bom.title')}</span>
+                          </button>
+                        );
+                      })}
+                  </div>
+
+                  {!showingBomOnStage && viewPages.length > 1 && (
+                    <div className="pdf-page-ops">
+                      <IconButton
+                        label={t('pdf.movePagePrev')}
+                        disabled={activePageIdx <= 0}
+                        onClick={() => moveActivePage(-1)}
+                        tipSide="top"
+                        className="sm"
                       >
-                        <span className="pdf-booklet-num">{pageNo}</span>
-                        <span className="pdf-booklet-title">{t('bom.title')}</span>
-                        <span className="pdf-booklet-kind">BOM</span>
-                      </button>
-                    );
-                  })}
-              </div>
+                        <ArrowLeft size={12} />
+                      </IconButton>
+                      <IconButton
+                        label={t('pdf.movePageNext')}
+                        disabled={activePageIdx >= viewPages.length - 1}
+                        onClick={() => moveActivePage(1)}
+                        tipSide="top"
+                        className="sm"
+                      >
+                        <ArrowRight size={12} />
+                      </IconButton>
+                      <IconButton
+                        label={t('pdf.deletePage')}
+                        onClick={removeActivePage}
+                        tipSide="top"
+                        className="sm"
+                      >
+                        <Trash2 size={12} />
+                      </IconButton>
+                    </div>
+                  )}
 
-              <span className="pdf-tb-divider" />
+                  <span className="pdf-tb-divider" />
+                </>
+              )}
 
               <button
                 type="button"
@@ -1718,6 +1750,21 @@ export function ExportPdfDialog() {
                 <Sparkles size={12} />
                 <span>{t('pdf.quickAngles')}</span>
               </button>
+
+              <button
+                type="button"
+                className={cls('dim-mini-btn', appendBom && 'on')}
+                aria-pressed={appendBom}
+                onClick={() => {
+                  const next = !appendBom;
+                  setAppendBom(next);
+                  if (!next) setPreviewBomIdx(null);
+                }}
+                title={t('pdf.appendBomInBooklet')}
+              >
+                <ListChecks size={12} />
+                <span>{t('pdf.appendBomShort')}</span>
+              </button>
             </div>
           )}
 
@@ -1741,69 +1788,6 @@ export function ExportPdfDialog() {
 
         {/* 右侧设置面板 */}
         <aside className="pdf-studio-sidebar">
-          {/* ─── 区块 0：多页图册与当前页专属控制（三维视图模式下提供） ─── */}
-          {!isBom && !model.flat && (
-            <section className="pdf-sec">
-              <div className="pdf-sec-head">
-                <BookOpen size={14} />
-                <b>{t('pdf.sectionBooklet')}</b>
-                <div className="spacer" />
-                <span className="muted">{t('pdf.pageOf', { page: showingBomOnStage ? viewPages.length + effectiveBomIdx + 1 : activePageIdx + 1, total: totalBookletPages })}</span>
-              </div>
-
-              {!showingBomOnStage && viewPages.length > 1 && (
-                <div className="pdf-field-row">
-                  <span className="pdf-label">{t('pdf.currentPageOps')}</span>
-                  <div className="pdf-page-ops">
-                    <IconButton
-                      label={t('pdf.movePagePrev')}
-                      disabled={activePageIdx <= 0}
-                      onClick={() => moveActivePage(-1)}
-                      tipSide="top"
-                      className="sm"
-                    >
-                      <ArrowLeft size={13} />
-                    </IconButton>
-                    <IconButton
-                      label={t('pdf.movePageNext')}
-                      disabled={activePageIdx >= viewPages.length - 1}
-                      onClick={() => moveActivePage(1)}
-                      tipSide="top"
-                      className="sm"
-                    >
-                      <ArrowRight size={13} />
-                    </IconButton>
-                    <IconButton
-                      label={t('pdf.deletePage')}
-                      onClick={removeActivePage}
-                      tipSide="top"
-                      className="sm"
-                    >
-                      <Trash2 size={13} />
-                    </IconButton>
-                  </div>
-                </div>
-              )}
-
-              <div className="pdf-toggle-row">
-                <button
-                  type="button"
-                  className={cls('toggle-chip', appendBom && 'on')}
-                  aria-pressed={appendBom}
-                  onClick={() => {
-                    const next = !appendBom;
-                    setAppendBom(next);
-                    if (!next) setPreviewBomIdx(null);
-                  }}
-                >
-                  <ListChecks size={13} />
-                  <span>{t('pdf.appendBomInBooklet')}</span>
-                </button>
-              </div>
-              <div className="pdf-hint-text">{t('pdf.bookletHint')}</div>
-            </section>
-          )}
-
           {/* ─── 区块 1：线条控制（视图页）或 清单与名称选项（BOM 页）─── */}
           {!showingBomOnStage ? (
             <>
@@ -1977,40 +1961,42 @@ export function ExportPdfDialog() {
                       </div>
                       <div className="pdf-hint-text">{t('pdf.cleanupHint')}</div>
                     </div>
-
-                    <div className="pdf-toggle-row">
-                      {!model.flat && (
-                        <button
-                          type="button"
-                          className={cls('toggle-chip', tangentEdges && 'on')}
-                          aria-pressed={tangentEdges}
-                          onClick={() => setTangentEdges((v) => !v)}
-                        >
-                          <span>{t('pdf.tangentEdges')}</span>
-                        </button>
-                      )}
-                      {hasVisibleDims && currentPage && (
-                        <button
-                          type="button"
-                          className={cls('toggle-chip', currentPage.showDimensions && 'on')}
-                          aria-pressed={currentPage.showDimensions}
-                          onClick={() => patchActivePage({ showDimensions: !currentPage.showDimensions })}
-                        >
-                          <span>{t('pdf.showDimensions')}</span>
-                        </button>
-                      )}
-                      {hasAnyCallouts && currentPage && (
-                        <button
-                          type="button"
-                          className={cls('toggle-chip', currentPage.showCallouts && 'on')}
-                          aria-pressed={currentPage.showCallouts}
-                          onClick={() => patchActivePage({ showCallouts: !currentPage.showCallouts })}
-                        >
-                          <span>{t('pdf.showCallouts')}</span>
-                        </button>
-                      )}
-                    </div>
                   </>
+                )}
+
+                {((contentMode === 'vector' && !model.flat) || hasVisibleDims || hasAnyCallouts) && (
+                  <div className="pdf-toggle-row">
+                    {contentMode === 'vector' && !model.flat && (
+                      <button
+                        type="button"
+                        className={cls('toggle-chip', tangentEdges && 'on')}
+                        aria-pressed={tangentEdges}
+                        onClick={() => setTangentEdges((v) => !v)}
+                      >
+                        <span>{t('pdf.tangentEdges')}</span>
+                      </button>
+                    )}
+                    {hasVisibleDims && currentPage && (
+                      <button
+                        type="button"
+                        className={cls('toggle-chip', currentPage.showDimensions && 'on')}
+                        aria-pressed={currentPage.showDimensions}
+                        onClick={() => patchActivePage({ showDimensions: !currentPage.showDimensions })}
+                      >
+                        <span>{t('pdf.showDimensions')}</span>
+                      </button>
+                    )}
+                    {hasAnyCallouts && currentPage && (
+                      <button
+                        type="button"
+                        className={cls('toggle-chip', currentPage.showCallouts && 'on')}
+                        aria-pressed={currentPage.showCallouts}
+                        onClick={() => patchActivePage({ showCallouts: !currentPage.showCallouts })}
+                      >
+                        <span>{t('pdf.showCallouts')}</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </section>
 

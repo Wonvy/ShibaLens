@@ -9,9 +9,10 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Tag,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ExplodeMode, ManualExplodeTool } from '@shibalens/core';
 import {
   bakeAutoExplodeToManual,
@@ -25,6 +26,7 @@ import {
   setManualExplodeTool,
   setManualExplodeTrails,
   setSelectedManualOffsetDisplay,
+  toggleAutoLayerCallouts,
   togglePanel,
 } from '../actions';
 import { scaleOf, suffixOf } from '../format';
@@ -46,12 +48,26 @@ export function ExplodePanel() {
   const manual = useStore((s) => s.manualExplode);
   const selections = useStore((s) => s.selections);
   const model = useStore((s) => s.model);
+  const callouts = useStore((s) => s.callouts);
+  const calloutsVisible = useStore((s) => s.calloutsVisible);
+  const activeBookmarkId = useStore((s) => s.activeBookmarkId);
   const expanded = explode > 0.5;
   const isManual = mode === 'manual';
 
   const unit = model?.unit ?? 'unknown';
   const unitScale = scaleOf(unit) || 1;
   const unitSuffix = suffixOf(unit);
+
+  const hasLayerLabels = useMemo(
+    () =>
+      calloutsVisible &&
+      callouts.some((c) => {
+        if (c.kind !== 'part' || !c.visible) return false;
+        if (!c.viewId || c.viewId === '*' || !activeBookmarkId) return true;
+        return c.viewId === activeBookmarkId;
+      }),
+    [callouts, calloutsVisible, activeBookmarkId],
+  );
 
   const [draftX, setDraftX] = useState('0');
   const [draftY, setDraftY] = useState('0');
@@ -79,8 +95,13 @@ export function ExplodePanel() {
     setSelectedManualOffsetDisplay([x, y, z]);
   };
 
+  const handleSmartReset = () => {
+    if (manual.selectedMovedCount > 0) resetSelectedManualOffsets();
+    else resetAllManualOffsets();
+  };
+
   return (
-    <div className={cls('panel explode-panel', isManual && 'explode-panel-manual')}>
+    <div className="panel explode-panel">
       <div className="explode-head">
         <ExplodeIcon />
         <b>{t('explode.title')}</b>
@@ -96,114 +117,75 @@ export function ExplodePanel() {
             text: m.startsWith('axis') ? m.slice(4) : t(`explode.${m}`),
           }))}
         />
+        <button
+          type="button"
+          className={cls('toggle-chip', hasLayerLabels && 'on')}
+          aria-pressed={hasLayerLabels}
+          onClick={() => void toggleAutoLayerCallouts()}
+          title={t('callout.autoCodeTip')}
+        >
+          <Tag size={12} />
+          <span>{t('explode.layerLabels')}</span>
+        </button>
         <IconButton label={t('common.close')} onClick={() => togglePanel('explode')} tipSide="none" className="sm">
           <X size={15} />
         </IconButton>
       </div>
 
       {!isManual ? (
-        <>
-          <div className="explode-row">
-            <button type="button" className="btn primary sm" onClick={() => setExplode(expanded ? 0 : 1, true)}>
-              {expanded ? <Pause size={14} /> : <Play size={14} />}
-              <span>{expanded ? t('explode.collapse') : t('explode.play')}</span>
-            </button>
-            <input
-              className="slider"
-              type="range"
-              min={0}
-              max={1000}
-              value={Math.round(explode * 1000)}
-              aria-label={t('explode.distance')}
-              onChange={(e) => setExplode(Number(e.target.value) / 1000)}
-              style={{ ['--fill' as string]: `${explode * 100}%` }}
-            />
-            <span className="explode-value">{Math.round(explode * 100)}%</span>
-            {explode > 0.01 && (
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={bakeAutoExplodeToManual}
-                title={t('explode.bakeToManualTip')}
-              >
-                <Sparkles size={13} />
-                <span>{t('explode.bakeToManual')}</span>
-              </button>
-            )}
-          </div>
-          {mode === 'hierarchical' && <div className="explode-hint">{t('explode.hint')}</div>}
-        </>
-      ) : (
-        <div className="manual-explode-body">
-          <div className="manual-explode-toolbar">
-            <Segmented<ManualExplodeTool>
-              size="sm"
+        <div className="explode-row">
+          <button type="button" className="btn primary sm" onClick={() => setExplode(expanded ? 0 : 1, true)}>
+            {expanded ? <Pause size={14} /> : <Play size={14} />}
+            <span>{expanded ? t('explode.collapse') : t('explode.play')}</span>
+          </button>
+          <input
+            className="slider"
+            type="range"
+            min={0}
+            max={1000}
+            value={Math.round(explode * 1000)}
+            aria-label={t('explode.distance')}
+            onChange={(e) => setExplode(Number(e.target.value) / 1000)}
+            style={{ ['--fill' as string]: `${explode * 100}%` }}
+          />
+          <span className="explode-value">{Math.round(explode * 100)}%</span>
+          {explode > 0.01 && (
+            <IconButton
+              label={t('explode.bakeToManual')}
+              onClick={bakeAutoExplodeToManual}
               tipSide="top"
-              value={manual.tool}
-              onChange={setManualExplodeTool}
-              options={[
-                {
-                  value: 'select',
-                  label: t('explode.toolSelectTip'),
-                  icon: <MousePointer size={13} />,
-                  text: t('explode.toolSelect'),
-                },
-                {
-                  value: 'box',
-                  label: t('explode.toolBoxTip'),
-                  icon: <BoxSelect size={13} />,
-                  text: t('explode.toolBox'),
-                },
-              ]}
-            />
-
-            <button
-              type="button"
-              className="toggle-chip"
-              disabled={selections.length === 0}
-              onClick={() => void selectSameGroupParts()}
-              title={t('explode.selectSameGroupTip')}
+              className="sm"
             >
-              <Layers size={13} />
-              <span>{t('explode.selectSameGroup')}</span>
-            </button>
-
-            <button
-              type="button"
-              className={cls('toggle-chip', manual.trails && 'on')}
-              aria-pressed={manual.trails}
-              onClick={() => setManualExplodeTrails(!manual.trails)}
-              title={t('explode.trailsTip')}
-            >
-              <GitCommitHorizontal size={13} />
-              <span>{t('explode.trails')}</span>
-            </button>
-
-            <div className="spacer" />
-
-            <button
-              type="button"
-              className="btn ghost sm"
-              disabled={manual.selectedMovedCount === 0}
-              onClick={resetSelectedManualOffsets}
-              title={t('explode.resetSelectedTip')}
-            >
-              <RotateCcw size={13} />
-              <span>{t('explode.resetSelected')}</span>
-            </button>
-            <button
-              type="button"
-              className="btn ghost sm"
-              disabled={manual.movedCount === 0}
-              onClick={resetAllManualOffsets}
-            >
-              <span>{t('explode.resetAll')}</span>
-            </button>
-          </div>
+              <Sparkles size={14} />
+            </IconButton>
+          )}
+        </div>
+      ) : (
+        <div className="manual-explode-row">
+          <Segmented<ManualExplodeTool>
+            size="sm"
+            tipSide="top"
+            value={manual.tool}
+            onChange={setManualExplodeTool}
+            options={[
+              {
+                value: 'select',
+                label: t('explode.toolSelectTip'),
+                icon: <MousePointer size={13} />,
+                text: t('explode.toolSelect'),
+              },
+              {
+                value: 'box',
+                label: t('explode.toolBoxTip'),
+                icon: <BoxSelect size={13} />,
+                text: t('explode.toolBox'),
+              },
+            ]}
+          />
 
           {selections.length > 0 ? (
-            <div className="manual-explode-xyz-row">
-              <span className="badge">{t('explode.selectedCount', { count: selections.length })}</span>
+            <>
+              <span className="badge">{selections.length}</span>
               <div className="manual-xyz-inputs">
                 <label className="manual-axis-field axis-x">
                   <b>X</b>
@@ -243,43 +225,61 @@ export function ExplodePanel() {
                 </label>
                 {unitSuffix && <span className="muted manual-unit">{unitSuffix}</span>}
               </div>
-              <div className="spacer" />
-              <button
-                type="button"
-                className="btn ghost sm"
+              <IconButton
+                label={t('explode.selectSameGroup')}
+                onClick={() => void selectSameGroupParts()}
+                tipSide="top"
+                className="sm"
+              >
+                <Layers size={14} />
+              </IconButton>
+              <IconButton
+                label={t('explode.goCallout')}
                 onClick={() => openCalloutPanel('point')}
-                title={t('explode.goCalloutTip')}
+                tipSide="top"
+                className="sm"
               >
-                <MessageSquarePlus size={13} />
-                <span>{t('explode.goCallout')}</span>
-              </button>
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => saveBookmark()}
-                title={t('bookmark.saveTip')}
-              >
-                <BookmarkPlus size={13} />
-                <span>{t('explode.saveSceneView')}</span>
-              </button>
-            </div>
+                <MessageSquarePlus size={14} />
+              </IconButton>
+            </>
           ) : (
-            <div className="manual-explode-foot">
-              <span className="explode-hint">{t(manual.tool === 'box' ? 'explode.manualBoxHint' : 'explode.manualSelectHint')}</span>
-              {manual.movedCount > 0 && (
-                <div className="manual-foot-actions">
-                  <span className="muted">{t('explode.movedSummary', { count: manual.movedCount })}</span>
-                  <button type="button" className="btn ghost sm" onClick={() => openCalloutPanel('point')}>
-                    <MessageSquarePlus size={13} />
-                    <span>{t('explode.goCallout')}</span>
-                  </button>
-                  <button type="button" className="btn ghost sm" onClick={() => saveBookmark()}>
-                    <BookmarkPlus size={13} />
-                    <span>{t('explode.saveSceneView')}</span>
-                  </button>
-                </div>
-              )}
-            </div>
+            <span className="manual-inline-hint">
+              {t(manual.tool === 'box' ? 'explode.manualBoxShort' : 'explode.manualSelectShort')}
+            </span>
+          )}
+
+          <div className="spacer" />
+
+          <IconButton
+            label={t('explode.trails')}
+            active={manual.trails}
+            onClick={() => setManualExplodeTrails(!manual.trails)}
+            tipSide="top"
+            className="sm"
+          >
+            <GitCommitHorizontal size={14} />
+          </IconButton>
+
+          {(manual.movedCount > 0 || selections.length > 0) && (
+            <IconButton
+              label={t('explode.saveSceneView')}
+              onClick={() => saveBookmark()}
+              tipSide="top"
+              className="sm"
+            >
+              <BookmarkPlus size={14} />
+            </IconButton>
+          )}
+
+          {manual.movedCount > 0 && (
+            <IconButton
+              label={t(manual.selectedMovedCount > 0 ? 'explode.resetSelected' : 'explode.resetAll')}
+              onClick={handleSmartReset}
+              tipSide="top"
+              className="sm"
+            >
+              <RotateCcw size={14} />
+            </IconButton>
           )}
         </div>
       )}

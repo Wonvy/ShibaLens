@@ -536,6 +536,16 @@ export class CalloutController {
     this.hoveredId = null;
   }
 
+  /** 仅清除当前视图页内一键批量生成的零件/图层标注（保留用户手动拉出的引线与备注框） */
+  clearActiveViewAutoItems(): number {
+    const beforeLen = this.items.length;
+    this.items = this.items.filter((i) => !(i.kind === 'part' && this.isItemInActiveView(i)));
+    const removed = beforeLen - this.items.length;
+    if (this.selectedId && !this.items.some((i) => i.id === this.selectedId)) this.selectedId = null;
+    if (this.hoveredId && !this.items.some((i) => i.id === this.hoveredId)) this.hoveredId = null;
+    return removed;
+  }
+
   clearAll(): void {
     this.items = [];
     this.pending = null;

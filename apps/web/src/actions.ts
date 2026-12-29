@@ -1090,6 +1090,39 @@ export function clearActiveViewCallouts(): void {
   setState({ calloutEditingId: null });
 }
 
+export function clearActiveViewAutoPartLabels(): number {
+  return withCalloutsHistory(() => viewer?.clearActiveViewPartCallouts() ?? 0) ?? 0;
+}
+
+/** 一键开关当前视图的默认图层名（或指定来源）批量标签：已显示时点击即隐藏清除，未显示时秒级生成 */
+export async function toggleAutoLayerCallouts(options?: {
+  source?: 'layer' | 'name' | 'code';
+  showLeader?: boolean;
+}): Promise<void> {
+  if (!viewer || !getState().model || getState().model?.flat) return;
+  const st = getState();
+  const activeBmId = st.activeBookmarkId;
+  const hasActivePartLabels =
+    st.calloutsVisible &&
+    st.callouts.some((c) => {
+      if (c.kind !== 'part' || !c.visible) return false;
+      if (!c.viewId || c.viewId === '*' || !activeBmId) return true;
+      return c.viewId === activeBmId;
+    });
+
+  if (hasActivePartLabels) {
+    clearActiveViewAutoPartLabels();
+    return;
+  }
+
+  await generateAutoPartCodes({
+    source: options?.source ?? 'layer',
+    scope: 'all',
+    dedupe: 'each',
+    showLeader: options?.showLeader ?? false,
+  });
+}
+
 export function selectCallout(id: string | null): void {
   viewer?.selectCallout(id);
 }

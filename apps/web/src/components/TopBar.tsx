@@ -92,6 +92,7 @@ export function TopBar() {
   const dimensionsVisible = useStore((s) => s.dimensionsVisible);
   const calloutsVisible = useStore((s) => s.calloutsVisible);
   const hasCallouts = useStore((s) => s.callouts.length > 0);
+  const hasManualOffsets = useStore((s) => s.manualExplode.movedCount > 0);
   const activeBookmarkId = useStore((s) => s.activeBookmarkId);
   const cadEditMode = useStore((s) => s.cadEditMode);
   const cadSessionMode = useStore((s) => s.cadSessionMode);
@@ -472,15 +473,16 @@ export function TopBar() {
                     close();
                   }}
                 />
-                <MenuSeparator />
-                <MenuItem
-                  icon={<Save size={14} />}
-                  label={t('workspace.export')}
-                  onClick={() => {
-                    void exportWorkspaceProject();
-                    close();
-                  }}
-                />
+                {(modelBookmarks.length > 0 || hasCallouts || hasManualOffsets) && (
+                  <MenuItem
+                    icon={<Save size={14} />}
+                    label={t('workspace.export')}
+                    onClick={() => {
+                      void exportWorkspaceProject();
+                      close();
+                    }}
+                  />
+                )}
                 <MenuItem
                   icon={<FolderOpen size={14} />}
                   label={t('workspace.import')}
