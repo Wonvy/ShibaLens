@@ -62,6 +62,7 @@ import { DropOverlay, LoadingOverlay, StatusBar, Toasts } from './components/Ove
 import { SettingsDialog } from './components/SettingsDialog';
 import { ShareDialog } from './components/ShareDialog';
 import { TopBar } from './components/TopBar';
+import { UpdateDialog } from './components/UpdateDialog';
 import { CadContextMenu } from './components/cad/CadContextMenu';
 import { CadConstraintBar } from './components/cad/CadConstraintBar';
 import { CadHudBar } from './components/cad/CadHudBar';
@@ -82,7 +83,7 @@ function isTyping(target: EventTarget | null): boolean {
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || getState().settingsOpen || getState().cadEditMode || getState().exportPdfMode !== null) return;
+      if (isTyping(e.target) || getState().settingsOpen || getState().updateDialogOpen || getState().cadEditMode || getState().exportPdfMode !== null) return;
       const mod = e.metaKey || e.ctrlKey;
       // 当前操作方式（Blender / Rhino / SolidWorks…）的视图快捷键优先
       if (getState().model) {
@@ -394,6 +395,7 @@ export function App() {
       <LoadingOverlay />
       {dragging && <DropOverlay />}
       <SettingsDialog />
+      <UpdateDialog />
       <ShareDialog />
       <Export3dDialog />
       <ExportPageDialog />

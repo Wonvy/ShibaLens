@@ -782,7 +782,7 @@ export function VersionBadge() {
     <button
       type="button"
       className={`version-badge${hasUpdate ? ` has-update is-${update.state}` : ''}${busy ? ' busy' : ''}`}
-      disabled={busy}
+      disabled={update.state === 'checking'}
       onClick={() => void triggerVersionUpdate()}
       data-tip={tip}
       aria-label={tip}

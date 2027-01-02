@@ -390,6 +390,10 @@ export function createTauriPlatform(): Platform {
       return invoke<void>('reveal_in_folder', { path });
     },
 
+    openExternalUrl(url) {
+      return invoke<void>('open_external_url', { url });
+    },
+
     writeLogs(lines) {
       return invoke<void>('log_write', { lines });
     },

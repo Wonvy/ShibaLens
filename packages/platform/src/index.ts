@@ -209,6 +209,8 @@ export interface Platform {
   inspectThumbnails?(): Promise<ThumbnailInspection>;
   /** 在系统文件管理器中定位文件（仅桌面端可用） */
   revealInFolder?(path: string): Promise<void>;
+  /** 在系统默认浏览器中打开 http(s) 链接（桌面端走原生打开，网页端回退 window.open） */
+  openExternalUrl?(url: string): Promise<void>;
   /** 将日志行追加写入本地日志文件（仅桌面端可用） */
   writeLogs?(lines: string[]): Promise<void>;
   /** 获取本地日志文件目录路径（仅桌面端可用） */

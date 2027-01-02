@@ -187,12 +187,12 @@ export interface Toast {
 
 export type UpdateStatus =
   | { state: 'idle' | 'checking' | 'none' }
-  | { state: 'available'; version: string; notes?: string }
-  | { state: 'downloading'; version: string; progress: number | null }
+  | { state: 'available'; version: string; notes?: string; date?: string; releaseUrl?: string }
+  | { state: 'downloading'; version: string; progress: number | null; notes?: string; date?: string; releaseUrl?: string }
   /** 已经在后台下载好，重启就能完成更新 */
-  | { state: 'ready'; version: string }
-  | { state: 'installing'; version: string; progress: number | null }
-  | { state: 'error'; error: string };
+  | { state: 'ready'; version: string; notes?: string; date?: string; releaseUrl?: string }
+  | { state: 'installing'; version: string; progress: number | null; notes?: string; date?: string; releaseUrl?: string }
+  | { state: 'error'; error: string; version?: string; notes?: string; date?: string; releaseUrl?: string };
 
 export interface LoadingState {
   fileName: string;
@@ -233,6 +233,10 @@ export interface AppState {
   invertWheel: boolean;
   /** 桌面版：发现新版本时自动在后台下载，下好后提示重启 */
   autoUpdate: boolean;
+  /** 用户选择「跳过此版本」的版本号（启动静默检查不重复弹窗） */
+  skippedUpdateVersion: string | null;
+  /** 更新弹窗开关（参考 ShibaFont 布局，顶部含 16:9 广告位与更新日志/进度条） */
+  updateDialogOpen: boolean;
   /** 自动查找到的本机材质库；'web' 表示网页版不能自动查找 */
   detectedLibraries: DetectedFolder[] | 'web' | 'searching' | null;
   /** 欢迎页隐藏的示例模型文件名 */
@@ -425,6 +429,7 @@ const KEYS = {
   navPreset: 'shibalens.navPreset',
   invertWheel: 'shibalens.invertWheel',
   autoUpdate: 'shibalens.autoUpdate',
+  skippedUpdateVersion: 'shibalens.skippedUpdateVersion',
   tileStack: 'shibalens.tileStack',
   tileLabels: 'shibalens.tileLabels',
   hiddenSamples: 'shibalens.hiddenSamples',
@@ -483,6 +488,8 @@ export const useStore = create<AppState>()(() => ({
   navPreset: navPreset(storage.get(KEYS.navPreset) ?? 'default').id,
   invertWheel: storage.get(KEYS.invertWheel) === '1',
   autoUpdate: storage.get(KEYS.autoUpdate) !== '0',
+  skippedUpdateVersion: storage.get(KEYS.skippedUpdateVersion) || null,
+  updateDialogOpen: false,
   detectedLibraries: null,
   hiddenSamples: readJson<string[]>(KEYS.hiddenSamples, []),
   drawingBg: (() => {
@@ -655,6 +662,10 @@ useStore.subscribe((s, prev) => {
   if (s.navPreset !== prev.navPreset) storage.set(KEYS.navPreset, s.navPreset);
   if (s.invertWheel !== prev.invertWheel) storage.set(KEYS.invertWheel, s.invertWheel ? '1' : '0');
   if (s.autoUpdate !== prev.autoUpdate) storage.set(KEYS.autoUpdate, s.autoUpdate ? '1' : '0');
+  if (s.skippedUpdateVersion !== prev.skippedUpdateVersion) {
+    if (s.skippedUpdateVersion) storage.set(KEYS.skippedUpdateVersion, s.skippedUpdateVersion);
+    else storage.remove(KEYS.skippedUpdateVersion);
+  }
   if (s.tileStack !== prev.tileStack) storage.set(KEYS.tileStack, s.tileStack ? '1' : '0');
   if (s.tileLabels !== prev.tileLabels) storage.set(KEYS.tileLabels, s.tileLabels ? '1' : '0');
   if (s.hiddenSamples !== prev.hiddenSamples) storage.set(KEYS.hiddenSamples, JSON.stringify(s.hiddenSamples));

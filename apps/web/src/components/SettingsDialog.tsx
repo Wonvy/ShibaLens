@@ -20,10 +20,11 @@ import { useEffect, useRef } from 'react';
 import { getPlatform } from '@shibalens/platform';
 import {
   checkForUpdates,
+  clearSkippedUpdateVersion,
   exportCurrentLanguage,
   exportLanguageTemplate,
   importLanguagePack,
-  installUpdate,
+  openUpdateDialog,
   removeLanguagePack,
   setAutoUpdate,
   setInvertWheel,
@@ -104,6 +105,7 @@ export function SettingsDialog() {
   const navId = useStore((s) => s.navPreset);
   const invertWheel = useStore((s) => s.invertWheel);
   const autoUpdate = useStore((s) => s.autoUpdate);
+  const skippedUpdateVersion = useStore((s) => s.skippedUpdateVersion);
   const preset = navPreset(navId);
   const tab = useStore((s) => s.settingsTab);
   const setTab = (next: SettingsTab) => setState({ settingsTab: next });
@@ -364,22 +366,22 @@ export function SettingsDialog() {
                     {t(getPlatform().updater ? 'update.install' : 'update.openRelease')} {update.version}
                   </button>
                 ) : update.state === 'ready' ? (
-                  <button type="button" className="btn primary sm" onClick={() => void installUpdate()}>
+                  <button type="button" className="btn primary sm" onClick={openUpdateDialog}>
                     {t('update.restart')} {update.version}
                   </button>
                 ) : update.state === 'downloading' ? (
-                  <span className="muted">
+                  <button type="button" className="btn sm" onClick={openUpdateDialog}>
                     {t('update.downloading', {
                       version: update.version,
                       percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
                     })}
-                  </span>
+                  </button>
                 ) : update.state === 'installing' ? (
-                  <span className="muted">
+                  <button type="button" className="btn sm" onClick={openUpdateDialog}>
                     {t('update.installing', {
                       percent: update.progress === null ? '' : `${Math.round(update.progress * 100)}%`,
                     })}
-                  </span>
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -391,6 +393,14 @@ export function SettingsDialog() {
                   </button>
                 )}
               </div>
+              {skippedUpdateVersion && (
+                <div className="setting-row">
+                  <span className="muted">{t('update.skippedVersion', { version: skippedUpdateVersion })}</span>
+                  <button type="button" className="btn ghost sm" onClick={clearSkippedUpdateVersion}>
+                    {t('update.clearSkipped')}
+                  </button>
+                </div>
+              )}
               {getPlatform().updater && (
                 <Toggle label={t('update.auto')} checked={autoUpdate} onChange={setAutoUpdate} />
               )}

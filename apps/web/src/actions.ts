@@ -1227,6 +1227,10 @@ export function getCalloutPartTokens(item: CalloutItem): {
 
 /** Esc：先关闭文字搜索或取消正在进行的测量/尺寸标注/引线标注，没有的话取消选中 */
 export function escape(): void {
+  if (getState().updateDialogOpen) {
+    if (getState().update.state !== 'installing') setState({ updateDialogOpen: false });
+    return;
+  }
   if (getState().cadEditMode) return cadEscape();
   if (getState().exportPdfMode !== null) {
     setState({ exportPdfMode: null });
@@ -2806,11 +2810,53 @@ export function compareSemver(a: string, b: string): number {
 
 let latestReleaseUrl = RELEASES_PAGE_URL;
 
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  const opener = getPlatform().openExternalUrl;
+  if (opener) {
+    try {
+      await opener(trimmed);
+      return;
+    } catch {
+      /* 回退到 window.open */
+    }
+  }
+  window.open(trimmed, '_blank', 'noopener,noreferrer');
+}
+
+export function openUpdateDialog(): void {
+  setState({ settingsOpen: false, updateDialogOpen: true });
+}
+
+export function closeUpdateDialog(): void {
+  if (getState().update.state === 'installing') return;
+  setState({ updateDialogOpen: false });
+}
+
+export async function openUpdateReleasePage(): Promise<void> {
+  const st = getState().update;
+  const url =
+    st.state === 'available' || st.state === 'downloading' || st.state === 'ready' || st.state === 'installing' || st.state === 'error'
+      ? st.releaseUrl || latestReleaseUrl
+      : latestReleaseUrl;
+  await openExternalUrl(url);
+}
+
+export function skipUpdateVersion(version: string): void {
+  setState({ skippedUpdateVersion: version, updateDialogOpen: false });
+  toast('info', 'update.skippedNotice', { version });
+}
+
+export function clearSkippedUpdateVersion(): void {
+  setState({ skippedUpdateVersion: null });
+}
+
 export async function checkForUpdates(silent = false): Promise<void> {
   const updater = getPlatform().updater;
   setState({ update: { state: 'checking' } });
   if (!updater) {
-    // 网页版：通过 GitHub Releases API 检查是否有新版本，有新版本则引导前往下载/更新
+    // 网页版：通过 GitHub Releases API 检查是否有新版本，有新版本则弹出更新对话框
     try {
       const ctrl = new AbortController();
       const timer = window.setTimeout(() => ctrl.abort(), 8000);
@@ -2819,15 +2865,15 @@ export async function checkForUpdates(silent = false): Promise<void> {
         signal: ctrl.signal,
       }).finally(() => window.clearTimeout(timer));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as { tag_name?: string; body?: string; html_url?: string };
+      const data = (await res.json()) as { tag_name?: string; body?: string; html_url?: string; published_at?: string };
       const remote = (data.tag_name ?? '').replace(/^v/i, '').trim();
       const current = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0';
       if (remote && compareSemver(remote, current) > 0) {
         latestReleaseUrl = data.html_url || RELEASES_PAGE_URL;
-        setState({ update: { state: 'available', version: remote, notes: data.body } });
-        toast('info', 'update.available', { version: remote }, 20000, {
-          key: 'update.openRelease',
-          run: () => window.open(latestReleaseUrl, '_blank', 'noopener,noreferrer'),
+        const isSkipped = silent && getState().skippedUpdateVersion === remote;
+        setState({
+          update: { state: 'available', version: remote, notes: data.body, date: data.published_at, releaseUrl: latestReleaseUrl },
+          ...(isSkipped ? {} : { settingsOpen: false, updateDialogOpen: true }),
         });
       } else {
         setState({ update: { state: 'none' } });
@@ -2847,46 +2893,49 @@ export async function checkForUpdates(silent = false): Promise<void> {
       if (!silent) toast('success', 'update.none');
       return;
     }
-    setState({ update: { state: 'available', version: info.version, notes: info.notes } });
-    if (getState().autoUpdate) {
-      // 自动更新：先在后台下载，下好后再提示重启，不打断正在看的模型
-      await downloadUpdate(info.version);
-      return;
+    const isSkipped = silent && getState().skippedUpdateVersion === info.version;
+    const meta = { version: info.version, notes: info.notes, date: info.date, releaseUrl: RELEASES_PAGE_URL };
+    setState({
+      update: { state: 'available', ...meta },
+      ...(isSkipped ? {} : { settingsOpen: false, updateDialogOpen: true }),
+    });
+    if (getState().autoUpdate && !isSkipped) {
+      // 自动更新：在打开的更新弹窗内直接展示实时下载进度与广告位，下好后可一键重启生效
+      await downloadUpdate(meta);
     }
-    toast('info', 'update.available', { version: info.version }, 20000, { key: 'update.install', run: () => void installUpdate() });
   } catch (err) {
     setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
     if (!silent) toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
   }
 }
 
-/** 主界面版本号徽章点击动作：已有更新则直接更新/重启（网页版打开发布页），否则立即检查更新 */
+/** 主界面版本号徽章点击动作：已有更新或下载中则打开更新弹窗，否则立即检查更新 */
 export async function triggerVersionUpdate(): Promise<void> {
   const st = getState().update;
-  if (st.state === 'checking' || st.state === 'downloading' || st.state === 'installing') return;
-  const updater = getPlatform().updater;
-  if (st.state === 'available' || st.state === 'ready') {
-    if (updater) {
-      await installUpdate();
-    } else {
-      window.open(latestReleaseUrl, '_blank', 'noopener,noreferrer');
-    }
+  if (st.state === 'checking') return;
+  if (st.state === 'available' || st.state === 'downloading' || st.state === 'ready' || st.state === 'installing') {
+    openUpdateDialog();
     return;
   }
   await checkForUpdates(false);
 }
 
-async function downloadUpdate(version: string): Promise<void> {
+async function downloadUpdate(meta: { version: string; notes?: string; date?: string; releaseUrl?: string }): Promise<void> {
   const updater = getPlatform().updater;
   if (!updater) return;
-  setState({ update: { state: 'downloading', version, progress: null } });
+  setState({ update: { state: 'downloading', ...meta, progress: null } });
   try {
-    await updater.download((p) => setState({ update: { state: 'downloading', version, progress: p } }));
-    setState({ update: { state: 'ready', version } });
-    toast('success', 'update.ready', { version }, 60000, { key: 'update.restart', run: () => void installUpdate() });
+    await updater.download((p) => setState({ update: { state: 'downloading', ...meta, progress: p } }));
+    setState({ update: { state: 'ready', ...meta } });
+    if (!getState().updateDialogOpen) {
+      toast('success', 'update.ready', { version: meta.version }, 60000, {
+        key: 'update.restart',
+        run: () => openUpdateDialog(),
+      });
+    }
   } catch (err) {
-    // 后台下载失败不打扰用户，回到「有新版本」，可以在设置里手动更新
-    setState({ update: { state: 'available', version } });
+    // 后台下载失败回到「有新版本」，可以在更新弹窗里手动重新下载
+    setState({ update: { state: 'available', ...meta } });
     console.warn('Update download failed', err);
   }
 }
@@ -2908,21 +2957,30 @@ export function startUpdateSchedule(): () => void {
 export function setAutoUpdate(on: boolean): void {
   setState({ autoUpdate: on });
   const st = getState().update;
-  if (on && st.state === 'available') void downloadUpdate(st.version);
+  if (on && st.state === 'available') {
+    void downloadUpdate({ version: st.version, notes: st.notes, date: st.date, releaseUrl: st.releaseUrl });
+  }
 }
 
 export async function installUpdate(): Promise<void> {
   const updater = getPlatform().updater;
   const st = getState().update;
-  if (!updater || (st.state !== 'available' && st.state !== 'ready')) return;
-  const version = st.version;
-  setState({ update: { state: 'installing', version, progress: null } });
+  if (!updater) return;
+  if (st.state !== 'available' && st.state !== 'ready' && !(st.state === 'error' && st.version)) return;
+  const meta = {
+    version: st.version!,
+    notes: st.notes,
+    date: st.date,
+    releaseUrl: st.releaseUrl ?? RELEASES_PAGE_URL,
+  };
+  setState({ settingsOpen: false, updateDialogOpen: true, update: { state: 'installing', ...meta, progress: null } });
   try {
     // 下载完成后会自动重启应用
-    await updater.install((p) => setState({ update: { state: 'installing', version, progress: p } }));
+    await updater.install((p) => setState({ update: { state: 'installing', ...meta, progress: p } }));
   } catch (err) {
-    setState({ update: { state: 'error', error: err instanceof Error ? err.message : String(err) } });
-    toast('error', 'update.error', { detail: err instanceof Error ? err.message : String(err) });
+    const detail = err instanceof Error ? err.message : String(err);
+    setState({ update: { state: 'error', ...meta, error: detail } });
+    toast('error', 'update.error', { detail });
   }
 }
 
